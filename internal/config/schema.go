@@ -1,0 +1,56 @@
+package config
+
+import (
+	"regexp"
+	"time"
+)
+
+// SchemaVersion is the highest version this build understands.
+const SchemaVersion = 1
+
+type File struct {
+	Version        int                 `yaml:"version"`
+	CurrentContext string              `yaml:"current-context,omitempty"`
+	Contexts       map[string]*Context `yaml:"contexts"`
+
+	// unknown holds keys written by a newer atl. They are carried through on
+	// save so an older binary cannot silently drop a newer one's fields.
+	unknown map[string]any `yaml:"-"`
+}
+
+type Context struct {
+	Site               string              `yaml:"site,omitempty"`
+	CloudID            string              `yaml:"cloud_id,omitempty"`
+	BitbucketWorkspace string              `yaml:"bitbucket_workspace,omitempty"`
+	Email              string              `yaml:"email,omitempty"`
+	Products           map[string]*Product `yaml:"products,omitempty"`
+	CredentialExec     *ExecSpec           `yaml:"credential_exec,omitempty"`
+
+	unknown map[string]any `yaml:"-"`
+}
+
+type Product struct {
+	CredentialKind       string     `yaml:"credential_kind"`
+	OAuth                *OAuthSpec `yaml:"oauth,omitempty"`
+	AccessTokenExpiresAt *time.Time `yaml:"access_token_expires_at,omitempty"`
+	TokenExpiresAt       *time.Time `yaml:"token_expires_at,omitempty"`
+	LastRotationAt       *time.Time `yaml:"last_rotation_at,omitempty"`
+}
+
+type OAuthSpec struct {
+	ClientID string   `yaml:"client_id"`
+	Scopes   []string `yaml:"scopes,omitempty"`
+}
+
+type ExecSpec struct {
+	Command string            `yaml:"command"`
+	Args    []string          `yaml:"args,omitempty"`
+	Env     map[string]string `yaml:"env,omitempty"`
+	Timeout time.Duration     `yaml:"timeout,omitempty"`
+}
+
+var contextNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// ValidContextName constrains names because they form part of the keyring key
+// (spec §4.4); a ':' in a name would make the key ambiguous.
+func ValidContextName(s string) bool { return contextNameRe.MatchString(s) }
