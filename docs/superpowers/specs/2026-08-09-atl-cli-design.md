@@ -1,8 +1,9 @@
 # `atl` — Unified CLI für Atlassian Cloud (Jira, Confluence, Bitbucket)
 
 **Datum:** 2026-08-09
-**Status:** Design / Spec, Runde 9 — freigegeben nach acht adversarischen Review-Runden
-(Runde 8: keine Critical-, keine Major-Findings)
+**Status:** Freigegeben. Zehn adversarische Review-Runden, jede mit einem frischen
+Reviewer ohne Kenntnis der vorherigen. Runde 10 (Bestätigung): Verdikt `ready`, keine
+Critical- oder Major-Findings.
 **Sprache:** Code und Kommentare Englisch; dieses Dokument Deutsch
 
 ---
@@ -727,7 +728,7 @@ Die Erkennung wird **in dieser Reihenfolge** geprüft; die erste passende Regel 
 | # | Adapter | Erkennung am Umschlag | Nächste Seite | Items aus |
 |---|---|---|---|---|
 | 0 | Jira-Bare-Array | Antwortkörper ist ein **JSON-Array** statt eines Objekts | `startAt += Seitengröße` als Query-Parameter. Seitengröße = `maxResults` aus dem Request, ersatzweise `len(items)` der ersten Seite. Ende bei einer Seite mit **0 Elementen** oder mit **weniger** Elementen als die Seitengröße | der Array selbst |
-| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true`, sonst bei einer **unvollen oder leeren Seite**. **Maßgeblich ist immer das `maxResults` aus dem Antwortkörper**, nie das angeforderte — siehe Server-Deckel unten. Fehlt das Feld, gilt ersatzweise der Request-Wert. `total` terminiert **nicht** | das Items-Feld nach der **Vier-Stufen-Regel** unten |
+| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true`, sonst bei einer **unvollen oder leeren Seite**. **Maßgeblich ist immer das `maxResults` aus dem Antwortkörper**, nie das angeforderte — siehe Server-Deckel unten. Fehlt das Feld auf einer Folgeseite, gilt in dieser Reihenfolge: Request-Wert, sonst das `maxResults` der **ersten** Seite — das existiert laut Erkennungsregel garantiert. `total` terminiert **nicht** | das Items-Feld nach der **Vier-Stufen-Regel** unten |
 | 2 | Jira-Cursor | `issues` vorhanden **und** (`nextPageToken` **oder** `isLast`) | bei **POST** `/search/jql` Cursor in den **Body**, Methode und URL bleiben gleich; bei **GET** als Query-Parameter `nextPageToken` | `issues` |
 | 3 | Confluence | `results` vorhanden | `Link`-Header `rel="next"`, sonst `_links.next`: wurzelabsoluter Verweis, **per Konkatenation** `base + ref` — ausdrücklich **nicht** `url.URL.ResolveReference`, das unter `…/ex/confluence/{cloudId}` das Präfix verschlucken würde (§2.2) | `results` |
 | 4 | Bitbucket | `values` vorhanden **und** eines von `page`, `pagelen`, `size` | `next` (absolute URL) direkt, Host gegen Allowlist | `values` |
@@ -1044,6 +1045,7 @@ Regeln:
 | 68d | `TestPaginate_OffsetExceedsTotal_WarnsOnlyWithIsLast` | `PageBean` mit `isLast` und mehr Elementen als `total` → stderr-Warnung, kein Abbruch. `PageOfWorklogs` ohne `isLast` und `total` = Seitenlänge → **keine** Warnung über mehrere Seiten |
 | 68e | `TestPaginate_OffsetServerCapsMaxResults` | Request `maxResults=500`, Antwort `maxResults=100` mit 100 Items → Lauf geht weiter, `startAt` wächst um **100** |
 | 68f | `TestPaginate_OffsetFullLastPage_AtLimit_WithAndWithoutIsLast` | Mit `isLast: true` → Exit 0 ohne Hinweis; ohne `isLast` → Folgeseite angenommen |
+| 68g | `TestPaginate_OffsetMaxResultsMissingOnLaterPage` | Folgeseite ohne `maxResults`, Request ohne Wert → Schrittweite aus Seite 1; kein Stillstand |
 | 69 | `TestPaginate_BareArray_UsesStartAtUntilShortPage` | Nacktes Array + `startAt`; Ende bei unvoller Seite |
 | 69b | `TestPaginate_BareArray_EmptyFirstPage_ExitIs0` | Leeres Suchergebnis ohne `maxResults` im Request → Exit 0, **kein** Loop-Guard |
 | 70 | `TestPaginate_OffsetStartAtNotAdvancing_LoopGuard` | `maxResults: 0` **bei nicht-leerer Items-Liste** → Loop-Guard statt 100 identischer Requests. Das Fixture ist bewusst synthetisch: Jira klemmt `maxResults=0` live auf 1 hoch. Bei leerer Liste greift stattdessen die Leere-Seite-Regel mit Exit 0 |
