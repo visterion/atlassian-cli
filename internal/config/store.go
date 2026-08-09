@@ -43,6 +43,12 @@ func Load(path string) (*File, error) {
 }
 
 func (f *File) Save(path string) error {
+	// A File built in code (not round-tripped through Load) has Version
+	// unset. Stamp it so this build's output is never mistaken for a legacy
+	// document by future migration logic keying on the version (I-2).
+	if f.Version == 0 {
+		f.Version = SchemaVersion
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -61,6 +67,12 @@ func (f *File) Save(path string) error {
 		return err
 	}
 	mergeInto(merged, typedMap)
+	// mergeInto only adds and overwrites; it can never remove a key that
+	// used to exist in f.unknown but is no longer present in the typed
+	// view (a deleted context, a cleared scalar). Without this prune step
+	// Save is append-only and `atl context delete` / `atl logout --purge`
+	// could never actually remove a context or its credential_exec command.
+	pruneKnown(merged, typedMap)
 
 	out, err := yaml.Marshal(merged)
 	if err != nil {
@@ -71,10 +83,27 @@ func (f *File) Save(path string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
+	// Don't rely on os.CreateTemp's own default mode (0600 on Unix) to make
+	// this file owner-only: that default is stdlib-internal behaviour, not
+	// something this package controls or a test can pin. Explicitly widen
+	// then narrow so the 0600 permission is genuinely set by this code and
+	// its removal is caught by TestSaveIsOwnerOnly (C-2).
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
 		return err
 	}
 	if _, err := tmp.Write(out); err != nil {
+		tmp.Close()
+		return err
+	}
+	// Sync before Close/Rename: the rename is atomic against other
+	// processes, but without fsync a power loss can surface the renamed
+	// file zero-length or truncated (I-3).
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -95,5 +124,73 @@ func mergeInto(dst, src map[string]any) {
 			}
 		}
 		dst[k] = v
+	}
+}
+
+// knownFileKeys, knownContextKeys and knownProductKeys are the schema's YAML
+// keys at each nesting level. pruneKnown uses them to tell "field the schema
+// knows about but the typed value omitted" (must be deleted) apart from
+// "key the schema has never heard of" (must survive untouched).
+var (
+	knownFileKeys    = []string{"version", "current-context", "contexts"}
+	knownContextKeys = []string{"site", "cloud_id", "bitbucket_workspace", "email", "products", "credential_exec"}
+	knownProductKeys = []string{"credential_kind", "oauth", "access_token_expires_at", "token_expires_at", "last_rotation_at"}
+)
+
+// pruneKnown makes the merge authoritative for keys the schema knows about:
+// any known key missing from the freshly marshalled typed view (typed) is
+// deleted from merged, and any context or product present in merged but
+// absent from typed (i.e. removed from the Go struct since Load) is deleted
+// wholesale. Keys pruneKnown has never heard of are left alone, so an
+// unknown field nested inside a context that still exists survives —
+// mergeInto already carried it forward.
+func pruneKnown(merged, typed map[string]any) {
+	pruneKeys(merged, typed, knownFileKeys)
+
+	mergedContexts, _ := merged["contexts"].(map[string]any)
+	typedContexts, _ := typed["contexts"].(map[string]any)
+	if mergedContexts == nil {
+		return
+	}
+	for name, mCtxAny := range mergedContexts {
+		tCtxAny, stillExists := typedContexts[name]
+		if !stillExists {
+			delete(mergedContexts, name)
+			continue
+		}
+		mCtx, ok1 := mCtxAny.(map[string]any)
+		tCtx, ok2 := tCtxAny.(map[string]any)
+		if !ok1 || !ok2 {
+			continue
+		}
+		pruneKeys(mCtx, tCtx, knownContextKeys)
+
+		mProducts, _ := mCtx["products"].(map[string]any)
+		tProducts, _ := tCtx["products"].(map[string]any)
+		if mProducts == nil {
+			continue
+		}
+		for pname, mProdAny := range mProducts {
+			tProdAny, stillExists := tProducts[pname]
+			if !stillExists {
+				delete(mProducts, pname)
+				continue
+			}
+			mProd, ok1 := mProdAny.(map[string]any)
+			tProd, ok2 := tProdAny.(map[string]any)
+			if !ok1 || !ok2 {
+				continue
+			}
+			pruneKeys(mProd, tProd, knownProductKeys)
+		}
+	}
+}
+
+// pruneKeys deletes every key in keys from dst that is not present in src.
+func pruneKeys(dst, src map[string]any, keys []string) {
+	for _, k := range keys {
+		if _, ok := src[k]; !ok {
+			delete(dst, k)
+		}
 	}
 }

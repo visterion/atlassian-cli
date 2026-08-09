@@ -25,12 +25,10 @@ type Context struct {
 	Email              string              `yaml:"email,omitempty"`
 	Products           map[string]*Product `yaml:"products,omitempty"`
 	CredentialExec     *ExecSpec           `yaml:"credential_exec,omitempty"`
-
-	unknown map[string]any `yaml:"-"`
 }
 
 type Product struct {
-	CredentialKind       string     `yaml:"credential_kind"`
+	CredentialKind       string     `yaml:"credential_kind,omitempty"`
 	OAuth                *OAuthSpec `yaml:"oauth,omitempty"`
 	AccessTokenExpiresAt *time.Time `yaml:"access_token_expires_at,omitempty"`
 	TokenExpiresAt       *time.Time `yaml:"token_expires_at,omitempty"`
