@@ -107,7 +107,7 @@ Endpoints still auf eine Seite.
 | Shape | Vorkommen | Mechanik | Belegter Fallstrick |
 |---|---|---|---|
 | **Jira-Cursor** | `/rest/api/3/search/jql`, als GET **und** POST | `nextPageToken` plus **`isLast`**. `GET/POST /rest/api/3/search` ist **entfernt** (`410 Gone`). Kein `total`; Zählung über `POST /rest/api/3/search/approximate-count`. Items im Feld **`issues`**. Belegt: `SearchAndReconcileResults → ['isLast','issues','names','nextPageToken','schema','warnings']` | Beim **POST**-Suchpfad steht der Cursor im **Request-Body**, nicht in der URL. `nextPageToken` kann sich wiederholen → **Endlosschleife**: <https://community.atlassian.com/forums/Jira-questions/JIRA-Search-pagination-with-nextPageToken-doesn-t-updated-on-2nd/qaq-p/3101873> |
-| **Jira-Offset (`PageBean`)** | `/rest/api/3/project/search`, `/rest/api/3/field/search`, `/rest/api/3/issue/{key}/changelog` | `startAt` / `maxResults` / `total` / `isLast` / `nextPage`. Items im Feld **`values`** | Belegt aus <https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json>: `PageBeanProject → ['isLast','maxResults','nextPage','self','startAt','total','values']`, **nicht** deprecated |
+| **Jira-Offset (`PageBean`)** | `/rest/api/3/project/search`, `/rest/api/3/field/search`, `/rest/api/3/issue/{key}/changelog` | `startAt` / `maxResults` / `total` / `isLast`, **`nextPage` optional**. Items im Feld **`values`** | Swagger: `PageBeanProject → ['isLast','maxResults','nextPage','self','startAt','total','values']`. **Live geprüft 2026-08-09 an `ecosystem.atlassian.net/rest/api/3/project/search`: `nextPage` fehlte ganz** (`['isLast','maxResults','self','startAt','total','values']`). Das bestätigt §5: `nextPage` wird nie ausgewertet. Ebenfalls live bestätigt: Request `maxResults=500` → Antwort `maxResults: 100` |
 | **Jira-Offset ohne `isLast`** | `/rest/api/3/issue/{key}/comment`, `/issue/{id}/worklog`, `/dashboard`, `/issue/{id}/changelog/list` | `startAt` / `maxResults` / `total`, **kein** Cursor, **kein** `isLast`. Das Items-Feld **wechselt pro Endpoint** | Belegt: `PageOfComments → ['comments',…]`, `PageOfWorklogs → ['worklogs',…]`, `PageOfChangelogs → ['histories',…]`, `PageOfDashboards → ['dashboards',…]`. Ende nur an der unvollen oder leeren Seite erkennbar — `total` ist hier laut Swagger die Seitenlänge, nicht die Gesamtzahl (§5) |
 | **Jira-Bare-Array** | `/rest/api/3/users/search`, `/user/search`, `/users` und fünf weitere User-Endpoints | Antwort ist ein **nacktes JSON-Array**, kein Umschlag; Paginierung nur über die Query-Parameter `startAt`/`maxResults` | Belegt: `/rest/api/3/users/search` liefert laut Swagger `{"type":"array","items":{"$ref":"…/User"}}` — kein `$ref` auf einen PageBean. Ohne `total` ist das Ende nur an einer unvollen Seite erkennbar |
 | **Confluence v2** | alle v2-Endpoints | Cursor im **`Link`-Header** (`rel="next"`) **und** im Body unter `_links.next`. Beide **wurzelabsolut** wie `/wiki/api/v2/pages?limit=5&cursor=…`. Items im Feld **`results`** | Muss per Konkatenation an die Base gehängt werden, **nicht** per RFC-3986-Auflösung (§2.2). Wörtlich: „This relative URL will also be available under the `_links.next` property of paginated responses." <https://developer.atlassian.com/cloud/confluence/rest/v2/intro/> |
@@ -263,6 +263,12 @@ ein explizites Feld-Set.
   und Ziel-Site nennt (`→ context "prod-b" · site acme.atlassian.net`). Gegenmaßnahme
   gegen den Falsche-Site-Unfall (§4.2).
 
+  **Diese Zeile ist von der TTY-Regel ausgenommen und erscheint immer.** Sie an ein
+  Terminal auf stderr zu koppeln würde sie ausgerechnet dann unterdrücken, wenn stderr in
+  eine Logdatei läuft — also im unbeaufsichtigten Lauf, wo ein Schreibzugriff auf die
+  falsche Instanz am teuersten ist und das Log der einzige Nachweis bleibt. Farbe und
+  Fortschritt richten sich weiter nach stderr; diese eine Zeile nicht.
+
   Diese Warnung hängt an der **effektiven** HTTP-Methode, nicht am `-X`-Flag. Grund:
   `gh` schaltet beim Anhängen von Parametern implizit auf POST um — wörtlich „Adding
   parameters via `-F/--field` automatically switches the request method to POST"
@@ -399,7 +405,8 @@ contexts:
 | `cloud_id` | gecacht, siehe unten |
 | `bitbucket_workspace` | eigenes Feld, weil `accessible-resources` keine Bitbucket-Workspaces liefert (§2.1) und Bitbucket kein cloudId-Konzept hat |
 | `email` | Basic-Auth-Benutzer für API-Token (§4.3) |
-| `products.{jira,confluence,bitbucket}.credential_kind` | Credential-Art **je Produkt** — ein Kontext darf Jira per 3LO und Bitbucket per API-Token bedienen |
+| `products.{jira,confluence,bitbucket}.credential_kind` | Credential-**Art** je Produkt: `api-token`, `atlassian-oauth`, `bitbucket-oauth` oder `exec`. Ein Kontext darf Jira per 3LO und Bitbucket per API-Token bedienen |
+| `products.*.token_base` | **Nur bei `api-token`:** Ergebnis des Probes aus §4.3 — `site` oder `gateway`. Zwei verschiedene Achsen: `credential_kind` sagt, *womit* authentifiziert wird, `token_base`, *wogegen*. Frühere Fassungen vermischten beides, indem sie `classic-token`/`scoped-token` als Credential-Art führten |
 | `products.*.oauth.client_id`, `products.*.oauth.scopes` | für `--renew` und den Refresh-Pfad |
 | `products.*.access_token_expires_at` | Cache-Steuerung (§4.4) |
 | `products.*.token_expires_at` | selbstberichtetes API-Token-Ablaufdatum |
