@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -52,17 +53,25 @@ contexts:
     products:
       jira:
         credential_kind: api-token
+    credential_exec:
+      command: op
+      args:
+        - --old-secret-flag
+      env:
+        STALE_ENV_VAR: stale-value
   beta:
     site: beta.atlassian.net
     email: beta@example.com
 `
 
-// TestSavePrunesRemovals pins both directions of C-1 in the same test: a
-// deleted context and a cleared scalar must actually disappear from disk
+// TestSavePrunesRemovals pins three requirements in one test: a deleted
+// context and a cleared scalar must actually disappear from disk
 // (append-only Save cannot support `atl context delete` / `atl logout
-// --purge`), while an unknown key nested inside a context that survives
+// --purge`); clearing sub-fields of credential_exec — the code-execution
+// path 0600 exists for — must remove them too, not just top-level context
+// fields (N-1); and an unknown key nested inside a context that survives
 // must still be carried through (the original round-trip guarantee). A
-// pruning implementation that satisfies only one of these would fail here.
+// pruning implementation that satisfies only some of these would fail here.
 func TestSavePrunesRemovals(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "config.yml")
@@ -74,9 +83,12 @@ func TestSavePrunesRemovals(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate `atl context delete beta` and clearing acme's email on logout.
+	// Simulate `atl context delete beta`, clearing acme's email on logout,
+	// and rotating acme's credential_exec to drop its old args/env.
 	delete(f.Contexts, "beta")
 	f.Contexts["acme"].Email = ""
+	f.Contexts["acme"].CredentialExec.Args = nil
+	f.Contexts["acme"].CredentialExec.Env = nil
 	if err := f.Save(p); err != nil {
 		t.Fatal(err)
 	}
@@ -93,8 +105,68 @@ func TestSavePrunesRemovals(t *testing.T) {
 	if strings.Contains(s, "viktor@example.com") {
 		t.Fatalf("cleared email is still on disk after Save; Save is append-only:\n%s", s)
 	}
+	if strings.Contains(s, "--old-secret-flag") {
+		t.Fatalf("cleared credential_exec.args is still on disk after Save; the next Load re-arms it with stale arguments:\n%s", s)
+	}
+	if strings.Contains(s, "STALE_ENV_VAR") || strings.Contains(s, "stale-value") {
+		t.Fatalf("cleared credential_exec.env is still on disk after Save; the next Load re-arms it with stale environment:\n%s", s)
+	}
+	if !strings.Contains(s, "command: op") {
+		t.Fatal("credential_exec.command, which was not cleared, was dropped along with args/env")
+	}
 	if !strings.Contains(s, "future_field_from_a_newer_atl") {
 		t.Fatal("pruning dropped an unknown key nested inside a surviving context; that is silent credential loss from the other direction")
+	}
+}
+
+// TestKnownKeyAllowlistsMatchSchemaFields guards against the drift that
+// caused N-1: pruneKnown's allowlists (knownContextKeys etc.) are hand-kept
+// and encode both which keys are known and how deep pruning goes. A struct
+// field added without a matching allowlist entry silently stops being
+// prunable — a cleared value for it would survive on disk exactly like the
+// credential_exec sub-fields did before this fix. This test fails the
+// moment the schema and an allowlist disagree, in either direction.
+func TestKnownKeyAllowlistsMatchSchemaFields(t *testing.T) {
+	cases := []struct {
+		name  string
+		typ   reflect.Type
+		known []string
+	}{
+		{"File", reflect.TypeOf(File{}), knownFileKeys},
+		{"Context", reflect.TypeOf(Context{}), knownContextKeys},
+		{"Product", reflect.TypeOf(Product{}), knownProductKeys},
+		{"ExecSpec", reflect.TypeOf(ExecSpec{}), knownExecKeys},
+		{"OAuthSpec", reflect.TypeOf(OAuthSpec{}), knownOAuthKeys},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			want := map[string]bool{}
+			for i := 0; i < c.typ.NumField(); i++ {
+				tag := c.typ.Field(i).Tag.Get("yaml")
+				if tag == "" || tag == "-" {
+					continue
+				}
+				name := strings.Split(tag, ",")[0]
+				if name == "" {
+					continue
+				}
+				want[name] = true
+			}
+			got := map[string]bool{}
+			for _, k := range c.known {
+				got[k] = true
+			}
+			for k := range want {
+				if !got[k] {
+					t.Errorf("%s: struct field %q has no pruning allowlist entry; a cleared value for it will silently survive Save", c.name, k)
+				}
+			}
+			for k := range got {
+				if !want[k] {
+					t.Errorf("%s: pruning allowlist has stale entry %q with no matching struct field", c.name, k)
+				}
+			}
+		})
 	}
 }
 

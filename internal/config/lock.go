@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,6 +32,15 @@ func LockTimeout(dir string, timeout time.Duration) (func(), error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	ok, err := fl.TryLockContext(ctx, 50*time.Millisecond)
+	// flock's TryLockContext returns (false, ctx.Err()) when the deadline
+	// passes without acquiring the lock — that is genuine contention, not a
+	// generic failure, and must keep saying so (I-1): a script that sees
+	// "context deadline exceeded" instead of "another atl process is
+	// holding the lock" no longer knows this is a transient, retryable
+	// state rather than something broken.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("another atl process is holding the credential lock in %s; timed out after %s", dir, timeout)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("acquiring credential lock in %s: %w", dir, err)
 	}

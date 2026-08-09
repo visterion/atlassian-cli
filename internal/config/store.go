@@ -110,7 +110,23 @@ func (f *File) Save(path string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	// The rename is atomic against other processes reading the file, but
+	// without fsyncing the directory entry a power loss can still lose the
+	// rename itself even though I-3 already made the write it points at
+	// durable.
+	return syncDir(filepath.Dir(path))
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // mergeInto overlays src onto dst, recursing into nested maps so that an
@@ -127,14 +143,23 @@ func mergeInto(dst, src map[string]any) {
 	}
 }
 
-// knownFileKeys, knownContextKeys and knownProductKeys are the schema's YAML
-// keys at each nesting level. pruneKnown uses them to tell "field the schema
-// knows about but the typed value omitted" (must be deleted) apart from
-// "key the schema has never heard of" (must survive untouched).
+// knownFileKeys, knownContextKeys, knownProductKeys, knownExecKeys and
+// knownOAuthKeys are the schema's YAML keys at each nesting level. pruneKnown
+// uses them to tell "field the schema knows about but the typed value
+// omitted" (must be deleted) apart from "key the schema has never heard of"
+// (must survive untouched). Each list must match its struct's yaml tags
+// exactly — TestKnownKeyAllowlistsMatchSchemaFields fails if they drift.
 var (
 	knownFileKeys    = []string{"version", "current-context", "contexts"}
 	knownContextKeys = []string{"site", "cloud_id", "bitbucket_workspace", "email", "products", "credential_exec"}
 	knownProductKeys = []string{"credential_kind", "oauth", "access_token_expires_at", "token_expires_at", "last_rotation_at"}
+	// knownExecKeys and knownOAuthKeys cover credential_exec and oauth, the
+	// two struct-valued fields one level below a context/product. Pruning
+	// used to stop at knownContextKeys/knownProductKeys, so a cleared
+	// ExecSpec.Args or .Env (or OAuthSpec.Scopes) survived on disk — on
+	// exactly the code-execution path 0600 exists for (N-1).
+	knownExecKeys  = []string{"command", "args", "env", "timeout"}
+	knownOAuthKeys = []string{"client_id", "scopes"}
 )
 
 // pruneKnown makes the merge authoritative for keys the schema knows about:
@@ -165,6 +190,13 @@ func pruneKnown(merged, typed map[string]any) {
 		}
 		pruneKeys(mCtx, tCtx, knownContextKeys)
 
+		if mExec, ok := mCtx["credential_exec"].(map[string]any); ok {
+			if tExec, ok := tCtx["credential_exec"].(map[string]any); ok {
+				pruneKeys(mExec, tExec, knownExecKeys)
+				overwriteFlatMap(mExec, tExec, "env")
+			}
+		}
+
 		mProducts, _ := mCtx["products"].(map[string]any)
 		tProducts, _ := tCtx["products"].(map[string]any)
 		if mProducts == nil {
@@ -182,7 +214,26 @@ func pruneKnown(merged, typed map[string]any) {
 				continue
 			}
 			pruneKeys(mProd, tProd, knownProductKeys)
+
+			if mOAuth, ok := mProd["oauth"].(map[string]any); ok {
+				if tOAuth, ok := tProd["oauth"].(map[string]any); ok {
+					pruneKeys(mOAuth, tOAuth, knownOAuthKeys)
+				}
+			}
 		}
+	}
+}
+
+// overwriteFlatMap replaces dst[key] with src[key] wholesale when src has
+// it. It exists for map[string]string-valued fields like ExecSpec.Env:
+// mergeInto recurses into them like any other nested map and only adds or
+// overwrites entries, so a removed env var would otherwise survive even
+// after pruneKeys deletes the whole key when it's nil. Unlike a struct
+// section, a flat user map has no "unknown key from a newer atl" concept to
+// preserve — the typed value is always the complete, authoritative one.
+func overwriteFlatMap(dst, src map[string]any, key string) {
+	if v, ok := src[key]; ok {
+		dst[key] = v
 	}
 }
 
