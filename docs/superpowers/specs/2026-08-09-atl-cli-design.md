@@ -196,6 +196,7 @@ wird):
 | `--site` | `atl login` | Site-Host ohne Rückfrage — ohne dieses Flag ist der headless-Weg aus §4.4 auf einer frischen Maschine nicht durchführbar |
 | `--email` | `atl login` | Basic-Auth-Benutzer ohne Rückfrage, gleicher Grund |
 | `--product` | `atl login` | Produkt, für das das Credential gilt. Nötig, weil der Keyring-Schlüssel produktbezogen ist (§4.4) und der Probe nur für konfigurierte Produkte läuft |
+| `--bitbucket-workspace` | `atl login`, `atl context create` | Bitbucket-Workspace ohne Rückfrage — eigenes Feld, weil `accessible-resources` keine Workspaces liefert (§2.1) |
 | `--store` | global, nicht nur `atl login` | Die Store-Wahl wird im Kontext gespeichert (§4.2, Feld `store`); dieses Flag und `ATL_STORE` überschreiben sie für einen Aufruf |
 | `--purge` | `atl logout` | Entfernt zusätzlich die Kontextzeile aus der Config |
 | `--max-pages N` | `atl api` | Seitenlimit für `--paginate`, Default 100 |
