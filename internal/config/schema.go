@@ -44,7 +44,12 @@ type ExecSpec struct {
 	Command string            `yaml:"command"`
 	Args    []string          `yaml:"args,omitempty"`
 	Env     map[string]string `yaml:"env,omitempty"`
-	Timeout time.Duration     `yaml:"timeout,omitempty"`
+	// Timeout is a plain time.Duration, not a custom wrapper type. N-5
+	// assumed this round-trips as raw nanoseconds and can't parse the
+	// documented "10s"-style format; verified against the actual dependency
+	// (gopkg.in/yaml.v3 v3.0.1) that this is not the case — see
+	// TestExecSpecTimeoutRoundTripsAsDurationString and its comment.
+	Timeout time.Duration `yaml:"timeout,omitempty"`
 }
 
 var contextNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)

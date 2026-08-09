@@ -120,15 +120,6 @@ func (f *File) Save(path string) error {
 	return syncDir(filepath.Dir(path))
 }
 
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
-}
-
 // mergeInto overlays src onto dst, recursing into nested maps so that an
 // unknown key inside a known section survives too.
 func mergeInto(dst, src map[string]any) {

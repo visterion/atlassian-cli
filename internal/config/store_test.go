@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const sample = `version: 1
@@ -119,6 +120,95 @@ func TestSavePrunesRemovals(t *testing.T) {
 	}
 }
 
+// TestSavePrunesOneEnvVarKeepsSibling exercises overwriteFlatMap's actual
+// reason for existing (N-3): TestSavePrunesRemovals only clears Env
+// wholesale to nil, which pruneKeys already handles by deleting the whole
+// "env" key — that alone can't tell a working overwriteFlatMap apart from
+// a no-op stub. This removes one of two env vars and keeps the other,
+// which only a real key-by-key replace (not mergeInto's add/overwrite-only
+// recursive merge) gets right.
+func TestSavePrunesOneEnvVarKeepsSibling(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.yml")
+	src := `version: 1
+contexts:
+  acme:
+    credential_exec:
+      command: op
+      env:
+        KEEP_ME: keep-value
+        REMOVE_ME: remove-value
+`
+	if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	delete(f.Contexts["acme"].CredentialExec.Env, "REMOVE_ME")
+	if err := f.Save(p); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	if strings.Contains(s, "REMOVE_ME") || strings.Contains(s, "remove-value") {
+		t.Fatalf("removed env var is still on disk after Save:\n%s", s)
+	}
+	if !strings.Contains(s, "KEEP_ME") || !strings.Contains(s, "keep-value") {
+		t.Fatalf("sibling env var was dropped along with the removed one:\n%s", s)
+	}
+}
+
+// TestExecSpecTimeoutRoundTripsAsDurationString pins the requirement behind
+// N-5: the project's documented config format uses "10s"-style durations,
+// and this must parse and round-trip, not silently degrade to raw
+// nanoseconds. N-5 assumed ExecSpec.Timeout being a plain time.Duration
+// meant it couldn't; verified against gopkg.in/yaml.v3 v3.0.1 (the actual
+// dependency, see decode.go's isDuration handling and encode.go's
+// `case time.Duration: e.stringv(tag, reflect.ValueOf(value.String()))`)
+// that a plain time.Duration field already both parses "10s" on read and
+// writes "10s" on save — no custom wrapper type was needed. This test
+// exists so a future yaml.v3 upgrade that changed that behavior would be
+// caught immediately instead of silently breaking the documented format.
+func TestExecSpecTimeoutRoundTripsAsDurationString(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.yml")
+	src := `version: 1
+contexts:
+  acme:
+    credential_exec:
+      command: op
+      timeout: 10s
+`
+	if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := f.Contexts["acme"].CredentialExec.Timeout
+	if got != 10*time.Second {
+		t.Fatalf("timeout = %v, want 10s", got)
+	}
+	if err := f.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "timeout: 10s") {
+		t.Fatalf("Save did not write the documented duration format, got:\n%s", out)
+	}
+}
+
 // TestKnownKeyAllowlistsMatchSchemaFields guards against the drift that
 // caused N-1: pruneKnown's allowlists (knownContextKeys etc.) are hand-kept
 // and encode both which keys are known and how deep pruning goes. A struct
@@ -168,6 +258,76 @@ func TestKnownKeyAllowlistsMatchSchemaFields(t *testing.T) {
 			}
 		})
 	}
+}
+
+// nestedPruneSteps lists every struct-or-map-of-struct field in the schema,
+// spelled as "TypeName.FieldName", that pruneKnown actually recurses into
+// with a further prune step (whether via a dedicated knownXKeys allowlist
+// like Context.CredentialExec, or via the hand-written contexts/products
+// map walk in pruneKnown itself). TestPruneDepthCoversNestedStructFields
+// uses it to close N-4: TestKnownKeyAllowlistsMatchSchemaFields only checks
+// that a struct's *own* fields have allowlist entries, so it would stay
+// green if a brand new struct-valued field (e.g. another *Spec under
+// Product) were added to an allowlist without any pruning logic ever being
+// wired up for its own sub-fields — the exact shape of N-1.
+var nestedPruneSteps = map[string]bool{
+	"File.Contexts":          true, // contexts map walk in pruneKnown
+	"Context.Products":       true, // products map walk in pruneKnown
+	"Context.CredentialExec": true, // knownExecKeys
+	"Product.OAuth":          true, // knownOAuthKeys
+}
+
+func TestPruneDepthCoversNestedStructFields(t *testing.T) {
+	schemaPkg := reflect.TypeOf(File{}).PkgPath()
+	visited := map[reflect.Type]bool{}
+	var walk func(typ reflect.Type)
+	walk = func(typ reflect.Type) {
+		if typ.Kind() == reflect.Ptr {
+			typ = typ.Elem()
+		}
+		if typ.Kind() != reflect.Struct || visited[typ] {
+			return
+		}
+		visited[typ] = true
+		for i := 0; i < typ.NumField(); i++ {
+			field := typ.Field(i)
+			tag := field.Tag.Get("yaml")
+			if tag == "" || tag == "-" {
+				continue
+			}
+
+			ft := field.Type
+			var nested reflect.Type
+			switch ft.Kind() {
+			case reflect.Struct:
+				nested = ft
+			case reflect.Ptr:
+				if ft.Elem().Kind() == reflect.Struct {
+					nested = ft.Elem()
+				}
+			case reflect.Map:
+				et := ft.Elem()
+				if et.Kind() == reflect.Ptr && et.Elem().Kind() == reflect.Struct {
+					nested = et.Elem()
+				} else if et.Kind() == reflect.Struct {
+					nested = et
+				}
+			}
+			// Only schema-package structs count: time.Time (used for the
+			// *_at fields) is a struct too, but it's an opaque external
+			// leaf value, not a nesting level pruneKnown needs to walk.
+			if nested == nil || nested.PkgPath() != schemaPkg {
+				continue
+			}
+
+			key := typ.Name() + "." + field.Name
+			if !nestedPruneSteps[key] {
+				t.Errorf("%s is a struct-valued field with no registered nested prune step in pruneKnown; a cleared sub-field of it would silently survive Save (the N-1 shape of bug)", key)
+			}
+			walk(nested)
+		}
+	}
+	walk(reflect.TypeOf(File{}))
 }
 
 func TestSaveIsOwnerOnly(t *testing.T) {
