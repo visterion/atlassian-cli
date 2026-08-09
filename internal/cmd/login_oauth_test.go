@@ -16,6 +16,8 @@ import (
 	"github.com/ufelmann/atlassian-cli/internal/auth/store"
 	"github.com/ufelmann/atlassian-cli/internal/config"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/ufelmann/atlassian-cli/internal/product"
+	"github.com/ufelmann/atlassian-cli/internal/transport"
 )
 
 // freePort returns a port nothing is listening on. The OAuth redirect URI
@@ -157,11 +159,11 @@ func TestOAuthLoginWritesWhatItLearned(t *testing.T) {
 
 	st := openInsecureStore(t)
 	for _, kind := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
-		if _, err := st.Get(store.Key("acme", "jira", kind)); err != nil {
+		if _, err := st.Get(store.OAuthKey("acme", store.Fingerprint("client-1"), kind)); err != nil {
 			t.Fatalf("%s was not stored: %v", kind, err)
 		}
 	}
-	if got, _ := st.Get(store.Key("acme", "jira", store.KindClientSecret)); got != "s3cr3t" {
+	if got, _ := st.Get(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret)); got != "s3cr3t" {
 		t.Fatalf("the client secret must be stored so non-interactive refreshes work (spec §4.4), got %q", got)
 	}
 	if !strings.Contains(out.String(), "lapses") {
@@ -191,13 +193,19 @@ func TestOAuthLoginDeclinedIsExit2AndStoresNothing(t *testing.T) {
 }
 
 func TestOAuthLoginWrongStateIsRejected(t *testing.T) {
-	_, port := setupOAuthLogin(t)
+	calls, port := setupOAuthLogin(t)
 	fakeBrowser(t, func(*url.URL) url.Values {
 		return url.Values{"code": {"planted"}, "state": {"not-the-state-atl-sent"}}
 	})
 
 	root, _, _ := loginCmd(t, "s3cr3t", oauthLoginArgs(t, port)...)
 	err := root.Execute()
+	if code := exitcode.From(err); code != exitcode.Error {
+		t.Fatalf("exit %d, want 1: a planted redirect is not the user cancelling", code)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("%d token exchanges happened, want 0: a code atl did not ask for must never be redeemed", n)
+	}
 	if err == nil {
 		t.Fatal("a redirect with a foreign state must not be accepted: any local page that guesses the port could otherwise plant a code")
 	}
@@ -218,9 +226,10 @@ func TestOAuthLoginWithoutRefreshTokenFailsLoudly(t *testing.T) {
 	t.Setenv("ATL_STORE_FILE", filepath.Join(configDir(t), "credentials.json"))
 
 	srv := newStubTokenServer(t, `{"access_token":"a","expires_in":3600,"token_type":"Bearer","scope":"read:jira-work"}`)
-	old := oauthTokenURL
+	oldURL, oldHosts := oauthTokenURL, oauthTokenHosts
 	oauthTokenURL = srv + "/token"
-	t.Cleanup(func() { oauthTokenURL = old })
+	oauthTokenHosts = transport.Allowlist{SiteHost: "127.0.0.1"}
+	t.Cleanup(func() { oauthTokenURL, oauthTokenHosts = oldURL, oldHosts })
 
 	port := freePort(t)
 	fakeBrowser(t, func(u *url.URL) url.Values {
@@ -266,6 +275,7 @@ contexts:
     products:
       jira:
         credential_kind: atlassian-oauth
+        token_base: site
         oauth:
           client_id: client-1
           scopes: [read:jira-work, offline_access]
@@ -292,8 +302,15 @@ contexts:
 	if pc.OAuth == nil || pc.OAuth.ClientID != "client-1" {
 		t.Fatal("--renew must reuse the recorded client id rather than asking for it again")
 	}
+	// The fixture deliberately arrives with a stale api-token token_base:
+	// 3LO is gateway-only (§2.2), so leaving it would send every later
+	// request to https://{site} with a bearer token. Without this
+	// preloaded value the clearing line survived deletion untested.
+	if pc.TokenBase != "" {
+		t.Fatalf("token_base = %q; an OAuth login must clear the api-token classification", pc.TokenBase)
+	}
 	st := openInsecureStore(t)
-	if _, err := st.Get(store.Key("acme", "jira", store.KindRefresh)); err != nil {
+	if _, err := st.Get(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh)); err != nil {
 		t.Fatalf("the renewed refresh token was not stored: %v", err)
 	}
 }
@@ -353,4 +370,124 @@ func newStubTokenServer(t *testing.T, body string) string {
 		time.Sleep(10 * time.Millisecond)
 	})
 	return "http://" + ln.Addr().String()
+}
+
+// C-1 end to end: one login for two products, then a rotation. The second
+// product must find the token the first one's rotation produced and
+// exchange nothing.
+//
+// This is the case TestOAuthLoginWritesWhatItLearned could not see: it
+// creates both products but never rotates, so it was satisfied by both the
+// correct shared-grant layout and the broken per-product one.
+func TestOneGrantForTwoProductsRotatesOnceEndToEnd(t *testing.T) {
+	calls, port := setupOAuthLogin(t)
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+	root, _, _ := loginCmd(t, "s3cr3t", oauthLoginArgs(t, port)...)
+	if err := root.Execute(); err != nil {
+		t.Fatalf("oauth login: %v", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("the login itself made %d exchanges, want 1", n)
+	}
+
+	// Exactly one grant is stored, whatever the product count.
+	st := openInsecureStore(t)
+	keys, err := st.List("atl:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 3 {
+		t.Fatalf("two products of one grant must share three entries, got %v", keys)
+	}
+
+	// Drop the cached access token so the next call has to rotate.
+	refresh := newTestRoot()
+	refresh.SetOut(&strings.Builder{})
+	refresh.SetErr(&strings.Builder{})
+	refresh.SetArgs([]string{"auth", "refresh", "acme"})
+	if err := refresh.Execute(); err != nil {
+		t.Fatalf("auth refresh: %v", err)
+	}
+
+	apply := func(p product.Product) string {
+		target, err := resolveTarget(flagCmd(t, ""), p)
+		if err != nil {
+			t.Fatalf("resolveTarget %s: %v", p, err)
+		}
+		req, _ := http.NewRequest(http.MethodGet, target.BaseURL, nil)
+		if err := target.Auth.Apply(req); err != nil {
+			t.Fatalf("Apply %s: %v", p, err)
+		}
+		return req.Header.Get("Authorization")
+	}
+
+	jira := apply(product.Jira)
+	confluence := apply(product.Confluence)
+	if jira != confluence {
+		t.Fatalf("jira got %q and confluence %q: one grant issues one access token", jira, confluence)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d exchanges in total, want 2 (the login and one rotation): a second redemption of a rotated refresh token is what revokes the whole grant", n)
+	}
+}
+
+// I-1: the loopback restriction on --redirect-uri is the only thing
+// keeping the authorization code on this machine. With it removed,
+// `--redirect-uri https://evil.example/cb` sends the code straight to a
+// foreign host and the rest of the suite — which only ever uses
+// 127.0.0.1 — stays green.
+func TestRedirectURIMustBeLoopbackAndHTTP(t *testing.T) {
+	cases := []struct {
+		name, uri, wants string
+	}{
+		{"a foreign host", "https://evil.example/cb", "localhost"},
+		{"a foreign host over http", "http://evil.example/cb", "localhost"},
+		{"a non-http scheme", "myapp://callback", "http URL"},
+		// The listener binds 127.0.0.1, so accepting ::1 would mean
+		// waiting five minutes for a callback that cannot arrive.
+		{"the v6 loopback the listener does not bind", "http://[::1]:8976/cb", "localhost"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, port := setupOAuthLogin(t)
+			// Every case here must be refused before a listener exists;
+			// if that regresses, the flow would otherwise sit out the
+			// full five-minute wait before the assertions below run.
+			oldTimeout := browserFlowTimeout
+			browserFlowTimeout = 200 * time.Millisecond
+			t.Cleanup(func() { browserFlowTimeout = oldTimeout })
+			// If the guard is gone, this browser stand-in is what would
+			// carry the code away; it also proves no listener was started,
+			// because it is never called.
+			opened := false
+			old := browserOpener
+			browserOpener = func(string) error { opened = true; return nil }
+			t.Cleanup(func() { browserOpener = old })
+			_ = port
+
+			args := []string{
+				"--oauth", "--context", "acme",
+				"--site", "acme.atlassian.net", "--cloud-id", "cid-1",
+				"--client-id", "client-1", "--client-secret-stdin",
+				"--redirect-uri", c.uri,
+			}
+			root, _, _ := loginCmd(t, "s3cr3t", args...)
+			err := root.Execute()
+			if err == nil {
+				t.Fatalf("--redirect-uri %q must be refused: the authorisation code would be delivered off this machine", c.uri)
+			}
+			if code := exitcode.From(err); code != exitcode.Error {
+				t.Fatalf("exit %d, want 1", code)
+			}
+			if !strings.Contains(err.Error(), c.wants) {
+				t.Fatalf("message %q should name what is required (%q)", err.Error(), c.wants)
+			}
+			if opened {
+				t.Fatal("no browser may be opened and no listener started for a rejected redirect URI")
+			}
+			assertNothingStored(t)
+		})
+	}
 }

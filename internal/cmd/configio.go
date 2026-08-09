@@ -130,16 +130,24 @@ var saveConfigFile = func(cfg *config.File, path string) error { return cfg.Save
 func contextPrefix(name string) string { return "atl:" + name + ":" }
 
 // keyContextName extracts the context name from a keyring key, reporting
-// false for anything that is not an atl key of the documented shape.
+// false for anything that is not an atl key of a documented shape. There
+// are two: the product-scoped API-token key atl:{ctx}:{product}:{kind} and
+// the OAuth key atl:{ctx}:oauth:{fingerprint}:{kind}, which is not
+// product-scoped because a 3LO grant covers every product it was granted
+// for (store.OAuthKey). Both are owned by the context in field 2, which is
+// all this function answers.
 func keyContextName(key string) (string, bool) {
 	if !strings.HasPrefix(key, "atl:") {
 		return "", false
 	}
 	parts := strings.Split(key, ":")
-	if len(parts) != 4 || parts[1] == "" {
-		return "", false
+	switch {
+	case len(parts) == 4 && parts[1] != "":
+		return parts[1], true
+	case len(parts) == 5 && parts[1] != "" && parts[2] == store.OAuthMarker:
+		return parts[1], true
 	}
-	return parts[1], true
+	return "", false
 }
 
 // contextKeys lists every stored key belonging to name. It unions what the
@@ -165,6 +173,30 @@ func contextKeys(st store.Store, name string, cc *config.Context) []string {
 		for _, kind := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
 			add(store.Key(name, string(p), kind))
 		}
+	}
+	// The OAuth keys are not derivable from the product list — they hang
+	// off the client id — so every app the context names contributes its
+	// own set. Without this, a store whose List is incomplete would leave
+	// a live refresh token behind on logout.
+	for _, fp := range oauthFingerprints(cc) {
+		for _, kind := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
+			add(store.OAuthKey(name, fp, kind))
+		}
+	}
+	return out
+}
+
+// oauthFingerprints lists the client-id fingerprints the context's products
+// refer to, deduplicated: products sharing one app share one grant and
+// therefore one fingerprint.
+func oauthFingerprints(cc *config.Context) []string {
+	var out []string
+	for _, p := range productsOf(cc) {
+		pc := cc.Products[string(p)]
+		if pc == nil || pc.OAuth == nil || pc.OAuth.ClientID == "" {
+			continue
+		}
+		out = appendUnique(out, store.Fingerprint(pc.OAuth.ClientID))
 	}
 	return out
 }

@@ -98,12 +98,25 @@ func NewLoginCommand() *cobra.Command {
 	f := &loginFlags{}
 	c := &cobra.Command{
 		Use:   "login",
-		Short: "Log in to an Atlassian site with an API token",
+		Short: "Log in to an Atlassian site with OAuth or an API token",
 		Long: "Log in to an Atlassian site.\n\n" +
-			"The token is read from stdin with --token-stdin or, at a terminal,\n" +
-			"from a hidden prompt. It is never taken from an argument.\n\n" +
-			"atl asks how long the token is valid (1-365 days) so it can warn\n" +
-			"before it expires; without an answer there is no warning.",
+			"Prefer --oauth when you are at a terminal: atl refreshes an OAuth\n" +
+			"credential by itself, so you sign in far less often. Use an API token\n" +
+			"for headless and CI use, and for Bitbucket, which Atlassian OAuth\n" +
+			"does not authenticate against at all.\n\n" +
+			"--oauth is bring-your-own-app: register a 3LO app in the Atlassian\n" +
+			"Developer Console, pass its id with --client-id and its secret with\n" +
+			"--client-secret-stdin or --client-secret-file. Register the callback\n" +
+			"URL there exactly as --redirect-uri gives it, path included --\n" +
+			"Atlassian matches it verbatim. Atlassian 3LO has no PKCE and no\n" +
+			"device flow, so a publicly distributed binary cannot ship a secret.\n\n" +
+			"The API token is read from stdin with --token-stdin or, at a terminal,\n" +
+			"from a hidden prompt. It is never taken from an argument, and neither\n" +
+			"is the client secret.\n\n" +
+			"For an API token atl asks how long it is valid (1-365 days) so it can\n" +
+			"warn before it expires; without an answer there is no warning. An\n" +
+			"OAuth grant has no expiry date to warn about, only a 90-day window\n" +
+			"that every use resets -- `atl auth status` shows where it stands.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runLogin(cmd, f) },
 	}
@@ -702,9 +715,18 @@ func newAuthRefreshCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Two products sharing one 3LO grant share one cached access
+			// token, so the keys are deduplicated before deleting: without
+			// that, the second product would find its own key already gone
+			// and the count would claim more than was there.
 			var dropped []string
+			seen := map[string]bool{}
 			for _, p := range productsOf(cc) {
-				key := store.Key(name, string(p), store.KindAccess)
+				key := credentialKeyFor(name, cc, p, store.KindAccess)
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
 				if _, err := st.Get(key); err != nil {
 					continue
 				}
@@ -834,7 +856,7 @@ func runAuthStatus(cmd *cobra.Command) error {
 				}
 			}
 			if scan.modeReadable(cc.Store) {
-				stored := anyStoreHas(scan.Stores, store.Key(name, string(p), store.KindRefresh))
+				stored := anyStoreHas(scan.Stores, credentialKeyFor(name, cc, p, store.KindRefresh))
 				ps.Stored = &stored
 				ps.StoreReadable = true
 			}

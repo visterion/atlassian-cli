@@ -5,6 +5,8 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -28,8 +30,42 @@ var (
 	ErrUnavailable = errors.New("no OS keyring available")
 )
 
+// Key names a product-scoped credential: atl:{context}:{product}:{kind}.
+// This is the right shape for API tokens, where one credential really does
+// belong to one product.
 func Key(context, product string, kind Kind) string {
 	return fmt.Sprintf("atl:%s:%s:%s", context, product, kind)
+}
+
+// OAuthMarker is the third field of an OAuth key. It can never collide with
+// a product name, which is what lets one parser read both shapes.
+const OAuthMarker = "oauth"
+
+// OAuthKey names an OAuth credential: atl:{context}:oauth:{fingerprint}:{kind}.
+//
+// OAuth is deliberately NOT product-scoped. A 3LO grant belongs to the user
+// and the app, and its scopes span Jira and Confluence together, so there is
+// exactly one refresh token for all of them. Storing it per product wrote
+// the same rotating token under two keys; the first rotation left the second
+// key holding a deactivated token, and redeeming that outside Atlassian's
+// ten-minute leeway is what Atlassian treats as a compromise and answers by
+// revoking the entire grant (spec §2.1, §4.6). The lock cannot help there:
+// it serialises processes, and this divergence came from two keys.
+//
+// The fingerprint keeps two different apps in one context apart. It is a
+// hash rather than the client id itself so the key cannot carry a ':' and
+// stays a bounded length whatever the id looks like.
+func OAuthKey(context, fingerprint string, kind Kind) string {
+	return fmt.Sprintf("atl:%s:%s:%s:%s", context, OAuthMarker, fingerprint, kind)
+}
+
+// Fingerprint reduces an OAuth client id to a short, stable, ':'-free label
+// for use inside a key. It is not a secret (the client id is not one
+// either), and it is truncated because it only has to separate the handful
+// of apps one context could plausibly use.
+func Fingerprint(clientID string) string {
+	sum := sha256.Sum256([]byte(clientID))
+	return hex.EncodeToString(sum[:6])
 }
 
 type Store interface {

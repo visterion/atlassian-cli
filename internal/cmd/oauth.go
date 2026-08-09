@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/ufelmann/atlassian-cli/internal/auth"
+	"github.com/ufelmann/atlassian-cli/internal/auth/store"
 	"github.com/ufelmann/atlassian-cli/internal/config"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
 	"github.com/ufelmann/atlassian-cli/internal/product"
@@ -29,6 +30,12 @@ const rotationLockTimeout = 30 * time.Second
 var (
 	oauthTokenURL     = auth.AtlassianTokenURL
 	oauthAuthorizeURL = auth.AtlassianAuthorizeURL
+	// oauthTokenHosts gates which host may receive the client secret and
+	// the refresh token, which travel in the exchange's *body* and are
+	// therefore invisible to the transport's own header-based check
+	// (§4.5). nil means the fixed allowlist — auth.atlassian.com — which
+	// is what ships; a test replaces it only together with oauthTokenURL.
+	oauthTokenHosts transport.HostChecker
 )
 
 // configOAuthState stores the two pieces of OAuth bookkeeping that are not
@@ -93,6 +100,21 @@ func (s configOAuthState) Record(accessExpiresAt, rotatedAt time.Time) error {
 	return saveConfigFile(cfg, s.path)
 }
 
+// credentialKeyFor names the store entry holding kind for product p of
+// context name. There are two shapes and the credential kind decides
+// which: an API token is product-scoped, while a 3LO grant is scoped to
+// the app and shared by every product it covers (store.OAuthKey). Every
+// command that reaches into the store for a product — status, logout,
+// refresh — has to ask this rather than assume, or it reports and deletes
+// keys nothing ever wrote.
+func credentialKeyFor(name string, cc *config.Context, p product.Product, kind store.Kind) string {
+	pc := productConfig(cc, p)
+	if pc.CredentialKind == kindAtlassianOAuth && pc.OAuth != nil && pc.OAuth.ClientID != "" {
+		return store.OAuthKey(name, store.Fingerprint(pc.OAuth.ClientID), kind)
+	}
+	return store.Key(name, string(p), kind)
+}
+
 // newAtlassianOAuth builds the 3LO authenticator for one product of one
 // context out of the config, the credential store and the cross-process
 // lock.
@@ -128,9 +150,10 @@ func newAtlassianOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 		Lock: func() (func(), error) {
 			return config.LockTimeout(dir, rotationLockTimeout)
 		},
-		TokenURL: oauthTokenURL,
-		Client:   transport.New(transport.Options{Allowlist: transport.Allowlist{SiteHost: cc.Site}}),
-		Stderr:   errStream(cmd),
+		TokenURL:  oauthTokenURL,
+		Allowlist: oauthTokenHosts,
+		Client:    transport.New(transport.Options{Allowlist: transport.Allowlist{SiteHost: cc.Site}}),
+		Stderr:    errStream(cmd),
 	})
 }
 

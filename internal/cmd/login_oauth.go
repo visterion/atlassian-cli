@@ -32,8 +32,10 @@ const defaultRedirectURI = "http://localhost:8976/callback"
 
 // browserFlowTimeout bounds the wait for the redirect. Someone who has
 // walked away should get a message and exit 2, not a process that lives
-// forever holding a listening socket.
-const browserFlowTimeout = 5 * time.Minute
+// forever holding a listening socket. It is a variable so a test that
+// asserts a *rejection* before the flow ever starts fails in milliseconds
+// instead of waiting out the real timeout.
+var browserFlowTimeout = 5 * time.Minute
 
 // defaultScopes are the classic 3LO scopes each product needs for the
 // read-only commands atl ships. They are a starting point, not a claim
@@ -127,7 +129,7 @@ func runOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 		return err
 	}
 
-	res, err := auth.ExchangeAuthorizationCode(cmd.Context(), client, oauthTokenURL, clientID, secret, code, redirectURI)
+	res, err := auth.ExchangeAuthorizationCode(cmd.Context(), client, oauthTokenURL, oauthTokenHosts, clientID, secret, code, redirectURI)
 	if err != nil {
 		return err
 	}
@@ -141,29 +143,31 @@ func runOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 	now := timeNow()
 	accessExpiry := now.Add(time.Duration(res.ExpiresIn) * time.Second).UTC()
 
+	// One grant, one set of keys, however many products it covers. Writing
+	// it per product is what made the first rotation leave the other
+	// product holding a deactivated refresh token (store.OAuthKey).
+	fingerprint := store.Fingerprint(clientID)
 	var undo storeUndo
 	cachedAccess := true
-	for _, p := range products {
-		if err := undo.set(st, store.Key(name, string(p), store.KindRefresh), res.RefreshToken); err != nil {
-			undo.rollback(st)
-			return exitcode.NewError(fmt.Errorf("storing the %s refresh token: %w", p, err))
-		}
-		if err := undo.set(st, store.Key(name, string(p), store.KindClientSecret), secret); err != nil {
-			undo.rollback(st)
-			// The secret is not optional: every refresh needs it, so a
-			// login that cannot store it produces a context that dies at
-			// the first rotation (spec §4.4).
-			return exitcode.NewError(fmt.Errorf("storing the %s OAuth client secret: %w", p, err))
-		}
-		// V-1 (spec §9): if a real access token exceeds the keyring's
-		// 2560-byte blob limit this Set fails, and the documented fallback
-		// applies — no cached access token, one rotation per invocation.
-		// That is a degradation, not a failed login, so it is reported and
-		// the login continues.
-		if err := undo.set(st, store.Key(name, string(p), store.KindAccess), res.AccessToken); err != nil {
-			cachedAccess = false
-			fmt.Fprintf(cmd.ErrOrStderr(), "atl: the %s access token could not be cached (%v); every invocation will refresh instead\n", p, err)
-		}
+	if err := undo.set(st, store.OAuthKey(name, fingerprint, store.KindRefresh), res.RefreshToken); err != nil {
+		undo.rollback(st)
+		return exitcode.NewError(fmt.Errorf("storing the refresh token: %w", err))
+	}
+	if err := undo.set(st, store.OAuthKey(name, fingerprint, store.KindClientSecret), secret); err != nil {
+		undo.rollback(st)
+		// The secret is not optional: every refresh needs it, so a login
+		// that cannot store it produces a context that dies at the first
+		// rotation (spec §4.4).
+		return exitcode.NewError(fmt.Errorf("storing the OAuth client secret: %w", err))
+	}
+	// V-1 (spec §9): if a real access token exceeds the keyring's
+	// 2560-byte blob limit this Set fails, and the documented fallback
+	// applies — no cached access token, one rotation per invocation. That
+	// is a degradation, not a failed login, so it is reported and the login
+	// continues.
+	if err := undo.set(st, store.OAuthKey(name, fingerprint, store.KindAccess), res.AccessToken); err != nil {
+		cachedAccess = false
+		fmt.Fprintf(cmd.ErrOrStderr(), "atl: the access token could not be cached (%v); every invocation will refresh instead\n", err)
 	}
 
 	err = withConfig(func(cfg *config.File, _ string) error {
@@ -356,8 +360,15 @@ func authorizeInBrowser(cmd *cobra.Command, clientID string, scopes []string, re
 	if err != nil || u.Scheme != "http" || u.Hostname() == "" {
 		return "", exitcode.NewError(fmt.Errorf("--redirect-uri %q must be an http URL on localhost, registered identically in the Developer Console", redirectURI))
 	}
-	if h := u.Hostname(); h != "localhost" && h != "127.0.0.1" && h != "::1" {
-		return "", exitcode.NewError(fmt.Errorf("--redirect-uri %q must point at the loopback interface: atl listens on it itself", redirectURI))
+	// Loopback only, and only the two forms this function then listens on.
+	// This is the single thing keeping the authorisation code on this
+	// machine: a --redirect-uri pointing anywhere else would have Atlassian
+	// deliver the code straight to that host. "::1" is refused too — the
+	// listener below binds 127.0.0.1, so accepting it produced a login that
+	// waited out the whole timeout for a callback that could not arrive
+	// (review round 1, I-1 and minor).
+	if h := u.Hostname(); h != "localhost" && h != "127.0.0.1" {
+		return "", exitcode.NewError(fmt.Errorf("--redirect-uri %q must point at localhost or 127.0.0.1: atl listens on that address itself", redirectURI))
 	}
 	port := u.Port()
 	if port == "" {
@@ -396,6 +407,16 @@ func awaitAuthorizationCode(cmd *cobra.Command, ln net.Listener, path, state str
 		err  error
 	}
 	results := make(chan result, 1)
+	// Only the first answer is kept. A second callback — a reload, a
+	// double redirect — must not block its handler forever on a channel
+	// nobody reads again, which is what a bare send on a buffered-by-one
+	// channel would do (review round 1, minor).
+	send := func(r result) {
+		select {
+		case results <- r:
+		default:
+		}
+	}
 
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if path != "" && r.URL.Path != path {
@@ -403,23 +424,27 @@ func awaitAuthorizationCode(cmd *cobra.Command, ln net.Listener, path, state str
 			return
 		}
 		q := r.URL.Query()
+		// The state is checked first, before the error branch: without
+		// that, any local page could abort someone's login with a bare
+		// GET /callback?error=x. Fail-closed either way, but a stranger
+		// should not be able to cancel it at all.
+		if q.Get("state") != state {
+			// The same check is what stops a code from somewhere else
+			// being exchanged and stored as this user's credential.
+			reply(w, "This redirect did not match the request atl made. Nothing was stored.")
+			send(result{err: exitcode.NewError(errors.New("the OAuth redirect carried the wrong state parameter and was ignored"))})
+			return
+		}
 		switch {
 		case q.Get("error") != "":
 			reply(w, "Authorisation was declined. You can close this tab and return to the terminal.")
-			results <- result{err: exitcode.NewCancel(fmt.Errorf("the authorisation was declined (%s)", transport.Redact(q.Get("error"))))}
-		case q.Get("state") != state:
-			// The state check is the only thing standing between this
-			// listener and any local page that can guess the port: without
-			// it, a code from somewhere else would be exchanged and stored
-			// as this user's credential.
-			reply(w, "This redirect did not match the request atl made. Nothing was stored.")
-			results <- result{err: exitcode.NewError(errors.New("the OAuth redirect carried the wrong state parameter and was ignored"))}
+			send(result{err: exitcode.NewCancel(fmt.Errorf("the authorisation was declined (%s)", transport.Redact(q.Get("error"))))})
 		case q.Get("code") == "":
 			reply(w, "This redirect carried no authorisation code.")
-			results <- result{err: exitcode.NewError(errors.New("the OAuth redirect carried no authorisation code"))}
+			send(result{err: exitcode.NewError(errors.New("the OAuth redirect carried no authorisation code"))})
 		default:
 			reply(w, "atl is authorised. You can close this tab and return to the terminal.")
-			results <- result{code: q.Get("code")}
+			send(result{code: q.Get("code")})
 		}
 	})}
 	go func() { _ = srv.Serve(ln) }()

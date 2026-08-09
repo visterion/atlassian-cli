@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ufelmann/atlassian-cli/internal/auth/store"
+	"github.com/ufelmann/atlassian-cli/internal/transport"
 )
 
 // V-1 (blocking for spec §4.4): do a real Atlassian 3LO refresh token, the
@@ -45,14 +46,13 @@ func TestV1TokenSizes(t *testing.T) {
 		t.Skip("V-1 needs ATL_IT_OAUTH_CLIENT_ID, ATL_IT_OAUTH_CLIENT_SECRET and ATL_IT_OAUTH_REFRESH_TOKEN")
 	}
 
-	tokenURL := os.Getenv("ATL_IT_OAUTH_TOKEN_URL")
-	if tokenURL == "" {
-		tokenURL = AtlassianTokenURL
-	}
+	tokenURL := AtlassianTokenURL
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	res, err := exchange(ctx, &http.Client{Timeout: 30 * time.Second}, tokenURL, map[string]string{
+	// The fixed allowlist, i.e. what the shipped CLI uses: this measurement
+	// only means something against the real endpoint.
+	res, err := exchange(ctx, &http.Client{Timeout: 30 * time.Second}, tokenURL, transport.Allowlist{}, map[string]string{
 		"grant_type":    "refresh_token",
 		"client_id":     clientID,
 		"client_secret": clientSecret,

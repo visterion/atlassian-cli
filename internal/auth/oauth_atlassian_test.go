@@ -20,7 +20,15 @@ import (
 	"github.com/ufelmann/atlassian-cli/internal/config"
 	"github.com/ufelmann/atlassian-cli/internal/critical"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/ufelmann/atlassian-cli/internal/transport"
 )
+
+// loopbackAllowed lets the token exchange reach the httptest servers in
+// this file. Production passes no allowlist at all, which means the fixed
+// list from internal/transport (auth.atlassian.com and friends) — see
+// TestOAuthTokenEndpointHostIsCheckedAgainstTheAllowlist for the guard
+// that keeps that from being bypassable.
+var loopbackAllowed = transport.Allowlist{SiteHost: "127.0.0.1"}
 
 // --- helpers ---------------------------------------------------------------
 
@@ -163,12 +171,19 @@ func (l *countingLock) acquire() (func(), error) {
 	return func() {}, nil
 }
 
+// oauthKey is the key shape the authenticator uses: one grant per context
+// and app, shared by every product it covers (store.OAuthKey). "cid" is the
+// client id every test in this file logs in with.
+func oauthKey(kind store.Kind) string {
+	return store.OAuthKey("acme", store.Fingerprint("cid"), kind)
+}
+
 func seedStore(t *testing.T, st store.Store, ctxName, prod, refresh, secret string) {
 	t.Helper()
-	if err := st.Set(store.Key(ctxName, prod, store.KindRefresh), refresh); err != nil {
+	if err := st.Set(oauthKey(store.KindRefresh), refresh); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Set(store.Key(ctxName, prod, store.KindClientSecret), secret); err != nil {
+	if err := st.Set(oauthKey(store.KindClientSecret), secret); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -195,7 +210,7 @@ func TestOAuthAppliesBearerAndKind(t *testing.T) {
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: &memState{}, Lock: lock.acquire,
-		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -223,7 +238,7 @@ func TestOAuthSecondInvocationNoTokenEndpointCall(t *testing.T) {
 		a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 			Context: "acme", Product: "jira", ClientID: "cid",
 			Store: st, State: state, Lock: lock.acquire,
-			Client: srv.Client(), TokenURL: srv.tokenURL(),
+			Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -261,7 +276,7 @@ func TestOAuthExpiredAccessTokenRotatesAndPersistsBoth(t *testing.T) {
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: state, Lock: lock.acquire,
-		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 		Now: func() time.Time { return now },
 	})
 	if err != nil {
@@ -269,10 +284,10 @@ func TestOAuthExpiredAccessTokenRotatesAndPersistsBoth(t *testing.T) {
 	}
 	applyOnce(t, a)
 
-	if got, _ := st.Get(store.Key("acme", "jira", store.KindRefresh)); got != "refresh-1" {
+	if got, _ := st.Get(oauthKey(store.KindRefresh)); got != "refresh-1" {
 		t.Fatalf("the rotated refresh token must replace the old one, store holds %q", got)
 	}
-	if got, _ := st.Get(store.Key("acme", "jira", store.KindAccess)); got != "access-1" {
+	if got, _ := st.Get(oauthKey(store.KindAccess)); got != "access-1" {
 		t.Fatalf("the access token must be cached in the store, store holds %q", got)
 	}
 	expiry, rotated, n := state.snapshot()
@@ -293,7 +308,7 @@ func TestOAuthAccessTokenWithinSkewIsNotReused(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
 	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
-	if err := st.Set(store.Key("acme", "jira", store.KindAccess), "stale"); err != nil {
+	if err := st.Set(oauthKey(store.KindAccess), "stale"); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
@@ -303,7 +318,7 @@ func TestOAuthAccessTokenWithinSkewIsNotReused(t *testing.T) {
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: state, Lock: lock.acquire,
-		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 		Now: func() time.Time { return now },
 	})
 	if err != nil {
@@ -317,13 +332,13 @@ func TestOAuthAccessTokenWithinSkewIsNotReused(t *testing.T) {
 	srv2 := newTokenServer(t, "refresh-0")
 	st2 := store.NewFake()
 	seedStore(t, st2, "acme", "jira", "refresh-0", "s3cr3t")
-	if err := st2.Set(store.Key("acme", "jira", store.KindAccess), "fresh"); err != nil {
+	if err := st2.Set(oauthKey(store.KindAccess), "fresh"); err != nil {
 		t.Fatal(err)
 	}
 	a2, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st2, State: &memState{expiry: now.Add(90 * time.Second)}, Lock: (&countingLock{}).acquire,
-		Client: srv2.Client(), TokenURL: srv2.tokenURL(),
+		Client: srv2.Client(), TokenURL: srv2.tokenURL(), Allowlist: loopbackAllowed,
 		Now: func() time.Time { return now },
 	})
 	if err != nil {
@@ -346,7 +361,7 @@ func TestRefreshRotationLockTimeoutExitIs1(t *testing.T) {
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: &memState{}, Lock: lock.acquire,
-		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -371,7 +386,7 @@ func TestOAuthInvalidGrantIsExit4AndNamesTheWayBack(t *testing.T) {
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
-		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -392,7 +407,7 @@ func TestOAuthInvalidGrantIsExit4AndNamesTheWayBack(t *testing.T) {
 	// The old refresh token must still be there: nothing was learned that
 	// justifies destroying it, and a keyring the user can still export is
 	// better than an empty one.
-	if got, _ := st.Get(store.Key("acme", "jira", store.KindRefresh)); got != "stale-refresh" {
+	if got, _ := st.Get(oauthKey(store.KindRefresh)); got != "stale-refresh" {
 		t.Fatalf("a rejected exchange must not delete the stored refresh token, store holds %q", got)
 	}
 }
@@ -406,7 +421,7 @@ func TestOAuthTokenEndpointUnreachableIsExit1NotExit4(t *testing.T) {
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
-		Client: &http.Client{Timeout: 5 * time.Second}, TokenURL: url,
+		Client: &http.Client{Timeout: 5 * time.Second}, TokenURL: url, Allowlist: loopbackAllowed,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -429,7 +444,7 @@ func TestOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts(t *testing.T) 
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
-		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -446,12 +461,12 @@ func TestOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts(t *testing.T) 
 	base := store.NewFake()
 	seedStore(t, base, "acme", "jira", "refresh-0", "s3cr3t")
 	broken := &failingStore{Store: base, getErr: map[string]error{
-		store.Key("acme", "jira", store.KindRefresh): errors.New("keyring is locked"),
+		oauthKey(store.KindRefresh): errors.New("keyring is locked"),
 	}}
 	a2, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: broken, State: &memState{}, Lock: (&countingLock{}).acquire,
-		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -475,7 +490,7 @@ func TestOAuthAccessTokenTooBigDegradesToMemoryOnly(t *testing.T) {
 	base := store.NewFake()
 	seedStore(t, base, "acme", "jira", "refresh-0", "s3cr3t")
 	st := &failingStore{Store: base, setErr: map[string]error{
-		store.Key("acme", "jira", store.KindAccess): store.ErrTooBig,
+		oauthKey(store.KindAccess): store.ErrTooBig,
 	}}
 	state := &memState{}
 	var warn strings.Builder
@@ -484,7 +499,7 @@ func TestOAuthAccessTokenTooBigDegradesToMemoryOnly(t *testing.T) {
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: state, Lock: (&countingLock{}).acquire,
-		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 		Now: func() time.Time { return now }, Stderr: &warn,
 	})
 	if err != nil {
@@ -507,7 +522,7 @@ func TestOAuthAccessTokenTooBigDegradesToMemoryOnly(t *testing.T) {
 	if !strings.Contains(warn.String(), "could not be cached") {
 		t.Fatalf("the degradation must be visible on stderr, got %q", warn.String())
 	}
-	if got, _ := base.Get(store.Key("acme", "jira", store.KindRefresh)); got != "refresh-1" {
+	if got, _ := base.Get(oauthKey(store.KindRefresh)); got != "refresh-1" {
 		t.Fatalf("the new refresh token must still be persisted, got %q", got)
 	}
 	// The stale access entry is removed so the store and the recorded
@@ -516,7 +531,7 @@ func TestOAuthAccessTokenTooBigDegradesToMemoryOnly(t *testing.T) {
 	st.deleteMu.Lock()
 	deletes := append([]string(nil), st.deletes...)
 	st.deleteMu.Unlock()
-	if len(deletes) != 1 || deletes[0] != store.Key("acme", "jira", store.KindAccess) {
+	if len(deletes) != 1 || deletes[0] != oauthKey(store.KindAccess) {
 		t.Fatalf("deletes were %v, want only the access key", deletes)
 	}
 }
@@ -528,14 +543,14 @@ func TestOAuthUnreadableStateRotatesRatherThanFailing(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
 	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
-	if err := st.Set(store.Key("acme", "jira", store.KindAccess), "unusable"); err != nil {
+	if err := st.Set(oauthKey(store.KindAccess), "unusable"); err != nil {
 		t.Fatal(err)
 	}
 	state := &memState{readErr: errors.New("config.yml is unreadable")}
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: state, Lock: (&countingLock{}).acquire,
-		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -582,7 +597,7 @@ func TestSigintDuringRotationDeferred(t *testing.T) {
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: state, Lock: (&countingLock{}).acquire,
-		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -592,7 +607,7 @@ func TestSigintDuringRotationDeferred(t *testing.T) {
 	}
 	persistedAt := next()
 
-	if got, _ := st.Get(store.Key("acme", "jira", store.KindRefresh)); got != "refresh-1" {
+	if got, _ := st.Get(oauthKey(store.KindRefresh)); got != "refresh-1" {
 		t.Fatalf("the new refresh token must have been written, store holds %q", got)
 	}
 	mu.Lock()
@@ -729,7 +744,7 @@ func TestRefreshRotationTwoProcessesRace(t *testing.T) {
 	}
 	// The store must hold the *new* refresh token exactly once; a second
 	// redemption would have produced refresh-2 here.
-	if got, _ := st.Get(store.Key("acme", "jira", store.KindRefresh)); got != "refresh-1" {
+	if got, _ := st.Get(oauthKey(store.KindRefresh)); got != "refresh-1" {
 		t.Fatalf("store holds refresh token %q, want refresh-1", got)
 	}
 }
@@ -753,9 +768,10 @@ func TestRotateChildHelper(t *testing.T) {
 		Lock: func() (func(), error) {
 			return config.LockTimeout(dir, 20*time.Second)
 		},
-		Client:   &http.Client{Timeout: 20 * time.Second},
-		TokenURL: os.Getenv("ATL_TEST_ROTATE_TOKEN_URL"),
-		Stderr:   os.Stderr,
+		Client:    &http.Client{Timeout: 20 * time.Second},
+		Allowlist: loopbackAllowed,
+		TokenURL:  os.Getenv("ATL_TEST_ROTATE_TOKEN_URL"),
+		Stderr:    os.Stderr,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -768,4 +784,90 @@ func TestRotateChildHelper(t *testing.T) {
 		t.Fatalf("child rotation: %v", err)
 	}
 	fmt.Printf("TOKEN=%s\n", strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
+}
+
+// C-1: one 3LO grant, two products. The grant belongs to the user and the
+// app, not to Jira or Confluence, so after Jira has rotated, Confluence
+// must find the rotated token and exchange nothing. Under the old
+// product-scoped key shape the Confluence key still held the token Jira
+// had just deactivated, and redeeming it outside Atlassian's ten-minute
+// leeway is what revokes the whole grant.
+func TestOneGrantSharedByTwoProductsRotatesOnce(t *testing.T) {
+	srv := newTokenServer(t, "refresh-0")
+	st := store.NewFake()
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	state := &memState{}
+	lock := &countingLock{}
+
+	build := func(prod string) Authenticator {
+		a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
+			Context: "acme", Product: prod, ClientID: "cid",
+			Store: st, State: state, Lock: lock.acquire,
+			Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	if got := applyOnce(t, build("jira")); got != "Bearer access-1" {
+		t.Fatalf("jira got %q", got)
+	}
+	// A fresh authenticator for the other product, as a second command in
+	// the same run (or the next invocation) would build.
+	if got := applyOnce(t, build("confluence")); got != "Bearer access-1" {
+		t.Fatalf("confluence got %q, want the token jira's rotation produced", got)
+	}
+	if n := srv.calls.Load(); n != 1 {
+		t.Fatalf("%d token endpoint calls for two products of one grant, want 1: a second redemption of a rotated refresh token is what revokes the grant", n)
+	}
+	if got, _ := st.Get(oauthKey(store.KindRefresh)); got != "refresh-1" {
+		t.Fatalf("the shared key holds %q", got)
+	}
+	// And there is exactly one grant in the store, not one per product.
+	keys, err := st.List("atl:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		if strings.Contains(k, ":jira:") || strings.Contains(k, ":confluence:") {
+			t.Fatalf("OAuth credentials must not be product-scoped, found %q", k)
+		}
+	}
+}
+
+// The token exchange puts the client secret and the refresh token in its
+// request body, where internal/transport's own check — which only inspects
+// requests carrying an Authorization header — cannot see them. Without
+// this guard, a token URL pointing anywhere would post them there.
+func TestOAuthTokenEndpointHostIsCheckedAgainstTheAllowlist(t *testing.T) {
+	srv := newTokenServer(t, "refresh-0")
+	st := store.NewFake()
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+
+	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
+		Context: "acme", Product: "jira", ClientID: "cid",
+		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
+		Client: srv.Client(), TokenURL: srv.tokenURL(),
+		// No allowlist: the shipped default, i.e. the fixed host list,
+		// which does not include this test server.
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	applyErr := a.Apply(req)
+	if applyErr == nil {
+		t.Fatal("an off-allowlist token endpoint must not receive the client secret")
+	}
+	if code := exitcode.From(applyErr); code != exitcode.Error {
+		t.Fatalf("exit %d, want 1", code)
+	}
+	if n := srv.calls.Load(); n != 0 {
+		t.Fatalf("%d requests reached the endpoint, want 0: the check must happen before anything is sent", n)
+	}
+	if !strings.Contains(applyErr.Error(), "allowlist") {
+		t.Fatalf("got %q", applyErr.Error())
+	}
 }

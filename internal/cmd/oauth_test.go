@@ -16,6 +16,7 @@ import (
 	"github.com/ufelmann/atlassian-cli/internal/auth/store"
 	"github.com/ufelmann/atlassian-cli/internal/config"
 	"github.com/ufelmann/atlassian-cli/internal/product"
+	"github.com/ufelmann/atlassian-cli/internal/transport"
 )
 
 // No t.Parallel in this package (see api_test.go): these tests move
@@ -51,9 +52,12 @@ func fakeTokenEndpoint(t *testing.T, calls *atomic.Int64) string {
 		fmt.Fprintf(w, `{"access_token":"access-%d","refresh_token":"refresh-%d","expires_in":3600,"token_type":"Bearer"}`, n, n)
 	}))
 	t.Cleanup(srv.Close)
-	old := oauthTokenURL
+	oldURL, oldHosts := oauthTokenURL, oauthTokenHosts
 	oauthTokenURL = srv.URL + "/token"
-	t.Cleanup(func() { oauthTokenURL = old })
+	// The endpoint and the hosts it is allowed to live on are replaced
+	// together: production overrides neither.
+	oauthTokenHosts = transport.Allowlist{SiteHost: "127.0.0.1"}
+	t.Cleanup(func() { oauthTokenURL, oauthTokenHosts = oldURL, oldHosts })
 	return srv.URL
 }
 
@@ -90,10 +94,10 @@ func TestResolveTargetOAuthRotatesAndRecordsWhatItLearned(t *testing.T) {
 	fakeTokenEndpoint(t, &calls)
 
 	st := openInsecureStore(t)
-	if err := st.Set(store.Key("acme", "jira", store.KindRefresh), "refresh-0"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh), "refresh-0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Set(store.Key("acme", "jira", store.KindClientSecret), "s3cr3t"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -120,10 +124,10 @@ func TestResolveTargetOAuthRotatesAndRecordsWhatItLearned(t *testing.T) {
 		t.Fatalf("Authorization = %q, want the bearer access token", got)
 	}
 
-	if got, _ := st.Get(store.Key("acme", "jira", store.KindRefresh)); got != "refresh-1" {
+	if got, _ := st.Get(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh)); got != "refresh-1" {
 		t.Fatalf("the store holds refresh token %q, want the rotated one", got)
 	}
-	if got, _ := st.Get(store.Key("acme", "jira", store.KindAccess)); got != "access-1" {
+	if got, _ := st.Get(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindAccess)); got != "access-1" {
 		t.Fatalf("the store holds access token %q, want it cached", got)
 	}
 
@@ -247,10 +251,10 @@ func TestResolveTargetEmitsTheGrantHintOnStderr(t *testing.T) {
 	var calls atomic.Int64
 	fakeTokenEndpoint(t, &calls)
 	st := openInsecureStore(t)
-	if err := st.Set(store.Key("acme", "jira", store.KindRefresh), "refresh-0"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh), "refresh-0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Set(store.Key("acme", "jira", store.KindClientSecret), "s3cr3t"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -348,7 +352,7 @@ func TestAuthStatusShowsTheComputedGrantLapseDate(t *testing.T) {
 	t.Setenv("ATL_CONTEXT", "")
 	t.Setenv("ATL_STORE", "")
 	st := openInsecureStore(t)
-	if err := st.Set(store.Key("acme", "jira", store.KindRefresh), "refresh-0"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh), "refresh-0"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -398,10 +402,10 @@ func TestAuthRefreshForcesTheNextRotation(t *testing.T) {
 	fakeTokenEndpoint(t, &calls)
 
 	st := openInsecureStore(t)
-	if err := st.Set(store.Key("acme", "jira", store.KindRefresh), "refresh-0"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh), "refresh-0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Set(store.Key("acme", "jira", store.KindClientSecret), "s3cr3t"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -434,5 +438,72 @@ func TestAuthRefreshForcesTheNextRotation(t *testing.T) {
 	}
 	if n := calls.Load(); n != 2 {
 		t.Fatalf("%d token endpoint calls, want 2", n)
+	}
+}
+
+// The config-derived half of contextKeys is what still finds an OAuth
+// grant when the store's own enumeration is incomplete — a real backend
+// property, which is why logout unions the two sources. The OAuth keys
+// hang off the client id rather than the product list, so they have to be
+// derived separately; without that, a live refresh token survives a
+// logout on any store that cannot list.
+func TestLogoutFindsTheOAuthGrantWithoutEnumeration(t *testing.T) {
+	writeConfig(t, oauthConfig)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	inner := store.NewFake()
+	fp := store.Fingerprint("client-1")
+	for _, k := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
+		if err := inner.Set(store.OAuthKey("acme", fp, k), "value"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return nonListingStore{inner}, nil }
+	t.Cleanup(func() { openStore = prev })
+
+	cmd := NewLogoutCommand()
+	cmd.SetOut(&strings.Builder{})
+	cmd.SetErr(&strings.Builder{})
+	cmd.SetArgs([]string{"acme"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	for _, k := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
+		if _, err := inner.Get(store.OAuthKey("acme", fp, k)); err == nil {
+			t.Errorf("the OAuth %s survived a logout on a store that cannot enumerate", k)
+		}
+	}
+}
+
+// `atl context rename` re-keys the store because the context name is part
+// of every key (spec §4.4b). An OAuth grant has a different key shape, and
+// a rename that missed it would be a silent logout with a live refresh
+// token stranded under a name no config knows.
+func TestContextRenameCarriesTheOAuthGrantAcross(t *testing.T) {
+	writeConfig(t, oauthConfig)
+	t.Setenv("ATL_CONTEXT", "")
+	fake := useFakeStore(t)
+	fp := store.Fingerprint("client-1")
+	for _, k := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
+		if err := fake.Set(store.OAuthKey("acme", fp, k), "value-"+string(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	root := testRoot(t, NewContextCommand())
+	if _, _, err := runCommand(t, root, "", "context", "rename", "acme", "prod"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	for _, k := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
+		got, err := fake.Get(store.OAuthKey("prod", fp, k))
+		if err != nil {
+			t.Errorf("the OAuth %s is unreachable under the new name: %v", k, err)
+		} else if got != "value-"+string(k) {
+			t.Errorf("the OAuth %s came across as %q", k, got)
+		}
+		if _, err := fake.Get(store.OAuthKey("acme", fp, k)); err == nil {
+			t.Errorf("the OAuth %s is still readable under the old name", k)
+		}
 	}
 }

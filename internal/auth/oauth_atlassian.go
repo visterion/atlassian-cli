@@ -14,6 +14,7 @@ import (
 	"github.com/ufelmann/atlassian-cli/internal/auth/store"
 	"github.com/ufelmann/atlassian-cli/internal/critical"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/ufelmann/atlassian-cli/internal/transport"
 )
 
 const (
@@ -88,12 +89,23 @@ type AtlassianOAuthOptions struct {
 
 	Client   *http.Client
 	TokenURL string
-	Now      func() time.Time
-	Stderr   io.Writer
+	// Allowlist gates the host the token endpoint may live on. The
+	// exchange carries the client secret and the refresh token in its JSON
+	// *body*, so the transport's own check — which only looks at requests
+	// with an Authorization header — never sees the most credential-bearing
+	// request in the program (§4.5). nil means the fixed list, which is
+	// what ships; only a test replaces it, and only together with TokenURL.
+	Allowlist transport.HostChecker
+	Now       func() time.Time
+	Stderr    io.Writer
 }
 
 type atlassianOAuth struct {
 	opts AtlassianOAuthOptions
+	// fingerprint identifies the app whose grant this is. It, and not the
+	// product, scopes the stored keys: one 3LO grant covers Jira and
+	// Confluence together (store.OAuthKey).
+	fingerprint string
 
 	mu sync.Mutex
 	// memToken/memExpiry cache the access token for this process. They are
@@ -124,13 +136,16 @@ func NewAtlassianOAuth(o AtlassianOAuthOptions) (Authenticator, error) {
 	if o.TokenURL == "" {
 		o.TokenURL = AtlassianTokenURL
 	}
+	if o.Allowlist == nil {
+		o.Allowlist = transport.Allowlist{}
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
 	if o.Stderr == nil {
 		o.Stderr = io.Discard
 	}
-	return &atlassianOAuth{opts: o}, nil
+	return &atlassianOAuth{opts: o, fingerprint: store.Fingerprint(o.ClientID)}, nil
 }
 
 func (a *atlassianOAuth) Kind() string { return "atlassian-oauth" }
@@ -233,7 +248,7 @@ func (a *atlassianOAuth) rotate(ctx context.Context) (string, error) {
 	// the old refresh token on a retry — a safety net, not a closed window,
 	// and it is written down here so nobody mistakes it for one.
 	err = critical.Do(func() error {
-		res, exErr := exchange(ctx, a.opts.Client, a.opts.TokenURL, map[string]string{
+		res, exErr := exchange(ctx, a.opts.Client, a.opts.TokenURL, a.opts.Allowlist, map[string]string{
 			"grant_type":    "refresh_token",
 			"client_id":     a.opts.ClientID,
 			"client_secret": secret,
@@ -316,21 +331,24 @@ func (a *atlassianOAuth) mustGet(kind store.Kind, what string) (string, error) {
 }
 
 func (a *atlassianOAuth) key(kind store.Kind) string {
-	return store.Key(a.opts.Context, a.opts.Product, kind)
+	return store.OAuthKey(a.opts.Context, a.fingerprint, kind)
 }
 
 // ExchangeAuthorizationCode turns the code from the browser redirect into
 // the first token pair. It is the login half of the same endpoint the
 // rotation uses, and it is here rather than in internal/cmd so that both
 // halves speak to the token endpoint through one implementation.
-func ExchangeAuthorizationCode(ctx context.Context, c *http.Client, tokenURL, clientID, clientSecret, code, redirectURI string) (*TokenResponse, error) {
+func ExchangeAuthorizationCode(ctx context.Context, c *http.Client, tokenURL string, allow transport.HostChecker, clientID, clientSecret, code, redirectURI string) (*TokenResponse, error) {
 	if tokenURL == "" {
 		tokenURL = AtlassianTokenURL
 	}
 	if c == nil {
 		c = http.DefaultClient
 	}
-	return exchange(ctx, c, tokenURL, map[string]string{
+	if allow == nil {
+		allow = transport.Allowlist{}
+	}
+	return exchange(ctx, c, tokenURL, allow, map[string]string{
 		"grant_type":    "authorization_code",
 		"client_id":     clientID,
 		"client_secret": clientSecret,

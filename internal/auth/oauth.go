@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
 	"github.com/ufelmann/atlassian-cli/internal/transport"
@@ -36,6 +37,22 @@ func IsTokenEndpointCredentialError(code string) bool {
 	return tokenEndpointCredentialErrors[code]
 }
 
+// checkTokenEndpointHost refuses to post credentials to a host that is not
+// on the allowlist.
+func checkTokenEndpointHost(tokenURL string, allow transport.HostChecker) error {
+	u, err := url.Parse(tokenURL)
+	if err != nil {
+		return exitcode.NewError(fmt.Errorf("token endpoint %q is not a URL: %w", tokenURL, err))
+	}
+	if u.Scheme != "https" && u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost" {
+		return exitcode.NewError(fmt.Errorf("refusing to send credentials to %q over %s", tokenURL, u.Scheme))
+	}
+	if !allow.Allows(u.Hostname()) {
+		return exitcode.NewError(fmt.Errorf("refusing to send the client secret to %q: host is not on the allowlist", u.Hostname()))
+	}
+	return nil
+}
+
 // TokenResponse is the token endpoint's success shape. Atlassian returns a
 // new refresh_token on every refresh_token grant — the rotation this whole
 // package exists to survive (spec §2.1).
@@ -55,7 +72,19 @@ type TokenResponse struct {
 // descriptions are attacker-influenced at worst and secret-adjacent at
 // best, so they go through transport.Redact like every other message
 // (spec §4.5).
-func exchange(ctx context.Context, c *http.Client, tokenURL string, params map[string]string) (*TokenResponse, error) {
+func exchange(ctx context.Context, c *http.Client, tokenURL string, allow transport.HostChecker, params map[string]string) (*TokenResponse, error) {
+	// The host is checked here rather than left to the transport: the
+	// transport only inspects requests carrying an Authorization header,
+	// and this one carries the client secret and the refresh token in its
+	// body instead — the single most credential-bearing request atl makes
+	// (§4.5). Checked before anything is marshalled, so a rejected host
+	// never sees a byte.
+	if allow == nil {
+		allow = transport.Allowlist{}
+	}
+	if err := checkTokenEndpointHost(tokenURL, allow); err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(params)
 	if err != nil {
 		return nil, exitcode.NewError(err)
