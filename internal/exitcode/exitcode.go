@@ -3,7 +3,10 @@
 // 2 means the user cancelled, not a usage error (spec §3.4).
 package exitcode
 
-import "errors"
+import (
+	"errors"
+	"reflect"
+)
 
 type Code int
 
@@ -62,7 +65,40 @@ func From(err error) Code {
 	}
 	var c coder
 	if errors.As(err, &c) {
-		return c.ExitCode()
+		// Mirror the *Err guard above: a coder implementation that returns
+		// the zero value (OK) must not present as success — same failure
+		// mode the *Err branch exists to prevent (Task 1). isNilCoder
+		// guards the other classic trap: errors.As can match a typed-nil
+		// pointer stored in the error interface (the interface value
+		// itself is then non-nil), and calling a method on it would
+		// nil-deref inside the implementor unless it defends itself;
+		// checking here means callers don't have to remember to make
+		// every future implementation nil-safe on its own.
+		if isNilCoder(c) {
+			return Error
+		}
+		if code := c.ExitCode(); code != OK {
+			return code
+		}
+		return Error
 	}
 	return Error
+}
+
+// isNilCoder reports whether c, a non-nil interface value, wraps a nil
+// concrete value (a typed nil, e.g. a nil *api.APIError). Only kinds that
+// can be nil are checked; reflect.Value.IsNil panics on other kinds, so a
+// coder implemented by a non-pointer type is deliberately never treated as
+// nil here.
+func isNilCoder(c coder) bool {
+	if c == nil {
+		return true
+	}
+	v := reflect.ValueOf(c)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func, reflect.Interface:
+		return v.IsNil()
+	default:
+		return false
+	}
 }

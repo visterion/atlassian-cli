@@ -196,6 +196,33 @@ func TestNormalizeJira410SearchSegmentBoundaryAnchored(t *testing.T) {
 	}
 }
 
+func TestNormalizeJira410OnReplacementPathHasNoSearchHint(t *testing.T) {
+	// The replacement endpoint itself must be excluded from the hint that
+	// points at it — a 410 there (however unlikely) must not tell the
+	// caller to use the endpoint it is already using.
+	req, err := http.NewRequest(http.MethodGet, "https://example.atlassian.net/rest/api/3/search/jql", nil)
+	if err != nil {
+		t.Fatalf("failed to build request: %v", err)
+	}
+	body := []byte(`{"errorMessages":["gone"],"errors":{}}`)
+	e := NormalizeError("jira", &http.Response{StatusCode: 410, Header: jsonHeader(), Request: req}, body)
+	if strings.Contains(e.Hint, "/rest/api/3/search/jql") {
+		t.Fatalf("the replacement path itself must not get the search/jql hint, got %q", e.Hint)
+	}
+}
+
+func TestNormalizeNilResponseRendersNoHTTPResponse(t *testing.T) {
+	// Status 0 (no HTTP round trip at all) must render as an explicit "no
+	// HTTP response", not the misleading "HTTP 0".
+	e := NormalizeError("jira", nil, nil)
+	if !strings.Contains(e.Error(), "no HTTP response") {
+		t.Fatalf("expected an explicit no-HTTP-response message, got %q", e.Error())
+	}
+	if strings.Contains(e.Error(), "HTTP 0") {
+		t.Fatalf("must not render the misleading \"HTTP 0\", got %q", e.Error())
+	}
+}
+
 func TestNormalizeJira410OnNonSearchPathHasNoSearchHint(t *testing.T) {
 	// The 410 -> search/jql hint is specific to the old search path; a 410
 	// on an unrelated Jira endpoint must not carry that hint.

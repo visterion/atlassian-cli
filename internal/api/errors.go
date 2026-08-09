@@ -73,7 +73,17 @@ func (e *APIError) Error() string {
 // (spec §6 rule 2). Status 0 (no HTTP response at all, i.e. a network
 // failure) is never Auth: exit 4 is reserved exclusively for
 // authentication, and a connectivity failure is exit 1 (spec §3.4).
+//
+// Nil-safe on purpose: a typed-nil *APIError stored in an error interface
+// is the classic Go trap, and exitcode.From reaches this method through
+// exactly that path (errors.As matches on type, not nil-ness). Returning
+// exitcode.Error here — mirrored by exitcode.From's own nil guard, so
+// neither side alone has to be remembered — keeps that trap from becoming
+// a panic at the process boundary.
 func (e *APIError) ExitCode() exitcode.Code {
+	if e == nil {
+		return exitcode.Error
+	}
 	if e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden {
 		return exitcode.Auth
 	}

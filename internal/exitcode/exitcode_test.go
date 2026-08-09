@@ -51,3 +51,45 @@ func TestErrErrorNilSafe(t *testing.T) {
 		t.Fatal("Error() must return a non-empty string even with a nil Err field")
 	}
 }
+
+// stubCoder is a minimal implementor of coder, used to exercise From's
+// coder branch without depending on internal/api (which would create an
+// import cycle from this internal test package — see apierror_test.go for
+// the external-package test that does exercise the real *api.APIError).
+type stubCoder struct {
+	code Code
+}
+
+func (s *stubCoder) Error() string  { return "stub" }
+func (s *stubCoder) ExitCode() Code { return s.code }
+
+// TestFromNilCoderDoesNotPanic guards N-1: errors.As matches on type, not
+// nil-ness, so a typed-nil *stubCoder stored in an error interface reaches
+// From's coder branch as a non-nil interface value wrapping a nil pointer —
+// the classic Go trap. Before the nil guard, calling ExitCode() on it would
+// nil-deref inside the implementor (as *api.APIError's ExitCode does,
+// dereferencing e.Status). From must return Error, never panic.
+func TestFromNilCoderDoesNotPanic(t *testing.T) {
+	var s *stubCoder // typed nil
+	var err error = s
+	got := From(err)
+	if got != Error {
+		t.Fatalf("typed-nil coder -> %d, want %d", got, Error)
+	}
+}
+
+// TestFromCoderReturningOKIsNotSuccess guards N-2: mirrors
+// TestFromUnsetCodeIsNotSuccess for the new coder branch. A coder
+// implementor returning the zero value (OK) must not present as success —
+// exactly the failure mode the *Err branch above exists to prevent (Task
+// 1). *api.APIError never returns OK today, which is precisely why nobody
+// would notice a missing guard until a later implementor does.
+func TestFromCoderReturningOKIsNotSuccess(t *testing.T) {
+	got := From(&stubCoder{code: OK})
+	if got == OK {
+		t.Fatalf("a coder returning OK must never map to OK, got %d", got)
+	}
+	if got != Error {
+		t.Errorf("coder returning OK -> %d, want %d", got, Error)
+	}
+}
