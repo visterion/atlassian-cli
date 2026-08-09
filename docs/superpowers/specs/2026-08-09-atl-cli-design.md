@@ -1,7 +1,7 @@
 # `atl` — Unified CLI für Atlassian Cloud (Jira, Confluence, Bitbucket)
 
 **Datum:** 2026-08-09
-**Status:** Design / Spec, Runde 4 (nach drei adversarischen Review-Runden)
+**Status:** Design / Spec, Runde 6 (nach fünf adversarischen Review-Runden)
 **Sprache:** Code und Kommentare Englisch; dieses Dokument Deutsch
 
 ---
@@ -186,6 +186,9 @@ wird):
 | `--passphrase-file PATH` | `atl login` | Passphrase für `--store file`; Alternative: `ATL_STORE_PASSPHRASE`. **Nie** als Argv |
 | `--insecure-storage` | `atl login` | Kurzform für `--store insecure`, nur explizit |
 | `--slurp` | `atl api` | Mit `--paginate`: Array der vollständigen Seitenobjekte statt der zusammengeführten Items (Flagname von `gh` übernommen) |
+| `--token-expires-in DAYS` | `atl login` | Selbstberichtete Token-Gültigkeit für den headless Pfad — interaktiv wird gefragt (§3.5) |
+| `--orphans` | `atl context delete` | Entfernt Keyring-Einträge ohne zugehörigen Kontext |
+| `--json` | global | Erzwingt JSON auch am TTY |
 | `--cloud-id` | `atl login`, `atl context create` | Manuelle cloudId, wenn die automatische Ermittlung scheitert (§4.2) |
 | `--purge` | `atl logout` | Entfernt zusätzlich die Kontextzeile aus der Config |
 | `--max-pages N` | `atl api` | Seitenlimit für `--paginate`, Default 100 |
@@ -241,6 +244,12 @@ ein explizites Feld-Set.
   Farben, keine Fortschrittsanzeigen — **auch dann** erscheinen Warnungen und die
   Ziel-Site-Zeile weiter auf stderr, solange stderr ein TTY ist. Genau das ist der
   gewünschte Fall „Skript liest JSON, Mensch sieht die Warnung".
+- **`atl api` gibt immer JSON aus**, unabhängig vom TTY — am Terminal eingerückt und
+  durch den Pager, in einer Pipe kompakt. Der Tabellen-Renderer gilt ausschließlich für
+  die Convenience-Commands aus §3.1. Alles andere wäre nicht darstellbar: `atl api`
+  liefert beliebige Antwortobjekte, für die es kein sinnvolles Spaltenschema gibt, und
+  eine Tabelle am TTY gegen JSON in der Pipe hieße, dass derselbe Aufruf je nach Kontext
+  verschiedene *Daten* liefert. `gh api` verhält sich genauso.
 - **Der Pager verändert den Exit-Code nie.** Sein Rückgabewert wird verworfen; `atl` gibt
   seinen eigenen zurück. Der Pager entfällt, wenn stdout kein TTY ist oder eines von
   `--json`, `--jq`, `--template` gesetzt ist.
@@ -347,10 +356,41 @@ Convenience-Commands rufen `internal/api` auf und implementieren nichts parallel
 Eine Config-Datei (`%APPDATA%\atl\config.yml` bzw. `~/.config/atl/config.yml`) mit
 mehreren benannten Kontexten. Ein Kontext enthält:
 
+**Kanonisches Dateiformat** — verbindlich, damit nicht zwei Implementierungen
+inkompatible Dateien schreiben. `version` und `current-context` stehen auf
+Dokumentebene, `contexts` ist eine **Map** mit dem Kontextnamen als Schlüssel:
+
+```yaml
+version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net          # entfällt bei reinen Bitbucket-Kontexten
+    cloud_id: 11223344-a1b2-3b33-c444-def123456789
+    bitbucket_workspace: acme-dev
+    email: viktor@example.com
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        oauth:
+          client_id: 7Xy…              # das Secret liegt im Keyring, §4.4
+          scopes: [read:jira-work, write:jira-work, offline_access]
+        access_token_expires_at: 2026-08-09T11:42:00Z
+        last_rotation_at: 2026-08-09T10:42:00Z
+      bitbucket:
+        credential_kind: api-token
+        token_expires_at: 2027-06-30    # selbstberichtet, §3.5
+    credential_exec:                    # optional, §4.3
+      command: /usr/local/bin/atl-cred
+      args: [--product, jira]
+      timeout: 10s
+```
+
 | Feld | Zweck |
 |---|---|
-| `version: 1` | **Pflicht.** Schema-Version, siehe unten |
-| `name` | Kontextname, beschränkt auf `[A-Za-z0-9_-]` — er ist Bestandteil der Keyring-Schlüssel (§4.4) und darf dort nicht mit dem `:`-Trenner kollidieren |
+| `version` | **Pflicht, auf Dokumentebene.** Schema-Version, siehe unten |
+| `current-context` | **Auf Dokumentebene.** Name des aktiven Kontexts |
+| Kontextname (Map-Schlüssel) | beschränkt auf `[A-Za-z0-9_-]` — er ist Bestandteil der Keyring-Schlüssel (§4.4) und darf dort nicht mit dem `:`-Trenner kollidieren |
 | `site` | Site-Host (`acme.atlassian.net` oder Custom Domain). **Optional** — ein reiner Bitbucket-Kontext hat keinen |
 | `cloud_id` | gecacht, siehe unten |
 | `bitbucket_workspace` | eigenes Feld, weil `accessible-resources` keine Bitbucket-Workspaces liefert (§2.1) und Bitbucket kein cloudId-Konzept hat |
@@ -459,9 +499,12 @@ Exit 4 aussteigen, obwohl das Credential für seinen Zweck völlig gültig ist.
 
 Das Ergebnis wird **pro Produkt** gespeichert (§4.2), nicht pro Kontext.
 
+Der Probe läuft **nur bei `credential_kind: api-token`**. Bei den OAuth-Arten ist die Base
+immer das Gateway (§2.2), eine Klassifikation also gegenstandslos.
+
 Die cloudId liegt dank `_edge/tenant_info` bzw. `--cloud-id` vor, also sind beide
-Kandidaten-Basen konstruierbar. `GET /rest/api/3/myself` wird gegen beide versucht; die
-erste **2xx**-Antwort gewinnt.
+Kandidaten-Basen konstruierbar. **Der Probe-Endpoint des jeweiligen Produkts** aus der
+Tabelle oben wird gegen beide Basen versucht; die erste **2xx**-Antwort gewinnt.
 
 - Beide Basen antworten nicht-2xx → **Auth-Fehler, Exit 4**. Es wird *nichts*
   klassifiziert und *nichts* persistiert. Sonst würde ein vertipptes E-Mail-Feld
@@ -488,7 +531,13 @@ darauf. Läge es nur im Speicher des Login-Prozesses, wäre jeder nicht-interakt
 nach einer Stunde tot. Die Client-**ID** ist kein Geheimnis und steht in der Config.
 
 Der Kontextname wird auf `[A-Za-z0-9_-]` beschränkt (§4.2), damit der `:`-Trenner der
-Schlüssel eindeutig bleibt. Zugehörige Ablaufzeitpunkte stehen in der Config, nicht im
+Schlüssel eindeutig bleibt.
+
+**Anforderung an das Keyring-Paket:** Es muss Einträge unter dem Präfix `atl:`
+**auflisten** können — sonst sind die Waisen-Erkennung in `atl auth status` und
+`atl context delete --orphans` (§4.4b) nicht implementierbar. Das schränkt die
+Bibliothekswahl aus §8 ein und ist deshalb bei der Auswahl zu prüfen, nicht mitten im
+Bau zu entdecken. Zugehörige Ablaufzeitpunkte stehen in der Config, nicht im
 Blob (§2.5) — und die V-1-Messung muss **alle drei** Einträge gegen das 2560-Byte-Limit
 prüfen.
 
@@ -583,8 +632,12 @@ status` weist auf gefundene Waisen hin und `atl context delete --orphans` entfer
   exakte Gleichheit oder die genannte Suffixregel. `evil.atlassian.net.attacker.com` und
   `a.b.atlassian.net` fallen durch.
 - **Redirect-Policy:** Authorization-Header wird beim Host-Wechsel verworfen. Ein
-  Redirect auf einen Host außerhalb der Allowlist ist nur erlaubt, wenn der
-  Authorization-Header fällt (Download-Umleitungen auf Media-Hosts, V-4).
+  Redirect auf einen Host außerhalb der Allowlist ist nur erlaubt, wenn er die Antwort auf
+  einen **authentifizierten** Request ist und der Authorization-Header fällt
+  (Download-Umleitungen auf Media-Hosts, V-4). **Unauthentifizierte Requests folgen
+  überhaupt keinem Redirect** — sonst wäre die Ausnahme trivial erfüllt und der
+  `tenant_info`-Aufruf (§4.2) landete auf der Login-Seite von `id.atlassian.com`, statt
+  den dort vorgeschriebenen eigenen Fehlerfall auszulösen.
 - Timeouts (Connect/Response/Gesamt), begrenztes Retry mit exponentiellem Backoff für
   429/5xx, `Retry-After` wird respektiert (auch in HTTP-Date-Form, mit Obergrenze).
 - **Redaction** im Transport-Layer: Tokens werden in jeder Ausgabe inklusive
@@ -660,12 +713,27 @@ type Paginator interface {
 
 **Vier Adapter, ausgewählt am Response-Shape** (§2.3), nicht am Produkt:
 
-| Adapter | Erkennung | Nächste Seite | Items aus |
-|---|---|---|---|
-| Jira-Cursor | Feld `nextPageToken` oder `isLast` vorhanden | bei **POST** `/search/jql` Cursor in den **Body**, Methode und URL bleiben gleich; bei **GET** als Query-Parameter `nextPageToken` | `issues` |
-| Jira-Offset | `startAt` + `maxResults` + `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true` bzw. — wenn `isLast` fehlt — bei `startAt + len(items) >= total` | `values` bzw. `comments` |
-| Confluence | `Link`-Header `rel="next"` oder `_links.next` | wurzelabsoluter Verweis, **per Konkatenation** `base + ref` — ausdrücklich **nicht** `url.URL.ResolveReference`, das unter `…/ex/confluence/{cloudId}` das Präfix verschlucken würde (§2.2) | `results` |
-| Bitbucket | Feld `next` (absolute URL) | URL direkt, Host gegen Allowlist | `values` |
+**Erkannt wird am Seiten-Umschlag, nicht am Cursor.** Das ist der entscheidende Punkt: Ein
+Cursor-Feld fehlt auch dann, wenn die erste Seite zugleich die letzte ist — live geprüft
+2026-08-09 an `…/repositories/atlassian/aui/watchers?pagelen=100` (4 Treffer, Felder
+`['page','pagelen','size','values']`, **kein** `next`). Wer am Cursor erkennt, hält jedes
+einseitige und jedes leere Ergebnis für ein unbekanntes Format.
+
+Die Erkennung wird **in dieser Reihenfolge** geprüft; die erste passende Regel gewinnt:
+
+| # | Adapter | Erkennung am Umschlag | Nächste Seite | Items aus |
+|---|---|---|---|---|
+| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true` bzw. — wenn `isLast` fehlt — bei `startAt + len(items) >= total` | `values` bzw. `comments` |
+| 2 | Jira-Cursor | `issues` vorhanden **und** (`nextPageToken` **oder** `isLast`) | bei **POST** `/search/jql` Cursor in den **Body**, Methode und URL bleiben gleich; bei **GET** als Query-Parameter `nextPageToken` | `issues` |
+| 3 | Confluence | `results` vorhanden | `Link`-Header `rel="next"`, sonst `_links.next`: wurzelabsoluter Verweis, **per Konkatenation** `base + ref` — ausdrücklich **nicht** `url.URL.ResolveReference`, das unter `…/ex/confluence/{cloudId}` das Präfix verschlucken würde (§2.2) | `results` |
+| 4 | Bitbucket | `values` vorhanden **und** eines von `page`, `pagelen`, `size` | `next` (absolute URL) direkt, Host gegen Allowlist | `values` |
+
+**Warum die Reihenfolge nötig ist:** `PageBeanProject` trägt `isLast` **und** `values`
+(§2.3) — es erfüllt damit sowohl die Offset- als auch, bei naiver Prüfung, die
+Cursor-Regel. Ohne festgelegten Vorrang würde `/rest/api/3/project/search --paginate` den
+Cursor-Adapter wählen, die Items im nicht existierenden Feld `issues` suchen und mit einem
+harten Fehler abbrechen. Regel 1 vor Regel 2, und Regel 2 verlangt zusätzlich `issues` —
+damit ist der Fall in beide Richtungen dicht.
 
 **Der Adapter wird genau einmal gewählt — anhand der ersten Seite — und gilt dann für den
 ganzen Lauf.** Das ist keine Optimierung, sondern notwendig: Die **letzte** Seite jeder
@@ -677,13 +745,15 @@ related URLs, the `Link` header will not be present in the response and neither 
 
 Daraus folgt die Regel:
 
-- **Auf Seite 1:** Passt keine der bekannten Formen, bricht `--paginate` mit Exit 1 ab.
-  Eine stille Kürzung auf eine Seite sähe sonst wie ein vollständiges Ergebnis aus.
-- **Ab Seite 2:** Fehlt das Cursor- bzw. `next`-Feld des **gewählten** Adapters, ist das
-  das **reguläre Ende** — Exit 0. Es ist ausdrücklich *kein* unbekanntes Shape.
+- **Auf Seite 1:** Passt keiner der vier Umschläge — also fehlt schon das Items-Feld —,
+  bricht `--paginate` mit Exit 1 ab. Eine stille Kürzung sähe sonst wie ein vollständiges
+  Ergebnis aus.
+- **Auf jeder Seite, auch der ersten:** Ein fehlendes Cursor- bzw. `next`-Feld des
+  gewählten Adapters ist das **reguläre Ende** — Exit 0. Das gilt ausdrücklich auch, wenn
+  die erste Seite zugleich die letzte ist, und für ein leeres Ergebnis.
 
-Ohne diese Unterscheidung würde jeder vollständig erfolgreiche mehrseitige Lauf mit
-Exit 1 enden.
+Ohne diese Unterscheidung würde jeder vollständige Lauf mit Exit 1 enden — der
+mehrseitige auf der letzten Seite, der einseitige sofort.
 
 **Terminierung zuerst über das explizite Ende-Signal**, falls vorhanden: `isLast == true`
 (Jira-Cursor und Jira-Offset) beendet den Lauf, bevor Cursor-Vergleiche oder der
@@ -704,8 +774,8 @@ Die Allowlist-Prüfung erfolgt **nach** der Auflösung, auf der fertigen absolut
 | Cursor identisch zu einem bereits gesehenen | Loop-Guard (dokumentierter Jira-Bug) |
 | Seitenlimit erreicht, Limit **explizit** gesetzt | Ende mit **Exit 0** plus stderr-Hinweis, dass gekürzt wurde — der Nutzer hat es so gewollt |
 | Seitenlimit erreicht, **Default** (100) | Abbruch mit **Exit 1** und klarer Meldung — eine stille Kürzung bei einem Limit, das der Nutzer nie gewählt hat, wäre irreführend |
-| Antwort in unbekanntem Shape **auf Seite 1** | Abbruch mit Exit 1 (siehe oben) |
-| Fehlendes Cursor-Feld **ab Seite 2** | Reguläres Ende, **Exit 0** |
+| Kein passender Umschlag auf Seite 1 (Items-Feld fehlt) | Abbruch mit Exit 1 (siehe oben) |
+| Fehlendes Cursor-Feld auf **irgendeiner** Seite, auch der ersten | Reguläres Ende, **Exit 0** |
 | `isLast == true` | Reguläres Ende, **Exit 0**, vor jeder Loop-Guard-Prüfung |
 
 Ein Treffer mit 0 Ergebnissen und eine Ergebnismenge, die ein exaktes Vielfaches der
@@ -829,7 +899,9 @@ Regeln:
 | 42 | `TestConfig_GroupWritable_RefusesCredentialExec` | Zu offene Rechte → Ausführung verweigert |
 | 43 | `TestApiCommand_ImplicitPostViaDashF_PrintsTargetSite` | `-F` ohne `-X` ist ein POST und muss die Ziel-Site-Zeile erzeugen |
 | 44 | `TestPaginate_MaxPagesReached_ExplicitIs0_DefaultIs1` | Beide Exit-Codes aus §5 |
-| 45 | `TestPaginate_LastPage_NoNextField_ExitIs0` | **Je Adapter.** Vollständiger mehrseitiger Lauf endet mit Exit 0, obwohl die letzte Seite kein Cursor-Feld trägt. Der Test muss unter der „unbekanntes Shape"-Regel ohne Seite-1-Einschränkung fehlschlagen |
+| 45 | `TestPaginate_LastPage_NoNextField_ExitIs0` | **Je Adapter.** Vollständiger mehrseitiger Lauf endet mit Exit 0, obwohl die letzte Seite kein Cursor-Feld trägt |
+| 45b | `TestPaginate_SinglePage_NoCursorAtAll_ExitIs0` | **Je Adapter.** Erste Seite ist zugleich letzte (Bitbucket `['page','pagelen','size','values']`, Confluence ohne `Link` und ohne `_links.next`) → Items, Exit 0. Muss unter Erkennung am Cursor-Feld fehlschlagen |
+| 45c | `TestPaginate_AdapterPrecedence_PageBeanIsOffsetNotCursor` | `PageBeanProject` mit `isLast:false` wählt den **Offset**-Adapter; assertiert auf den gewählten Adapter, nicht nur auf die Seitenzahl |
 | 46 | `TestPaginate_JiraIsLastTrue_WithRepeatedToken_ExitIs0` | `isLast` schlägt den Loop-Guard |
 | 47 | `TestPaginate_GetSearchJql_CursorAsQueryParam` | GET-Variante nutzt Query-Parameter statt Body |
 | 48 | `TestProbe_ConfluenceOnlyContext_UsesConfluenceEndpoint` | Kein `/rest/api/3/myself`, kein Exit 4 bei reinem Confluence-Scope |
@@ -845,6 +917,10 @@ Regeln:
 | 58 | `TestApiFlags_ArraySyntax` | `-F 'fields[]=a' -F 'fields[]=b'` erzeugt `["a","b"]` |
 | 59 | `TestPager_DoesNotAffectExitCode` | Exit-Code von `atl`, nicht vom Pager |
 | 60 | `TestOutput_StdoutPipedStderrTty_WarningsStillShown` | JSON auf stdout, Warnung auf stderr |
+| 61 | `TestApiOutput_IsJsonEvenAtTty` | `atl api` liefert am TTY dieselben Daten wie in der Pipe, nur eingerückt — keine Tabelle |
+| 62 | `TestEnvSiteContradictsContext_ExitIs1` | `ATL_SITE` widerspricht der Kontext-Site → Exit 1 |
+| 63 | `TestLogout_KeepsContextLine` / `_PurgeRemovesIt` | Ohne `--purge` bleibt die Zeile, damit `--renew` weiter funktioniert |
+| 64 | `TestPaginate_MaxPagesReached_StdoutIsValidArray` | Auch beim Limit steht ein geschlossenes, parsbares Array auf stdout |
 
 ### P2
 
