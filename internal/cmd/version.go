@@ -6,8 +6,10 @@ package cmd
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
+	"github.com/ufelmann/atlassian-cli/internal/render"
 )
 
 // Version and Commit are overridden at build time via
@@ -23,14 +25,45 @@ var (
 	Commit  = "none"
 )
 
-// NewVersionCommand builds `atl version`.
+// NewVersionCommand builds `atl version`. It is deliberately the seam that
+// proves the render layer end to end (review round 1, C-4): the output
+// contract (spec §3.3) applies to every command, not just atl api, so
+// `atl version` honours the global --json flag and stdout's real TTY-ness
+// via render.DetectOptions, exactly like a real product command would.
 func NewVersionCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
 		Short: "Print the atl version",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			fmt.Fprintf(cmd.OutOrStdout(), "atl %s (%s)\n", Version, Commit)
+			jsonFlag, err := cmd.Flags().GetBool("json")
+			if err != nil {
+				// The --json flag is registered as a persistent flag on the
+				// root command (internal/cli.NewRoot); its absence here would
+				// be a wiring bug in this build, not a user-facing condition.
+				return fmt.Errorf("reading --json flag: %w", err)
+			}
+			opts := render.DetectOptions(os.Stdout, os.Stderr, jsonFlag, "", "")
+
+			if Version == "dev" {
+				// A real diagnostic, not a test fixture: any build that was
+				// not stamped via -ldflags reports "dev", and a user seeing
+				// that in the version output benefits from knowing why. It
+				// also happens to double as the "warning on stderr while
+				// stdout stays parseable" case spec §7 P1 #60 requires
+				// covered — deterministically, since go test/go run/a plain
+				// go build never set Version.
+				render.Warn("atl: this build was not stamped with -ldflags -X; reporting version %q", Version)
+			}
+
+			out := cmd.OutOrStdout()
+			if opts.UseJSON() {
+				return render.JSON(out, map[string]string{
+					"version": Version,
+					"commit":  Commit,
+				}, opts)
+			}
+			fmt.Fprintf(out, "atl %s (%s)\n", Version, Commit)
 			return nil
 		},
 	}

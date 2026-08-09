@@ -1,0 +1,16 @@
+[!unix] skip 'signal delivery test requires unix process semantics'
+
+# Sends a real SIGINT to a real "atl __block-until-canceled" subprocess
+# (registered only under ATL_TEST_HOOKS=1, see internal/cli/testhooks.go)
+# blocked on ctx.Done(), and asserts the resulting exit code is exactly 2
+# (exitcode.Cancel) — proving Execute's signal handling actually stops a
+# blocked command rather than absorbing the signal forever (review round
+# 1, C-3: before the fix, signal.NotifyContext cancelled ctx but nothing
+# in Execute made that observable in the exit code path, and no shipped
+# command consulted ctx, so Ctrl-C did nothing at all).
+blockandsignal exitcode.txt stderr.txt
+cmp exitcode.txt want-exitcode.txt
+grep 'context canceled' stderr.txt
+
+-- want-exitcode.txt --
+2

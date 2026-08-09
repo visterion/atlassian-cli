@@ -43,3 +43,41 @@ func TestMapErrorPlainErrorIsExitError(t *testing.T) {
 		t.Fatalf("exitcode.From(mapError(plain)) = %d, want %d (exitcode.Error)", got, exitcode.Error)
 	}
 }
+
+// fakeAuthError satisfies explicitCoder the same way api.APIError does
+// (via ExitCode() exitcode.Code), without this test depending on the api
+// package. It stands in for the case review round 1 flagged (I-3): an
+// error that already knows it is an auth failure but also wraps
+// context.Canceled because the HTTP call it came from was aborted by the
+// same cancellation that produced the Ctrl-C.
+type fakeAuthError struct{ wrapped error }
+
+func (e *fakeAuthError) Error() string           { return "auth failed: " + e.wrapped.Error() }
+func (e *fakeAuthError) Unwrap() error           { return e.wrapped }
+func (e *fakeAuthError) ExitCode() exitcode.Code { return exitcode.Auth }
+
+// TestMapErrorExplicitCoderWinsOverContextCanceled pins I-3: an error that
+// already carries its own exit code (here Auth, 4) must not be demoted to
+// Cancel (2) just because context.Canceled also appears in its chain —
+// e.g. a 401 whose underlying HTTP call was aborted by the same Ctrl-C
+// that the user just sent. Without the hasExplicitExitCode guard running
+// first, mapError's errors.Is(err, context.Canceled) branch would win and
+// a script's `if [ $? -eq 4 ]` would never fire.
+func TestMapErrorExplicitCoderWinsOverContextCanceled(t *testing.T) {
+	err := &fakeAuthError{wrapped: fmt.Errorf("request: %w", context.Canceled)}
+	got := exitcode.From(mapError(err))
+	if got != exitcode.Auth {
+		t.Fatalf("exitcode.From(mapError(authErrWrappingCanceled)) = %d, want %d (exitcode.Auth)", got, exitcode.Auth)
+	}
+}
+
+// TestMapErrorExitCodeErrWinsOverContextCanceled is the same guard for the
+// *exitcode.Err path specifically (as opposed to a bare ExitCode()
+// implementor), since hasExplicitExitCode checks both.
+func TestMapErrorExitCodeErrWinsOverContextCanceled(t *testing.T) {
+	err := exitcode.NewAuth(fmt.Errorf("request: %w", context.Canceled))
+	got := exitcode.From(mapError(err))
+	if got != exitcode.Auth {
+		t.Fatalf("exitcode.From(mapError(exitcodeErrWrappingCanceled)) = %d, want %d (exitcode.Auth)", got, exitcode.Auth)
+	}
+}

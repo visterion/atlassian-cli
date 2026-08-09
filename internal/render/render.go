@@ -12,6 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/term"
 )
 
 // Options carries the presentation decisions a command needs to render its
@@ -36,6 +39,29 @@ type Options struct {
 	// NoColor disables ANSI colour in table output, honouring NO_COLOR
 	// (https://no-color.org) regardless of TTY-ness.
 	NoColor bool
+}
+
+// DetectOptions builds Options from the real streams a command runs
+// against: stdout's and stderr's TTY-ness are queried independently via
+// term.IsTerminal (spec §3.3), and NoColor honours NO_COLOR
+// (https://no-color.org) regardless of TTY-ness. json, jq and tmpl carry
+// straight through from the parsed --json/--jq/--template flags.
+func DetectOptions(stdout, stderr *os.File, json bool, jq, tmpl string) Options {
+	return Options{
+		JSON:        json,
+		JQ:          jq,
+		Template:    tmpl,
+		StdoutIsTTY: term.IsTerminal(int(stdout.Fd())),
+		StderrIsTTY: term.IsTerminal(int(stderr.Fd())),
+		NoColor:     noColorEnabled(),
+	}
+}
+
+// noColorEnabled reports whether the NO_COLOR convention
+// (https://no-color.org) is active. Split out from DetectOptions so it can
+// be exercised without a real terminal.
+func noColorEnabled() bool {
+	return os.Getenv("NO_COLOR") != ""
 }
 
 // UseJSON reports whether v should be rendered as JSON rather than as a
@@ -85,38 +111,59 @@ func JSON(w io.Writer, v any, opts Options) error {
 // Table writes headers and rows as a simple padded table. It is used only
 // by the convenience commands (spec §3.1); atl api always emits JSON
 // because its response shapes have no fixed column schema (spec §3.3).
+// Column widths are measured in runes, not bytes: a Jira summary or
+// display name containing umlauts or other multi-byte UTF-8 text must not
+// misalign every column after it.
 func Table(w io.Writer, headers []string, rows [][]string, opts Options) error {
 	widths := make([]int, len(headers))
 	for i, h := range headers {
-		widths[i] = len(h)
+		widths[i] = utf8.RuneCountInString(h)
 	}
 	for _, row := range rows {
 		for i, cell := range row {
-			if i < len(widths) && len(cell) > widths[i] {
-				widths[i] = len(cell)
+			if i < len(widths) {
+				if n := utf8.RuneCountInString(cell); n > widths[i] {
+					widths[i] = n
+				}
 			}
 		}
 	}
 
 	var b strings.Builder
-	writeRow := func(cells []string) {
+	writeRow := func(cells []string, bold bool) {
 		for i, cell := range cells {
 			if i > 0 {
 				b.WriteString("  ")
 			}
-			b.WriteString(cell)
+			display := cell
+			if bold {
+				display = colorize(cell, opts)
+			}
+			b.WriteString(display)
 			if i < len(widths)-1 {
-				b.WriteString(strings.Repeat(" ", widths[i]-len(cell)))
+				b.WriteString(strings.Repeat(" ", widths[i]-utf8.RuneCountInString(cell)))
 			}
 		}
 		b.WriteString("\n")
 	}
-	writeRow(headers)
+	writeRow(headers, true)
 	for _, row := range rows {
-		writeRow(row)
+		writeRow(row, false)
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// colorize bolds s for the table header row, but only when colour is
+// actually usable: stdout is a terminal (decoration follows stdout's
+// TTY-ness alongside format, spec §3.3 — a piped table is JSON anyway, but
+// this guard also protects a caller rendering into a buffer) and NO_COLOR
+// has not been set.
+func colorize(s string, opts Options) string {
+	if !opts.StdoutIsTTY || opts.NoColor {
+		return s
+	}
+	return "\x1b[1m" + s + "\x1b[0m"
 }
 
 // Warn writes a warning or diagnostic line to stderr. It always writes to

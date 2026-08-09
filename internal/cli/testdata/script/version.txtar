@@ -1,8 +1,28 @@
+# Under testscript, exec'd processes never have a TTY on stdout, so `atl
+# version` (no flags) already takes the pipe branch of the output contract
+# (spec §3.3: stdout not a terminal -> JSON) — the same code path --json
+# forces explicitly. Both cases below exercise render.JSON's compact-pipe
+# branch through the real cli.Main -> render wiring, not through a
+# hand-built Options value (review round 1, C-4).
 exec atl version
-stdout 'atl '
+stdout '^\{"commit":"none","version":"dev"}$'
+stderr 'not stamped with -ldflags'
+
+exec atl version --json
+stdout '^\{"commit":"none","version":"dev"}$'
 
 exec atl --help
 stdout 'Usage'
 
 ! exec atl nonexistent-command
 stderr 'unknown command'
+
+# Pins the exact usage-code, not just "non-zero" (review round 1, I-1): a
+# regression that made cobra's own argument errors exit 2 instead of 1
+# would still satisfy `! exec ... ; stderr ...` above but would be caught
+# here.
+status usage-exitcode.txt atl nonexistent-command
+cmp usage-exitcode.txt want-usage-exitcode.txt
+
+-- want-usage-exitcode.txt --
+1

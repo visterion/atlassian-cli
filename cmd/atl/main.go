@@ -1,23 +1,15 @@
+// Command atl is the entry point. All behaviour lives in internal/cli;
+// main.go is intentionally a thin wrapper so the testscript harness
+// (internal/cli/script_test.go) can call the exact same cli.Main used
+// here, rather than a reimplementation that could drift from it.
 package main
 
 import (
-	"fmt"
 	"os"
 
 	"github.com/ufelmann/atlassian-cli/internal/cli"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/transport"
 )
 
 func main() {
-	if err := run(); err != nil {
-		// Redaction applies to the final error path too: a token must never
-		// reach stderr, not even through a wrapped error (spec §4.5).
-		fmt.Fprintln(os.Stderr, "atl:", transport.Redact(err.Error()))
-		os.Exit(int(exitcode.From(err)))
-	}
-}
-
-func run() error {
-	return cli.Execute(cli.NewRoot())
+	os.Exit(cli.Main())
 }
