@@ -97,19 +97,27 @@ func cmdBlockAndSignal(ts *testscript.TestScript, neg bool, args []string) {
 	ts.Check(pipeErr)
 
 	var (
-		mu        sync.Mutex
 		stderrBuf bytes.Buffer
 		ready     = make(chan struct{})
 		readyOnce sync.Once
+		readDone  = make(chan struct{})
 	)
 	go func() {
+		// exec.Cmd.Wait's own docs: "it is incorrect to call Wait before
+		// all reads from the pipe have completed" — Wait closes the pipe
+		// once the process exits, and a concurrent, un-synchronized
+		// Scan()/Wait() pair races that close against the still-in-flight
+		// read, which can truncate the last line(s) written right before
+		// exit (observed here: the "atl: context canceled" line went
+		// missing under load with the original unsynchronized version of
+		// this helper). readDone closes only once Scan() has hit EOF, and
+		// cmd.Wait() below is not called until then.
+		defer close(readDone)
 		scanner := bufio.NewScanner(stderrPipe)
 		for scanner.Scan() {
 			line := scanner.Text()
-			mu.Lock()
 			stderrBuf.WriteString(line)
 			stderrBuf.WriteByte('\n')
-			mu.Unlock()
 			if line == "ready" {
 				readyOnce.Do(func() { close(ready) })
 			}
@@ -142,15 +150,19 @@ func cmdBlockAndSignal(ts *testscript.TestScript, neg bool, args []string) {
 		}
 	}
 
+	// The reader goroutine reaches EOF (readDone closes) once the child
+	// closes its end of the stderr pipe, which happens at process exit —
+	// only then is it safe to call Wait (see the comment above).
+	select {
+	case <-readDone:
+	case <-time.After(10 * time.Second):
+		ts.Fatalf("blockandsignal: %s never closed stderr after signalling", hookCmd)
+	}
 	waitErr := cmd.Wait()
 	code := exitCodeOf(ts, waitErr)
 
-	mu.Lock()
-	stderrContent := stderrBuf.String()
-	mu.Unlock()
-
 	ts.Check(os.WriteFile(ts.MkAbs(exitFile), []byte(strconv.Itoa(code)+"\n"), 0o644))
-	ts.Check(os.WriteFile(ts.MkAbs(stderrFile), []byte(stderrContent), 0o644))
+	ts.Check(os.WriteFile(ts.MkAbs(stderrFile), []byte(stderrBuf.String()), 0o644))
 }
 
 // exitCodeOf extracts the numeric process exit code from err, which is
