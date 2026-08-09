@@ -1,0 +1,838 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/ufelmann/atlassian-cli/internal/auth"
+	"github.com/ufelmann/atlassian-cli/internal/auth/store"
+	"github.com/ufelmann/atlassian-cli/internal/config"
+	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/ufelmann/atlassian-cli/internal/product"
+)
+
+// No t.Parallel anywhere in this package: api_test.go swaps the
+// process-global os.Stdout for a pty.
+
+// testRoot wraps sub in a command carrying the same persistent flags the
+// real root has (internal/cli.NewRoot), because --context and --json are
+// registered there and the subcommands read them through cmd.Flags().
+func testRoot(t *testing.T, sub ...*cobra.Command) *cobra.Command {
+	t.Helper()
+	r := &cobra.Command{Use: "atl", SilenceUsage: true, SilenceErrors: true}
+	r.PersistentFlags().String("context", "", "")
+	r.PersistentFlags().Bool("json", false, "")
+	for _, s := range sub {
+		r.AddCommand(s)
+	}
+	r.SetOut(new(bytes.Buffer))
+	r.SetErr(new(bytes.Buffer))
+	return r
+}
+
+// useFakeStore points every command's credential store at an in-memory
+// fake for the duration of the test.
+func useFakeStore(t *testing.T) store.Store {
+	t.Helper()
+	fake := store.NewFake()
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return fake, nil }
+	t.Cleanup(func() { openStore = prev })
+	return fake
+}
+
+func stubCloudID(t *testing.T, id string) {
+	t.Helper()
+	prev := fetchCloudID
+	fetchCloudID = func(context.Context, *http.Client, string) (string, error) { return id, nil }
+	t.Cleanup(func() { fetchCloudID = prev })
+}
+
+// stubProbe substitutes the credential probe and returns a pointer to the
+// call counter, so a test can assert not only what was decided but how
+// many round trips deciding it cost.
+func stubProbe(t *testing.T, kind product.CredentialKind, err error) *int {
+	t.Helper()
+	calls := 0
+	prev := probeCredentialKind
+	probeCredentialKind = func(context.Context, *http.Client, product.Product, string, string, auth.Authenticator) (product.CredentialKind, error) {
+		calls++
+		return kind, err
+	}
+	t.Cleanup(func() { probeCredentialKind = prev })
+	return &calls
+}
+
+func loadWrittenConfig(t *testing.T) *config.File {
+	t.Helper()
+	path, err := config.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func runCommand(t *testing.T, root *cobra.Command, stdin string, args ...string) (string, string, error) {
+	t.Helper()
+	var out, errBuf bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&errBuf)
+	root.SetIn(strings.NewReader(stdin))
+	root.SetArgs(args)
+	err := root.Execute()
+	return out.String(), errBuf.String(), err
+}
+
+// TestLoginRecordsTokenBaseSoLaterRunsDoNotProbe closes the loop Task 7
+// left open: target.go resolves the base from products.*.token_base and
+// falls back to the probe when it is empty, and until this task nothing
+// ever wrote that field — so every invocation paid for one or two probe
+// round trips. Asserting only "the config contains token_base" would not
+// prove the saving, so the second half of this test runs the real
+// resolveTarget against the config login just wrote and fails if the probe
+// is reached at all.
+func TestLoginRecordsTokenBaseSoLaterRunsDoNotProbe(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	stubCloudID(t, "cid-42")
+	probes := stubProbe(t, product.KindScopedToken, nil)
+
+	root := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, root, "s3cret\n",
+		"login", "--site", "acme.atlassian.net", "--email", "me@example.com",
+		"--product", "jira", "--token-stdin", "--token-expires-in", "30"); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	if *probes != 1 {
+		t.Fatalf("login probed %d times, want exactly 1", *probes)
+	}
+
+	cfg := loadWrittenConfig(t)
+	cc := cfg.Contexts["acme"]
+	if cc == nil {
+		t.Fatal("login did not create the context derived from the site host")
+	}
+	if cfg.CurrentContext != "acme" {
+		t.Fatalf("current-context = %q, want the freshly created context", cfg.CurrentContext)
+	}
+	pc := cc.Products["jira"]
+	if pc == nil || pc.CredentialKind != kindAPIToken {
+		t.Fatalf("jira credential_kind = %+v, want api-token", pc)
+	}
+	if pc.TokenBase != tokenBaseGateway {
+		t.Fatalf("token_base = %q, want %q: the probe's answer must be written down", pc.TokenBase, tokenBaseGateway)
+	}
+	if got, err := fake.Get(store.Key("acme", "jira", store.KindRefresh)); err != nil || got != "s3cret" {
+		t.Fatalf("stored credential = %q, %v", got, err)
+	}
+
+	// The payoff: the next invocation resolves the same base without a
+	// single request. noProbe fails the test if the probe is reached.
+	noProbe(t)
+	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.BaseURL != "https://api.atlassian.com/ex/jira/cid-42" {
+		t.Fatalf("base = %q, want the recorded gateway base", target.BaseURL)
+	}
+}
+
+// TestLoginClassicTokenRecordsTheSiteBase is the other half of the probe's
+// answer. Without it, a fixture recording "gateway" would satisfy both
+// arms of the mapping and prove neither.
+func TestLoginClassicTokenRecordsTheSiteBase(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	useFakeStore(t)
+	stubCloudID(t, "cid-42")
+	stubProbe(t, product.KindClassicToken, nil)
+
+	root := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, root, "s3cret\n",
+		"login", "--site", "acme.atlassian.net", "--email", "me@example.com",
+		"--product", "jira", "--token-stdin"); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	if got := loadWrittenConfig(t).Contexts["acme"].Products["jira"].TokenBase; got != tokenBaseSite {
+		t.Fatalf("token_base = %q, want %q", got, tokenBaseSite)
+	}
+}
+
+// TestLoginProbeRejectionPersistsNothing is spec §4.3: when the credential
+// is rejected against every candidate base, nothing is classified and
+// nothing is persisted — otherwise a typo'd email would be frozen into the
+// config as a credential kind and every later call would run into it.
+func TestLoginProbeRejectionPersistsNothing(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	stubCloudID(t, "cid-42")
+	// The first product probes clean and the second is rejected. A probe
+	// that failed on the very first product would let an implementation
+	// that stores each credential as soon as its own probe returns pass
+	// this test unnoticed (found by mutation): nothing would have been
+	// stored yet when the failure arrived.
+	calls := 0
+	prevProbe := probeCredentialKind
+	probeCredentialKind = func(context.Context, *http.Client, product.Product, string, string, auth.Authenticator) (product.CredentialKind, error) {
+		calls++
+		if calls == 1 {
+			return product.KindScopedToken, nil
+		}
+		return "", exitcode.NewAuth(errNotLoggedIn{})
+	}
+	t.Cleanup(func() { probeCredentialKind = prevProbe })
+
+	root := testRoot(t, NewLoginCommand())
+	_, _, err := runCommand(t, root, "s3cret\n",
+		"login", "--site", "acme.atlassian.net", "--email", "me@example.com",
+		"--product", "jira", "--product", "confluence", "--token-stdin")
+	if exitcode.From(err) != exitcode.Auth {
+		t.Fatalf("exit %d, want 4: %v", exitcode.From(err), err)
+	}
+	if cfg := loadWrittenConfig(t); len(cfg.Contexts) != 0 {
+		t.Fatalf("a rejected login wrote %d contexts, want none", len(cfg.Contexts))
+	}
+	if keys, _ := fake.List("atl:"); len(keys) != 0 {
+		t.Fatalf("a rejected login stored %v, want nothing", keys)
+	}
+}
+
+// TestLoginBitbucketOnlyContextIsNeverProbed is spec §4.3/§7 #39: with no
+// site host there is nothing to classify and no tenant to look up, so a
+// Bitbucket-only login must work with no network at all.
+func TestLoginBitbucketOnlyContextIsNeverProbed(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	probes := stubProbe(t, product.KindClassicToken, nil)
+	prevFetch := fetchCloudID
+	fetchCloudID = func(context.Context, *http.Client, string) (string, error) {
+		t.Error("a Bitbucket-only login must not look up a cloud id")
+		return "", nil
+	}
+	t.Cleanup(func() { fetchCloudID = prevFetch })
+
+	root := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, root, "s3cret\n",
+		"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com", "--token-stdin"); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	if *probes != 0 {
+		t.Fatalf("bitbucket was probed %d times, want 0", *probes)
+	}
+	pc := loadWrittenConfig(t).Contexts["bb"].Products["bitbucket"]
+	if pc.CredentialKind != kindAPIToken {
+		t.Fatalf("credential_kind = %q", pc.CredentialKind)
+	}
+	if pc.TokenBase != "" {
+		t.Fatalf("token_base = %q, want empty: bitbucket has one base for both token kinds", pc.TokenBase)
+	}
+	if _, err := fake.Get(store.Key("bb", "bitbucket", store.KindRefresh)); err != nil {
+		t.Fatalf("credential not stored: %v", err)
+	}
+}
+
+// TestLoginWithoutValidityRecordsNoExpiry is spec §3.5: no answer means no
+// recorded date and therefore never a warning. An invented expiry is worse
+// than none.
+func TestLoginWithoutValidityRecordsNoExpiry(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	useFakeStore(t)
+	stubProbe(t, product.KindClassicToken, nil)
+
+	root := testRoot(t, NewLoginCommand())
+	out, _, err := runCommand(t, root, "s3cret\n",
+		"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com", "--token-stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pc := loadWrittenConfig(t).Contexts["bb"].Products["bitbucket"]; pc.TokenExpiresAt != nil {
+		t.Fatalf("token_expires_at = %v, want nil", pc.TokenExpiresAt)
+	}
+	if !strings.Contains(out, "No token validity recorded") {
+		t.Fatalf("login must say that it cannot warn: %q", out)
+	}
+}
+
+func TestLoginRejectsAnOutOfRangeValidity(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	useFakeStore(t)
+	stubProbe(t, product.KindClassicToken, nil)
+
+	for _, days := range []string{"0", "-1", "366"} {
+		root := testRoot(t, NewLoginCommand())
+		_, _, err := runCommand(t, root, "s3cret\n",
+			"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com",
+			"--token-stdin", "--token-expires-in", days)
+		if exitcode.From(err) != exitcode.Error {
+			t.Fatalf("--token-expires-in %s: exit %d, want 1", days, exitcode.From(err))
+		}
+	}
+}
+
+// TestLoginRecordsTheSelfReportedExpiry pins the arithmetic: the recorded
+// date is now plus the answered number of days, which is what the warning
+// window is later measured against.
+func TestLoginRecordsTheSelfReportedExpiry(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	useFakeStore(t)
+	stubProbe(t, product.KindClassicToken, nil)
+	fixed := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
+	prev := timeNow
+	timeNow = func() time.Time { return fixed }
+	t.Cleanup(func() { timeNow = prev })
+
+	root := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, root, "s3cret\n",
+		"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com",
+		"--token-stdin", "--token-expires-in", "30"); err != nil {
+		t.Fatal(err)
+	}
+	got := loadWrittenConfig(t).Contexts["bb"].Products["bitbucket"].TokenExpiresAt
+	if got == nil || !got.Equal(fixed.Add(30*24*time.Hour)) {
+		t.Fatalf("token_expires_at = %v, want %v", got, fixed.Add(30*24*time.Hour))
+	}
+}
+
+// TestLoginRenewReusesTheContext is §3.5: --renew takes site, email and
+// the configured products from the context, so the only thing left to
+// supply is the new token.
+func TestLoginRenewReusesTheContext(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	probes := stubProbe(t, product.KindScopedToken, nil)
+	prevFetch := fetchCloudID
+	fetchCloudID = func(context.Context, *http.Client, string) (string, error) {
+		t.Error("--renew must reuse the recorded cloud id, not look it up again")
+		return "", nil
+	}
+	t.Cleanup(func() { fetchCloudID = prevFetch })
+
+	root := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, root, "renewed\n", "login", "--renew", "--token-stdin"); err != nil {
+		t.Fatalf("renew: %v", err)
+	}
+	// twoContexts' acme has jira and confluence, so both were probed and
+	// both received the new token — the products come from the context.
+	if *probes != 2 {
+		t.Fatalf("probed %d times, want one per configured product", *probes)
+	}
+	for _, p := range []string{"jira", "confluence"} {
+		got, err := fake.Get(store.Key("acme", p, store.KindRefresh))
+		if err != nil || got != "renewed" {
+			t.Fatalf("%s credential = %q, %v", p, got, err)
+		}
+	}
+	cc := loadWrittenConfig(t).Contexts["acme"]
+	if cc.Site != "acme.atlassian.net" || cc.Email != "me@example.com" || cc.CloudID != "cid-1" {
+		t.Fatalf("--renew did not reuse the context: %+v", cc)
+	}
+}
+
+// TestLoginNeverAcceptsATokenAsAnArgument pins §4.7 at the flag level: no
+// flag exists that would put a secret in argv, where /proc/<pid>/cmdline
+// makes it readable by any process of the same user.
+func TestLoginNeverAcceptsATokenAsAnArgument(t *testing.T) {
+	flags := NewLoginCommand().Flags()
+	for _, name := range []string{"token", "with-token", "password", "secret", "passphrase"} {
+		if flags.Lookup(name) != nil {
+			t.Errorf("atl login must not have a --%s flag: secrets never go in argv (spec §4.7)", name)
+		}
+	}
+	if flags.Lookup("token-stdin") == nil {
+		t.Error("atl login needs --token-stdin, the documented non-interactive path")
+	}
+	if flags.Lookup("hostname") != nil {
+		t.Error("there is deliberately no --hostname (spec §3.2, §4.2)")
+	}
+}
+
+// TestNoAuthTokenCommand is spec §4.7 and §7 P2: `atl auth token` must not
+// exist, in any spelling cobra would accept.
+func TestNoAuthTokenCommand(t *testing.T) {
+	for _, c := range NewAuthCommand().Commands() {
+		if c.Name() == "token" {
+			t.Fatal("atl auth token exists; it must not (spec §4.7)")
+		}
+		for _, alias := range c.Aliases {
+			if alias == "token" {
+				t.Fatalf("%s aliases token; atl must never print a credential", c.Name())
+			}
+		}
+	}
+}
+
+// TestNoHostnameFlagAnywhere pins the other deliberate omission: site and
+// credential must come from one source, the context (spec §4.2).
+func TestNoHostnameFlagAnywhere(t *testing.T) {
+	var walk func(c *cobra.Command)
+	walk = func(c *cobra.Command) {
+		if f := c.Flags().Lookup("hostname"); f != nil {
+			t.Errorf("%s has a --hostname flag", c.CommandPath())
+		}
+		for _, sub := range c.Commands() {
+			walk(sub)
+		}
+	}
+	for _, c := range []*cobra.Command{NewAuthCommand(), NewContextCommand(), NewConfigCommand(), NewAPICommand()} {
+		walk(c)
+	}
+}
+
+func TestWarnTokenExpiry(t *testing.T) {
+	now := time.Date(2026, 8, 9, 0, 0, 0, 0, time.UTC)
+	at := func(days int) *config.Product {
+		t := now.Add(time.Duration(days) * 24 * time.Hour)
+		return &config.Product{TokenExpiresAt: &t}
+	}
+	cases := []struct {
+		name string
+		pc   *config.Product
+		want string
+	}{
+		{"no recorded validity is silent", &config.Product{}, ""},
+		{"outside the window is silent", at(15), ""},
+		{"inside the window warns", at(13), "expires in 13 days"},
+		{"on the boundary warns", at(14), "expires in 14 days"},
+		{"already expired says so", at(-3), "expired on 2026-08-06"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			warnTokenExpiry(&buf, "acme", product.Jira, tc.pc, now)
+			if tc.want == "" {
+				if buf.Len() != 0 {
+					t.Fatalf("want silence, got %q", buf.String())
+				}
+				return
+			}
+			if !strings.Contains(buf.String(), tc.want) {
+				t.Fatalf("want %q in %q", tc.want, buf.String())
+			}
+		})
+	}
+}
+
+const expiringConfig = `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+        token_expires_at: 2026-08-15T00:00:00Z
+`
+
+// TestResolveTargetWarnsBeforeAnApiTokenExpires proves the warning is
+// actually wired into the path every credential-using command takes, not
+// merely implemented. Deleting the warnTokenExpiry call in resolveTarget
+// must fail this test.
+func TestResolveTargetWarnsBeforeAnApiTokenExpires(t *testing.T) {
+	writeConfig(t, expiringConfig)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+	noProbe(t)
+	prev := timeNow
+	timeNow = func() time.Time { return time.Date(2026, 8, 9, 0, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { timeNow = prev })
+
+	cmd := flagCmd(t, "")
+	var errBuf bytes.Buffer
+	cmd.SetErr(&errBuf)
+	if _, err := resolveTarget(cmd, product.Jira); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errBuf.String(), "expires in 6 days") {
+		t.Fatalf("stderr = %q, want the expiry warning", errBuf.String())
+	}
+}
+
+// TestResolveTargetInventsNoExpiryWarning is the same wiring seen from the
+// other side: the same context without a recorded validity is silent.
+func TestResolveTargetInventsNoExpiryWarning(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+	noProbe(t)
+
+	cmd := flagCmd(t, "")
+	var errBuf bytes.Buffer
+	cmd.SetErr(&errBuf)
+	if _, err := resolveTarget(cmd, product.Jira); err != nil {
+		t.Fatal(err)
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("stderr = %q, want silence: no recorded validity means no warning", errBuf.String())
+	}
+}
+
+// TestResolveTargetEnvSiteContradictsASitelessContext covers the arm the
+// original condition skipped: with `ctx.Site != ""` in the guard, a
+// Bitbucket-only context silently accepted any ATL_SITE at all, which is
+// exactly the "credential binds to the resolved context and its site" rule
+// (§4.2) not being enforced.
+func TestResolveTargetEnvSiteContradictsASitelessContext(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: bb
+contexts:
+  bb:
+    email: me@example.com
+    products:
+      bitbucket:
+        credential_kind: api-token
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_SITE", "acme.atlassian.net")
+	noProbe(t)
+	_, err := resolveTarget(flagCmd(t, ""), product.Bitbucket)
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1: %v", exitcode.From(err), err)
+	}
+}
+
+// TestEnvSiteRuleIsTheSameForFlagAndEnvContext is §7 P1 #21: the binding
+// rule must not depend on how the context was named. The earlier draft's
+// --context-only rule was bypassable through ATL_CONTEXT.
+func TestEnvSiteRuleIsTheSameForFlagAndEnvContext(t *testing.T) {
+	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_SITE", "somewhere-else.atlassian.net")
+
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	noProbe(t)
+	if _, err := resolveTarget(flagCmd(t, "other"), product.Jira); exitcode.From(err) != exitcode.Error {
+		t.Fatalf("--context: exit %d, want 1", exitcode.From(err))
+	}
+
+	t.Setenv("ATL_CONTEXT", "other")
+	if _, err := resolveTarget(flagCmd(t, ""), product.Jira); exitcode.From(err) != exitcode.Error {
+		t.Fatalf("ATL_CONTEXT: exit %d, want 1", exitcode.From(err))
+	}
+}
+
+// TestLogoutRemovesRefreshAccessAndClientSecret is §7 P1 #35. The access
+// token is the entry that matters: §4.4 reuses it until it expires, so
+// leaving it behind would keep the user signed in for up to two hours
+// after logging out.
+func TestLogoutRemovesRefreshAccessAndClientSecret(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	fake := useFakeStore(t)
+	seed(t, fake, "acme", "jira")
+	seed(t, fake, "acme", "confluence")
+	seed(t, fake, "other", "jira")
+
+	root := testRoot(t, NewLogoutCommand())
+	if _, _, err := runCommand(t, root, "", "logout", "--context", "acme"); err != nil {
+		t.Fatal(err)
+	}
+	if keys, _ := fake.List("atl:acme:"); len(keys) != 0 {
+		t.Fatalf("logout left %v behind", keys)
+	}
+	if keys, _ := fake.List("atl:other:"); len(keys) != 3 {
+		t.Fatalf("logout touched another context: %v", keys)
+	}
+	// The context line survives so --renew keeps working (§7 P1 #63).
+	if _, ok := loadWrittenConfig(t).Contexts["acme"]; !ok {
+		t.Fatal("logout without --purge must keep the context line")
+	}
+}
+
+func TestLogoutPurgeRemovesTheContextLine(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	fake := useFakeStore(t)
+	seed(t, fake, "acme", "jira")
+
+	root := testRoot(t, NewLogoutCommand())
+	if _, _, err := runCommand(t, root, "", "logout", "--context", "acme", "--purge"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadWrittenConfig(t)
+	if _, ok := cfg.Contexts["acme"]; ok {
+		t.Fatal("--purge must remove the context line")
+	}
+	if cfg.CurrentContext == "acme" {
+		t.Fatal("--purge must not leave current-context pointing at a context that is gone")
+	}
+	if _, ok := cfg.Contexts["other"]; !ok {
+		t.Fatal("--purge removed the wrong context")
+	}
+}
+
+// TestLogoutSaysItDidNotRevokeAnything is §4.4b's explicit non-goal: the
+// grant lives on until it is revoked in the web UI, and the message has to
+// say so with the URL rather than let the user believe otherwise.
+func TestLogoutSaysItDidNotRevokeAnything(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	useFakeStore(t)
+
+	root := testRoot(t, NewLogoutCommand())
+	out, _, err := runCommand(t, root, "", "logout", "--context", "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"did not revoke", apiTokenRevokeURL, grantRevokeURL, bitbucketRevokeURL} {
+		if !strings.Contains(out, want) {
+			t.Errorf("logout output must contain %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestAuthStatusReportsOrphans is §4.4b: entries whose context was removed
+// from the YAML by hand are unreachable but still present, and status is
+// where a user finds out.
+func TestAuthStatusReportsOrphans(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	fake := useFakeStore(t)
+	seed(t, fake, "acme", "jira")
+	seed(t, fake, "ghost", "jira")
+
+	root := testRoot(t, newAuthStatusCommand())
+	out, errOut, err := runCommand(t, root, "", "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got authStatus
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("status output is not JSON: %v\n%s", err, out)
+	}
+	if len(got.Orphans) != 3 {
+		t.Fatalf("orphans = %v, want the three ghost entries", got.Orphans)
+	}
+	for _, k := range got.Orphans {
+		if !strings.HasPrefix(k, "atl:ghost:") {
+			t.Fatalf("%q is not an orphan: its context exists", k)
+		}
+	}
+	if !strings.Contains(errOut, "atl context delete --orphans") {
+		t.Fatalf("status must name the cleanup command: %q", errOut)
+	}
+}
+
+// TestAuthStatusWorksWithoutAStore is §4.4b: status must function on a
+// machine that has never logged in, including one with no usable keyring.
+func TestAuthStatusWorksWithoutAStore(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return nil, store.ErrUnavailable }
+	t.Cleanup(func() { openStore = prev })
+
+	root := testRoot(t, newAuthStatusCommand())
+	out, errOut, err := runCommand(t, root, "", "status")
+	if err != nil {
+		t.Fatalf("auth status must not fail without a keyring: %v", err)
+	}
+	if !strings.Contains(errOut, "cannot read the credential store") {
+		t.Fatalf("status must say what is missing: %q", errOut)
+	}
+	if !strings.Contains(out, `"contexts":[]`) {
+		t.Fatalf("status = %q", out)
+	}
+}
+
+// TestAuthRefreshDropsCachedAccessTokens: the cached access token is the
+// only thing an API-token context has to drop, and dropping it is what
+// makes the next call re-derive rather than reuse.
+func TestAuthRefreshDropsCachedAccessTokens(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	fake := useFakeStore(t)
+	seed(t, fake, "acme", "jira")
+
+	root := testRoot(t, newAuthRefreshCommand())
+	out, _, err := runCommand(t, root, "", "refresh", "--context", "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fake.Get(store.Key("acme", "jira", store.KindAccess)); err == nil {
+		t.Fatal("refresh must drop the cached access token")
+	}
+	if _, err := fake.Get(store.Key("acme", "jira", store.KindRefresh)); err != nil {
+		t.Fatal("refresh must not drop the refresh token")
+	}
+	if !strings.Contains(out, "not rotated") {
+		t.Fatalf("refresh must be honest about API tokens: %q", out)
+	}
+}
+
+func TestWhoamiReportsAccountAndContext(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"accountId":"5b10a","displayName":"Vic","emailAddress":"me@example.com"}`))
+	}))
+	defer srv.Close()
+
+	resolve := func(*cobra.Command, product.Product) (*apiTarget, error) {
+		return &apiTarget{
+			ContextName: "acme",
+			Site:        "acme.atlassian.net",
+			BaseURL:     srv.URL,
+			Client:      srv.Client(),
+			Auth:        auth.NewAPIToken("me@example.com", "tok"),
+		}, nil
+	}
+	root := testRoot(t, newWhoamiCommand(resolve))
+	out, _, err := runCommand(t, root, "", "whoami")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/rest/api/3/myself" {
+		t.Fatalf("whoami asked %q", gotPath)
+	}
+	var info whoamiInfo
+	if err := json.Unmarshal([]byte(out), &info); err != nil {
+		t.Fatalf("whoami output is not JSON: %v\n%s", err, out)
+	}
+	if info.Context != "acme" || info.AccountID != "5b10a" || info.DisplayName != "Vic" {
+		t.Fatalf("whoami = %+v", info)
+	}
+}
+
+func TestWhoamiRejectedCredentialIsExit4(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	resolve := func(*cobra.Command, product.Product) (*apiTarget, error) {
+		return &apiTarget{ContextName: "acme", BaseURL: srv.URL, Client: srv.Client(), Auth: auth.NewAPIToken("me@example.com", "tok")}, nil
+	}
+	root := testRoot(t, newWhoamiCommand(resolve))
+	_, _, err := runCommand(t, root, "", "whoami")
+	if exitcode.From(err) != exitcode.Auth {
+		t.Fatalf("exit %d, want 4: %v", exitcode.From(err), err)
+	}
+}
+
+func TestDeriveContextNameFromSiteHost(t *testing.T) {
+	cases := map[string]string{
+		"acme.atlassian.net": "acme",
+		"go.jira.acme.com":   "go",
+		"acme":               "acme",
+	}
+	for site, want := range cases {
+		if got := deriveContextName(site); got != want {
+			t.Errorf("deriveContextName(%q) = %q, want %q", site, got, want)
+		}
+	}
+	if got := deriveContextName("a.b.c"); !config.ValidContextName(got) {
+		t.Errorf("derived name %q is not a valid keyring key component", got)
+	}
+}
+
+func TestStoreSelection(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("ATL_STORE", "")
+	t.Setenv("ATL_STORE_FILE", "")
+	t.Setenv("ATL_STORE_PASSPHRASE", "")
+
+	// --insecure-storage is the documented shorthand, and contradicting it
+	// with --store is a usage error rather than a silent winner.
+	if _, err := storeSelection(&storeFlags{mode: "file", insecure: true}); err == nil {
+		t.Error("--insecure-storage plus --store file must be refused")
+	}
+	sel, err := storeSelection(&storeFlags{insecure: true})
+	if err != nil || sel.Mode != "insecure" {
+		t.Fatalf("sel = %+v, err = %v", sel, err)
+	}
+	if sel.Path != filepath.Join(dir, "atl", "credentials.json") {
+		t.Fatalf("insecure store path = %q", sel.Path)
+	}
+
+	// The passphrase comes from a file or the environment, never argv.
+	pf := filepath.Join(dir, "pass")
+	if err := os.WriteFile(pf, []byte("hunter2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sel, err = storeSelection(&storeFlags{mode: "file", passphraseFile: pf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(sel.Passphrase) != "hunter2" {
+		t.Fatalf("passphrase = %q, want the file's contents without its trailing newline", sel.Passphrase)
+	}
+
+	t.Setenv("ATL_STORE_PASSPHRASE", "from-env")
+	sel, err = storeSelection(&storeFlags{mode: "file"})
+	if err != nil || string(sel.Passphrase) != "from-env" {
+		t.Fatalf("sel = %+v, err = %v", sel, err)
+	}
+}
+
+// TestUnusableStoreOnTheReadPathNamesTheEnvironment: store.Open's own
+// message names --store, a flag only `atl login` carries. Every other
+// command chooses the store through the environment, so repeating that
+// wording verbatim would send the user hunting for a flag that is not
+// there.
+func TestUnusableStoreOnTheReadPathNamesTheEnvironment(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return nil, store.ErrUnavailable }
+	t.Cleanup(func() { openStore = prev })
+
+	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err == nil {
+		t.Fatal("an unusable store must not be silently ignored")
+	}
+	if !strings.Contains(err.Error(), "ATL_STORE") {
+		t.Fatalf("the message must name the environment variable that works here: %v", err)
+	}
+}
+
+// seed writes all three entries for one context/product pair.
+func seed(t *testing.T, st store.Store, ctx, prod string) {
+	t.Helper()
+	for _, k := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
+		if err := st.Set(store.Key(ctx, prod, k), string(k)+"-value"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

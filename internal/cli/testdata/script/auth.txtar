@@ -1,0 +1,151 @@
+# The auth command family: the absence of `atl auth token`, the login that
+# stores a credential, and the logout that removes all three keyring
+# entries (spec §3.1, §4.4, §4.4b).
+#
+# The credential store is the "insecure" JSON file store, chosen
+# explicitly through the environment. It is the one store whose contents a
+# script can inspect, which is what lets these assertions be about the
+# actual stored entries rather than about atl's own reports of them.
+env XDG_CONFIG_HOME=$WORK/config
+env APPDATA=$WORK/config
+env ATL_STORE=insecure
+env ATL_STORE_FILE=$WORK/creds.json
+mkdir $WORK/config/atl
+cp config.yml $WORK/config/atl/config.yml
+
+# There is deliberately no `atl auth token` (spec §4.7): a command that
+# prints a credential to stdout is the leak atl exists to avoid.
+! exec atl auth token
+stderr 'unknown command'
+! stdout .
+
+# atl auth status reports the entry whose context is gone — the state you
+# are left in after deleting a context line from the YAML by hand.
+exec atl auth status
+stdout '"orphan_credentials":\["atl:ghost:jira:refresh"\]'
+stderr 'atl context delete --orphans'
+
+# Logout removes refresh, access AND client-secret for every product of
+# the context. The access token matters most: §4.4 reuses it until it
+# expires, so leaving it behind would keep the user signed in for up to
+# two hours after "logging out".
+exec atl logout --context acme
+! grep 'atl:acme:jira:refresh' creds.json
+! grep 'atl:acme:jira:access' creds.json
+! grep 'atl:acme:jira:client-secret' creds.json
+! grep 'atl:acme:confluence:refresh' creds.json
+! grep 'atl:acme:confluence:access' creds.json
+
+# Nothing else was touched: not the other context, not the orphan.
+grep 'atl:other:jira:refresh' creds.json
+grep 'atl:ghost:jira:refresh' creds.json
+
+# The message says what logout does not do, and where to do it (§4.4b).
+exec atl logout --context other
+stdout 'did not revoke anything at Atlassian'
+stdout 'https://id.atlassian.com/manage-profile/security/api-tokens'
+stdout 'https://id.atlassian.com/manage-profile/apps'
+stdout 'https://bitbucket.org/account/settings/app-authorizations/'
+
+# The context line survives, so `atl login --renew` still has something to
+# renew (§4.4b).
+exec atl context list
+stdout '"name":"acme"'
+
+# --purge removes it as well.
+exec atl logout --context acme --purge
+exec atl context list
+! stdout '"name":"acme"'
+
+# A headless login: the token comes from stdin, never from an argument
+# (§4.7), and the store choice is a separate axis from the token's input
+# channel (§4.4). This is a Bitbucket-only context, which has no site host
+# and therefore no cloud id lookup and no probe (§4.3) — so it needs no
+# network at all.
+stdin token.txt
+exec atl login --context bb --product bitbucket --email me@example.com --token-stdin --token-expires-in 30
+stdout 'Logged in to context "bb"'
+stdout 'Token validity recorded'
+grep 'atl:bb:bitbucket:refresh' creds.json
+grep 's3cret-token' creds.json
+
+# What login learned is written down: credential_kind for the mechanism.
+# Bitbucket records no token_base, because both token kinds use the same
+# base there and there is nothing to classify (§4.3).
+exec atl config get contexts.bb.products.bitbucket.credential_kind
+stdout '^api-token$'
+
+# A recorded validity is what makes the expiry warning possible at all.
+exec atl auth status
+stdout '"token_expires_at":"'
+
+# Without a validity there is no warning, ever — an invented date is worse
+# than none (§3.5). This login answers "no idea", and atl says so.
+stdin token.txt
+exec atl login --context bb2 --product bitbucket --email me@example.com --token-stdin
+stdout 'No token validity recorded'
+
+# --renew insists the context exists: its purpose is to reuse what is
+# already recorded there.
+stdin token.txt
+! exec atl login --context nosuch --renew --token-stdin
+stderr 'no context "nosuch" to renew'
+
+# An out-of-range validity is a usage error, not a silently clamped value.
+stdin token.txt
+! exec atl login --context bb --renew --token-stdin --token-expires-in 400
+stderr 'between 1 and 365'
+
+# atl auth refresh drops the cached access token so the next call
+# re-derives it, and says plainly that an API token is not rotated.
+exec atl auth refresh --context bb
+stdout 'API tokens, which are not rotated'
+
+# The headless recipe from §4.4, end to end: the token arrives on stdin and
+# the Argon2id passphrase through the environment, because stdin is already
+# carrying the token. Sharing one channel for both is what would make the
+# secure store unusable on a CI box without D-Bus (§7 P1 #51).
+env ATL_STORE=
+env ATL_STORE_FILE=$WORK/enc.bin
+env ATL_STORE_PASSPHRASE=hunter2
+stdin token.txt
+exec atl login --context enc --product bitbucket --email me@example.com --token-stdin --store file
+# Encrypted means the token is not in the file.
+! grep 's3cret-token' enc.bin
+# ...and still readable with the passphrase, which is the half that proves
+# the round trip rather than just that something was written.
+exec atl auth status --store file
+stdout '"name":"enc"'
+stdout '"credential_stored":true'
+
+# A wrong passphrase says so, rather than presenting as an empty store.
+env ATL_STORE_PASSPHRASE=wrong
+! exec atl auth refresh --context enc --store file
+stderr 'passphrase'
+
+-- token.txt --
+s3cret-token
+-- config.yml --
+version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: gateway
+      confluence:
+        credential_kind: api-token
+        token_base: gateway
+  other:
+    site: other.atlassian.net
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+-- creds.json --
+{"atl:acme:jira:refresh":"r1","atl:acme:jira:access":"a1","atl:acme:jira:client-secret":"s1","atl:acme:confluence:refresh":"r2","atl:acme:confluence:access":"a2","atl:other:jira:refresh":"r3","atl:ghost:jira:refresh":"g1"}

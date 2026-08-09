@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -36,9 +37,8 @@ type targetResolver func(cmd *cobra.Command, p product.Product) (*apiTarget, err
 // precedence is --context > ATL_CONTEXT > current-context, and it is the
 // same regardless of which of the three the name came from.
 //
-// This is the minimum needed to make `atl api` work; `atl login` and the
-// `atl context` family (which own creating and editing what is read here)
-// land in the next task.
+// What is read here is written by `atl login` and the `atl context`
+// family (internal/cmd/auth.go, context.go).
 func resolveTarget(cmd *cobra.Command, p product.Product) (*apiTarget, error) {
 	path, err := config.Path()
 	if err != nil {
@@ -60,10 +60,22 @@ func resolveTarget(cmd *cobra.Command, p product.Product) (*apiTarget, error) {
 
 	// ATL_SITE is optional, but a contradiction is exit 1 rather than a
 	// silent choice between two sites — that is the wrong-instance accident
-	// §4.2 exists to prevent.
-	if envSite := os.Getenv("ATL_SITE"); envSite != "" && ctx.Site != "" && envSite != ctx.Site {
+	// §4.2 exists to prevent. The rule is the same whichever way the
+	// context was resolved (--context, ATL_CONTEXT or the file): the
+	// earlier draft's "--context plus ATL_TOKEN" special case was
+	// bypassable through the env var and is gone.
+	if envSite := os.Getenv("ATL_SITE"); envSite != "" && envSite != ctx.Site {
+		if ctx.Site == "" {
+			return nil, exitcode.NewError(fmt.Errorf("ATL_SITE is %q but context %q has no site: a credential binds to the resolved context and its site", envSite, name))
+		}
 		return nil, exitcode.NewError(fmt.Errorf("ATL_SITE is %q but context %q uses site %q: refusing to guess which one you meant", envSite, name, ctx.Site))
 	}
+
+	// The self-reported expiry warning from §3.5 rides on every command
+	// that actually uses the credential, not just on `atl auth status`.
+	// It goes to stderr so a script's stdout stays parseable, and it is
+	// silent unless a validity was recorded at login: no invented dates.
+	warnTokenExpiry(errStream(cmd), name, p, productConfig(ctx, p), timeNow())
 
 	client := transport.New(transport.Options{Allowlist: transport.Allowlist{SiteHost: ctx.Site}})
 
@@ -147,14 +159,17 @@ var probeCredentialKind = auth.Probe
 // mechanism is credential_kind, the host is token_base — and when
 // token_base is missing the probe answers the question rather than the
 // presence of a site being read as an answer.
+//
+// It is only ever reached for an api-token credential: authenticatorFor
+// runs first and rejects every other credential_kind, so the OAuth arms
+// this function used to carry (returning KindAtlassianOAuth /
+// KindBitbucketOAuth) were unreachable in every build that could get here
+// — dead code that looked like coverage. They belong back here in the same
+// commit that teaches authenticatorFor to build an OAuth authenticator,
+// not before (Task 8; TestResolveTargetOAuthKindIsRejectedForNow pins
+// which of the two gates fires today).
 func baseKind(ctx context.Context, client *http.Client, name string, cc *config.Context, p product.Product, a auth.Authenticator) (product.CredentialKind, error) {
 	pc := productConfig(cc, p)
-	switch pc.CredentialKind {
-	case kindAtlassianOAuth:
-		return product.KindAtlassianOAuth, nil
-	case kindBitbucketOAuth:
-		return product.KindBitbucketOAuth, nil
-	}
 
 	// Bitbucket has a single base whatever the token is (product.BaseURL),
 	// so there is nothing to decide and nothing to probe.
@@ -212,15 +227,31 @@ func authenticatorFor(name string, ctx *config.Context, p product.Product) (auth
 	return auth.NewAPIToken(ctx.Email, token), nil
 }
 
-func tokenFromStore(name string, p product.Product) (string, error) {
-	sel := store.Selection{
-		Mode:       os.Getenv("ATL_STORE"),
-		Path:       os.Getenv("ATL_STORE_FILE"),
-		Passphrase: []byte(os.Getenv("ATL_STORE_PASSPHRASE")),
+// errStream is cmd.ErrOrStderr() that tolerates a nil command, so a
+// caller constructing a target outside cobra (a test) does not have to
+// build one just to receive a warning.
+func errStream(cmd *cobra.Command) io.Writer {
+	if cmd == nil {
+		return os.Stderr
 	}
-	st, err := store.Open(sel)
+	return cmd.ErrOrStderr()
+}
+
+func tokenFromStore(name string, p product.Product) (string, error) {
+	// The same selection logic `atl login` writes with, so a credential
+	// stored under --store file is found again without repeating the flag
+	// on every read (internal/cmd/store.go).
+	sel, err := storeSelection(nil)
 	if err != nil {
 		return "", exitcode.NewError(err)
+	}
+	st, err := openStore(sel)
+	if err != nil {
+		// store.Open's own guidance names --store, which only `atl login`
+		// has. On the read path the same choice is made through the
+		// environment, so saying "--store file" here would send the user
+		// looking for a flag that does not exist on this command.
+		return "", exitcode.NewError(fmt.Errorf("%w\nOn this command the store is chosen with ATL_STORE=file|insecure (plus ATL_STORE_PASSPHRASE for file), not with --store", err))
 	}
 	token, err := st.Get(store.Key(name, string(p), store.KindRefresh))
 	if err != nil {

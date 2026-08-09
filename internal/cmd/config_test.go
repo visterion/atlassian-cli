@@ -1,0 +1,167 @@
+package cmd
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ufelmann/atlassian-cli/internal/config"
+	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+)
+
+func configPath(t *testing.T) string {
+	t.Helper()
+	p, err := config.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestConfigSetPreservesUnknownKeys is §7 P1 #40 seen from the command
+// level: `atl config set` must never be the reason a field written by a
+// newer atl disappears (spec §4.2).
+func TestConfigSetPreservesUnknownKeys(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+future_field: written-by-a-newer-atl
+contexts:
+  acme:
+    site: acme.atlassian.net
+    email: me@example.com
+    nested_future: also-from-the-future
+`)
+	t.Setenv("ATL_CONTEXT", "")
+
+	root := testRoot(t, NewConfigCommand())
+	if _, _, err := runCommand(t, root, "", "config", "set", "contexts.acme.email", "new@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(configPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"future_field", "written-by-a-newer-atl", "nested_future", "also-from-the-future", "new@example.com"} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("%q is missing from the rewritten config:\n%s", want, raw)
+		}
+	}
+}
+
+func TestConfigGetSetUnsetRoundTrip(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+
+	root := testRoot(t, NewConfigCommand())
+	out, _, err := runCommand(t, root, "", "config", "get", "contexts.acme.site")
+	if err != nil || strings.TrimSpace(out) != "acme.atlassian.net" {
+		t.Fatalf("get = %q, %v", out, err)
+	}
+
+	root = testRoot(t, NewConfigCommand())
+	if _, _, err := runCommand(t, root, "", "config", "set", "contexts.acme.cloud_id", "cid-new"); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadWrittenConfig(t).Contexts["acme"].CloudID; got != "cid-new" {
+		t.Fatalf("cloud_id = %q", got)
+	}
+
+	root = testRoot(t, NewConfigCommand())
+	if _, _, err := runCommand(t, root, "", "config", "unset", "contexts.acme.cloud_id"); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadWrittenConfig(t).Contexts["acme"].CloudID; got != "" {
+		t.Fatalf("cloud_id after unset = %q", got)
+	}
+}
+
+// TestConfigSetValidatesValuesThatMeanSomething: token_base and
+// credential_kind are read back by target.go to decide where a request
+// goes and how it is signed. A value neither understands would send every
+// later request to a base nobody chose.
+func TestConfigSetValidatesValuesThatMeanSomething(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+
+	cases := [][]string{
+		{"config", "set", "contexts.acme.products.jira.token_base", "elsewhere"},
+		{"config", "set", "contexts.acme.products.jira.credential_kind", "magic"},
+		{"config", "set", "contexts.acme.products.gitlab.credential_kind", "api-token"},
+		{"config", "set", "current-context", "nope"},
+		{"config", "set", "contexts.typo.site", "x.atlassian.net"},
+		{"config", "set", "nonsense", "value"},
+		{"config", "get", "nonsense"},
+	}
+	for _, args := range cases {
+		root := testRoot(t, NewConfigCommand())
+		_, _, err := runCommand(t, root, "", args...)
+		if exitcode.From(err) != exitcode.Error {
+			t.Errorf("%v: exit %d, want 1 (%v)", args, exitcode.From(err), err)
+		}
+	}
+	// None of the above may have changed anything.
+	cfg := loadWrittenConfig(t)
+	if cfg.CurrentContext != "acme" {
+		t.Fatalf("current-context = %q", cfg.CurrentContext)
+	}
+	if got := cfg.Contexts["acme"].Products["jira"].TokenBase; got != tokenBaseSite {
+		t.Fatalf("token_base = %q", got)
+	}
+	if _, ok := cfg.Contexts["typo"]; ok {
+		t.Fatal("a typo'd context name must not create a context")
+	}
+}
+
+func TestConfigListNamesEveryKnownKey(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	root := testRoot(t, NewConfigCommand())
+	out, _, err := runCommand(t, root, "", "config", "list", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, out)
+	}
+	for _, key := range []string{
+		"current-context",
+		"contexts.acme.site",
+		"contexts.acme.email",
+		"contexts.acme.products.jira.credential_kind",
+		"contexts.acme.products.jira.token_base",
+		"contexts.other.site",
+	} {
+		if _, ok := got[key]; !ok {
+			t.Errorf("config list does not report %q", key)
+		}
+	}
+	// A credential must never be reachable through the config surface.
+	for k, v := range got {
+		if strings.Contains(k, "token") && strings.Contains(strings.ToLower(v), "secret") {
+			t.Errorf("config list exposed something secret-looking: %s=%s", k, v)
+		}
+	}
+}
+
+// TestConfigCommandsSurviveABrokenConfig: an unparsable or too-new config
+// is exit 1 with the path named, never a panic (spec §4.2).
+func TestConfigCommandsSurviveABrokenConfig(t *testing.T) {
+	for _, body := range []string{
+		"version: 99\ncontexts:\n  acme:\n    site: acme.atlassian.net\n",
+		"version: 1\ncontexts:\n  acme:\n   site: \"unterminated\n",
+	} {
+		writeConfig(t, body)
+		t.Setenv("ATL_CONTEXT", "")
+		root := testRoot(t, NewConfigCommand())
+		_, _, err := runCommand(t, root, "", "config", "list")
+		if exitcode.From(err) != exitcode.Error {
+			t.Fatalf("exit %d, want 1 for %q", exitcode.From(err), body)
+		}
+		if !strings.Contains(err.Error(), filepath.Base(configPath(t))) {
+			t.Fatalf("the error must name the file: %v", err)
+		}
+	}
+}

@@ -1,0 +1,89 @@
+# First run on a machine that has never logged in (spec §4.4b).
+#
+# XDG_CONFIG_HOME/APPDATA point at a directory with no config.yml in it, so
+# os.UserConfigDir() resolves to a file that does not exist. Everything
+# below runs against that state.
+env XDG_CONFIG_HOME=$WORK/config
+env APPDATA=$WORK/config
+env ATL_STORE=insecure
+env ATL_STORE_FILE=$WORK/creds.json
+mkdir $WORK/config
+
+# Commands that need a credential exit 4 and name the way out. Exit 4 is
+# reserved for authentication (spec §3.4), which is what makes
+# `if [ $? -eq 4 ]; then atl login; fi` a safe thing for a script to do.
+! exec atl api jira /rest/api/3/myself
+stderr 'no context is configured yet: run atl login'
+status api-code.txt atl api jira /rest/api/3/myself
+cmp api-code.txt want-auth-code.txt
+
+! exec atl whoami
+stderr 'no context is configured yet: run atl login'
+status whoami-code.txt atl whoami
+cmp whoami-code.txt want-auth-code.txt
+
+# The exempt commands all work, because they operate on the config itself
+# and must function on a fresh machine.
+#
+# `atl context list` is the one the spec calls out by name: an empty list
+# and exit 0, never an auth error. Under testscript stdout is a pipe, so
+# the output contract (§3.3) makes this JSON — and it must be [] rather
+# than null, so `atl context list | jq length` answers 0 here.
+exec atl context list
+stdout '^\[\]$'
+status list-code.txt atl context list
+cmp list-code.txt want-ok-code.txt
+
+exec atl auth status
+status status-code.txt atl auth status
+cmp status-code.txt want-ok-code.txt
+
+exec atl config list
+stdout 'current-context'
+
+exec atl version
+exec atl completion bash
+exec atl --help
+exec atl auth --help
+exec atl context --help
+exec atl config --help
+
+# `atl context create --cloud-id` works with no network at all: that flag
+# exists precisely for the site where _edge/tenant_info does not answer
+# (spec §4.2, V-8), and a fresh machine is where it is needed most.
+exec atl context create acme --site acme.atlassian.net --email me@example.com --cloud-id 11223344-a1b2-3b33-c444-def123456789
+exec atl context list
+stdout '"name":"acme"'
+stdout '"cloud_id":"11223344-a1b2-3b33-c444-def123456789"'
+
+# The first context created also becomes the current one, so the next
+# command does not need --context.
+exec atl config get current-context
+stdout '^acme$'
+
+# A context without a stored credential is still exit 4, and still names
+# atl login rather than reporting the absence as a config problem.
+! exec atl api jira /rest/api/3/myself
+stderr 'run atl login'
+status api2-code.txt atl api jira /rest/api/3/myself
+cmp api2-code.txt want-auth-code.txt
+
+# An invalid context name is refused up front: the name is part of the
+# keyring key (spec §4.4) and a ':' in it would make the key ambiguous.
+! exec atl context create 'bad:name'
+stderr 'must match'
+
+# Without a terminal and without --token-stdin there is nowhere to read a
+# token from, and atl never accepts one as an argument (spec §4.7). That
+# is a usage error (exit 1), not an auth error.
+! exec atl login --site acme.atlassian.net --email me@example.com
+stderr 'token-stdin'
+status login-code.txt atl login --site acme.atlassian.net --email me@example.com
+cmp login-code.txt want-usage-code.txt
+
+-- want-auth-code.txt --
+4
+-- want-usage-code.txt --
+1
+-- want-ok-code.txt --
+0

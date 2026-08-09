@@ -42,6 +42,18 @@ func NewRoot() *cobra.Command {
 	root.AddCommand(cmd.NewAPICommand())
 	root.AddCommand(cmd.NewVersionCommand())
 	root.AddCommand(cmd.NewCompletionCommand())
+	root.AddCommand(cmd.NewAuthCommand())
+	root.AddCommand(cmd.NewConfigCommand())
+	root.AddCommand(cmd.NewContextCommand())
+
+	// Top-level aliases for the three auth verbs people type most (spec
+	// §3.1). They are separately constructed commands, not the same
+	// *cobra.Command added twice: cobra stores a parent pointer on each
+	// command, so sharing one instance would make `atl auth login --help`
+	// and `atl login --help` fight over it.
+	root.AddCommand(cmd.NewLoginCommand())
+	root.AddCommand(cmd.NewLogoutCommand())
+	root.AddCommand(cmd.NewWhoamiCommand())
 
 	if testHooksEnabled() {
 		root.AddCommand(newBlockUntilCanceledCommand())

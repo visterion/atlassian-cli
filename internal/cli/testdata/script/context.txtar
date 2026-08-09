@@ -1,0 +1,101 @@
+# The context command family (spec §3.1, §4.4b). Switching contexts is
+# `atl context use`; there is no `atl auth switch`.
+env XDG_CONFIG_HOME=$WORK/config
+env APPDATA=$WORK/config
+env ATL_STORE=insecure
+env ATL_STORE_FILE=$WORK/creds.json
+mkdir $WORK/config/atl
+cp config.yml $WORK/config/atl/config.yml
+
+# Rename re-keys the stored credentials. The context name is part of every
+# keyring key (§4.4), so a rename that only touched the config line would
+# be a silent logout leaving three unreachable secrets per product behind
+# (§4.4b) — the failure this assertion exists to catch.
+exec atl context rename acme prod
+grep 'atl:prod:jira:refresh' creds.json
+grep 'atl:prod:jira:access' creds.json
+grep 'atl:prod:jira:client-secret' creds.json
+grep 'atl:prod:confluence:refresh' creds.json
+! grep 'atl:acme:' creds.json
+
+# The values came across intact, not just the keys.
+grep '"atl:prod:jira:refresh":"r1"' creds.json
+grep '"atl:prod:jira:client-secret":"s1"' creds.json
+
+# The config followed, current-context included.
+exec atl config get current-context
+stdout '^prod$'
+exec atl context show prod
+stdout '"site":"acme.atlassian.net"'
+! exec atl context show acme
+stderr 'unknown context "acme"'
+
+# The other context was not disturbed by the rename.
+grep 'atl:other:jira:refresh' creds.json
+
+# use switches the current context; an unknown name is exit 1, not exit 4:
+# a typo is a usage mistake, not a missing credential (§3.4).
+exec atl context use other
+exec atl config get current-context
+stdout '^other$'
+! exec atl context use nope
+stderr 'unknown context "nope"'
+status use-code.txt atl context use nope
+cmp use-code.txt want-usage-code.txt
+
+# delete takes the stored credentials with it, so deleting a context can
+# never be the thing that creates an orphan (§4.4b).
+exec atl context delete prod
+! grep 'atl:prod:' creds.json
+exec atl context list
+! stdout '"name":"prod"'
+
+# --orphans removes entries that belong to no context, and only those.
+exec atl auth status
+stderr 'belong to no context'
+exec atl context delete --orphans
+stdout 'atl:ghost:jira:refresh'
+! grep 'atl:ghost' creds.json
+grep 'atl:other:jira:refresh' creds.json
+
+# --orphans is not a way to delete a named context.
+! exec atl context delete other --orphans
+stderr 'takes no context name'
+grep 'atl:other:jira:refresh' creds.json
+
+# Naming nothing at all is a usage error rather than a guess.
+! exec atl context delete
+stderr 'name the context to delete'
+
+# A rename onto an existing name is refused before anything is copied.
+exec atl context create spare --cloud-id cid-9
+! exec atl context rename other spare
+stderr 'already exists'
+grep 'atl:other:jira:refresh' creds.json
+
+-- want-usage-code.txt --
+1
+-- config.yml --
+version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: gateway
+      confluence:
+        credential_kind: api-token
+        token_base: gateway
+  other:
+    site: other.atlassian.net
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+-- creds.json --
+{"atl:acme:jira:refresh":"r1","atl:acme:jira:access":"a1","atl:acme:jira:client-secret":"s1","atl:acme:confluence:refresh":"r2","atl:other:jira:refresh":"r3","atl:ghost:jira:refresh":"g1"}

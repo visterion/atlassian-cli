@@ -1,0 +1,996 @@
+package cmd
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/ufelmann/atlassian-cli/internal/auth"
+	"github.com/ufelmann/atlassian-cli/internal/auth/store"
+	"github.com/ufelmann/atlassian-cli/internal/config"
+	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/ufelmann/atlassian-cli/internal/product"
+	"github.com/ufelmann/atlassian-cli/internal/render"
+	"github.com/ufelmann/atlassian-cli/internal/transport"
+)
+
+// Revocation URLs. atl logout deletes local credentials; it deliberately
+// does not revoke anything at Atlassian or Bitbucket, because that is only
+// possible in those web UIs — so the message says so and names them (spec
+// §4.4b).
+const (
+	apiTokenRevokeURL  = "https://id.atlassian.com/manage-profile/security/api-tokens"
+	grantRevokeURL     = "https://id.atlassian.com/manage-profile/apps"
+	bitbucketRevokeURL = "https://bitbucket.org/account/settings/app-authorizations/"
+)
+
+// expiryWarningWindow is how far ahead of a self-reported API token expiry
+// atl starts warning (spec §3.5).
+const expiryWarningWindow = 14 * 24 * time.Hour
+
+// maxTokenValidityDays is Atlassian's hard cap on API token validity
+// (spec §3.5); a larger number is a typo, not a longer-lived token.
+const maxTokenValidityDays = 365
+
+// NewAuthCommand builds `atl auth`. There is deliberately no
+// `atl auth token` subcommand: printing a credential to stdout is exactly
+// the leak atl exists to avoid (spec §4.7), and TestNoAuthTokenCommand
+// pins its absence.
+func NewAuthCommand() *cobra.Command {
+	c := &cobra.Command{
+		Use:   "auth",
+		Short: "Authenticate atl with Atlassian Cloud",
+		Long: "Authenticate atl with Atlassian Cloud.\n\n" +
+			"There is no `atl auth token`: atl never prints a credential.",
+		Args: cobra.ArbitraryArgs,
+		RunE: rejectUnknownSubcommand,
+	}
+	c.AddCommand(
+		NewLoginCommand(),
+		NewLogoutCommand(),
+		newAuthStatusCommand(),
+		newAuthRefreshCommand(),
+		NewWhoamiCommand(),
+	)
+	return c
+}
+
+// loginFlags holds `atl login`'s own flags. --site and --email are not in
+// the spec's flag table (§3.1), which lists the cross-cutting flags; they
+// are needed because the headless recipe in §4.4
+// (`printf %s "$TOKEN" | atl login --token-stdin --store file`) has no
+// other way to name the site and the Basic-auth user on a fresh machine,
+// and §4.7 forbids passing anything secret in argv — neither of these is.
+type loginFlags struct {
+	site      string
+	email     string
+	cloudID   string
+	workspace string
+	products  []string
+
+	tokenStdin bool
+	renew      bool
+	expiresIn  int
+
+	store storeFlags
+}
+
+// NewLoginCommand builds the login command. It is registered twice: as
+// `atl auth login` and as the top-level alias `atl login` (spec §3.1).
+func NewLoginCommand() *cobra.Command {
+	f := &loginFlags{}
+	c := &cobra.Command{
+		Use:   "login",
+		Short: "Log in to an Atlassian site with an API token",
+		Long: "Log in to an Atlassian site.\n\n" +
+			"The token is read from stdin with --token-stdin or, at a terminal,\n" +
+			"from a hidden prompt. It is never taken from an argument.\n\n" +
+			"atl asks how long the token is valid (1-365 days) so it can warn\n" +
+			"before it expires; without an answer there is no warning.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error { return runLogin(cmd, f) },
+	}
+	c.Flags().StringVar(&f.site, "site", "", "site host, e.g. acme.atlassian.net")
+	c.Flags().StringVar(&f.email, "email", "", "Atlassian account email (the Basic-auth user for an API token)")
+	c.Flags().StringVar(&f.cloudID, "cloud-id", "", "cloud id, when the automatic lookup fails")
+	c.Flags().StringVar(&f.workspace, "bitbucket-workspace", "", "Bitbucket workspace for this context")
+	c.Flags().StringArrayVar(&f.products, "product", nil, "product this credential is for (repeatable): jira, confluence or bitbucket")
+	c.Flags().BoolVar(&f.tokenStdin, "token-stdin", false, "read the token from stdin")
+	c.Flags().BoolVar(&f.renew, "renew", false, "reuse site, email and products from the existing context")
+	c.Flags().IntVar(&f.expiresIn, "token-expires-in", 0, "self-reported token validity in days (1-365)")
+	registerStoreFlags(c, &f.store)
+	return c
+}
+
+func runLogin(cmd *cobra.Command, f *loginFlags) error {
+	sel, err := storeSelection(&f.store)
+	if err != nil {
+		return exitcode.NewError(err)
+	}
+
+	cfg, _, err := loadConfig()
+	if err != nil {
+		return err
+	}
+
+	name, existing, err := loginContext(cmd, cfg, f)
+	if err != nil {
+		return err
+	}
+
+	site := firstNonEmpty(f.site, contextSite(existing))
+	email := firstNonEmpty(f.email, contextEmail(existing))
+	cloudID := firstNonEmpty(f.cloudID, contextCloudID(existing))
+	workspace := firstNonEmpty(f.workspace, contextWorkspace(existing))
+
+	if site == "" && !f.renew && stdinIsTerminal() && siteCanMatter(f, existing) {
+		site, err = promptFor(cmd, "Site host (e.g. acme.atlassian.net), empty for a Bitbucket-only context: ")
+		if err != nil {
+			return err
+		}
+	}
+	if email == "" && stdinIsTerminal() {
+		email, err = promptFor(cmd, "Atlassian account email: ")
+		if err != nil {
+			return err
+		}
+	}
+	if email == "" {
+		return exitcode.NewError(errors.New("an API token needs the account email as its Basic-auth user: pass --email"))
+	}
+
+	products, err := loginProducts(f, existing, site)
+	if err != nil {
+		return err
+	}
+	if site == "" && needsSite(products) {
+		return exitcode.NewError(fmt.Errorf("%s needs a site host: pass --site acme.atlassian.net", joinProducts(products)))
+	}
+
+	// Open the store before asking for anything: a machine without a usable
+	// keyring must fail with the two documented ways out (spec §4.4) rather
+	// than after the user has pasted a token.
+	st, err := openStore(sel)
+	if err != nil {
+		return exitcode.NewError(err)
+	}
+
+	token, err := readToken(cmd, f.tokenStdin)
+	if err != nil {
+		return err
+	}
+
+	expiresAt, err := tokenExpiry(cmd, f)
+	if err != nil {
+		return err
+	}
+
+	client := transport.New(transport.Options{Allowlist: transport.Allowlist{SiteHost: site}})
+
+	if site != "" && cloudID == "" {
+		cloudID, err = fetchCloudID(cmd.Context(), client, "https://"+site)
+		if err != nil {
+			// FetchCloudID's message already names --cloud-id as the way
+			// out (spec §4.2). This is its own failure mode, never an auth
+			// error: nothing about the credential was learned here.
+			return exitcode.NewError(err)
+		}
+	}
+
+	authenticator := auth.NewAPIToken(email, token)
+	bases := map[product.Product]string{}
+	for _, p := range products {
+		base, err := probeTokenBase(cmd, client, p, site, cloudID, authenticator)
+		if err != nil {
+			// Nothing is stored and nothing is classified when the probe
+			// rejects the credential (spec §4.3).
+			return err
+		}
+		bases[p] = base
+	}
+
+	for _, p := range products {
+		if err := st.Set(store.Key(name, string(p), store.KindRefresh), token); err != nil {
+			return exitcode.NewError(fmt.Errorf("storing the %s credential: %w", p, err))
+		}
+		// A fresh credential invalidates any cached access token for the
+		// same product; leaving it would keep signing requests with the
+		// previous login's token until it expired.
+		_ = st.Delete(store.Key(name, string(p), store.KindAccess))
+	}
+
+	err = withConfig(func(cfg *config.File, _ string) error {
+		cc := cfg.Contexts[name]
+		if cc == nil {
+			cc = &config.Context{}
+			cfg.Contexts[name] = cc
+		}
+		cc.Site = site
+		cc.Email = email
+		cc.CloudID = cloudID
+		if workspace != "" {
+			cc.BitbucketWorkspace = workspace
+		}
+		if cc.Products == nil {
+			cc.Products = map[string]*config.Product{}
+		}
+		for _, p := range products {
+			pc := cc.Products[string(p)]
+			if pc == nil {
+				pc = &config.Product{}
+				cc.Products[string(p)] = pc
+			}
+			pc.CredentialKind = kindAPIToken
+			// Recording the probe's answer is what stops every later
+			// invocation from paying for it again (spec §4.2,
+			// products.*.token_base; baseKind reads exactly this).
+			pc.TokenBase = bases[p]
+			pc.TokenExpiresAt = expiresAt
+		}
+		if cfg.CurrentContext == "" {
+			cfg.CurrentContext = name
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "Logged in to context %q", name)
+	if site != "" {
+		fmt.Fprintf(out, " (site %s)", site)
+	}
+	fmt.Fprintf(out, " for %s.\n", joinProducts(products))
+	if expiresAt != nil {
+		fmt.Fprintf(out, "Token validity recorded as %s; atl warns %d days before that.\n",
+			expiresAt.Format("2006-01-02"), int(expiryWarningWindow.Hours()/24))
+	} else {
+		fmt.Fprintln(out, "No token validity recorded, so atl will not warn before this token expires.")
+	}
+	return nil
+}
+
+// loginContext resolves which context this login writes to and returns the
+// existing entry, if any. --renew insists the context already exists,
+// because its whole purpose is to reuse what is recorded there (§3.5).
+func loginContext(cmd *cobra.Command, cfg *config.File, f *loginFlags) (string, *config.Context, error) {
+	name := contextName(cmd, cfg)
+	if name == "" && f.site != "" {
+		name = deriveContextName(f.site)
+	}
+	if f.renew && name == "" {
+		return "", nil, exitcode.NewError(errors.New("--renew needs an existing context: pass --context NAME or set a current context"))
+	}
+	if name == "" && f.site == "" {
+		return "", nil, exitcode.NewError(errors.New("no context name could be derived: pass --site (the name comes from its first label) or --context NAME"))
+	}
+	if !config.ValidContextName(name) {
+		return "", nil, exitcode.NewError(fmt.Errorf("context name %q must match [A-Za-z0-9_-]+: it forms part of the keyring key", name))
+	}
+	existing := cfg.Contexts[name]
+	if f.renew && existing == nil {
+		return "", nil, exitcode.NewError(fmt.Errorf("--renew: no context %q to renew; run atl login without --renew first", name))
+	}
+	return name, existing, nil
+}
+
+// deriveContextName turns a site host into a context name: the first label
+// of acme.atlassian.net is "acme" (spec §4.4b). Characters the keyring key
+// cannot carry are replaced rather than rejected, so a custom domain still
+// produces a usable default.
+func deriveContextName(site string) string {
+	label := site
+	if i := strings.IndexRune(label, '.'); i > 0 {
+		label = label[:i]
+	}
+	var b strings.Builder
+	for _, r := range label {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	return b.String()
+}
+
+// loginProducts decides which products this credential is stored for. The
+// probe runs only for products in this list (spec §4.3), so it is also the
+// list of probes that must succeed.
+func loginProducts(f *loginFlags, existing *config.Context, site string) ([]product.Product, error) {
+	if len(f.products) > 0 {
+		return parseProducts(f.products)
+	}
+	if ps := productsOf(existing); len(ps) > 0 {
+		return ps, nil
+	}
+	if site == "" {
+		return []product.Product{product.Bitbucket}, nil
+	}
+	// A site-backed login covers the two products that live on that site.
+	// Bitbucket is a separate system with its own workspace and no cloud
+	// id, so it is opted into with --product bitbucket rather than probed
+	// into existence here.
+	return []product.Product{product.Jira, product.Confluence}, nil
+}
+
+func parseProducts(raw []string) ([]product.Product, error) {
+	var out []product.Product
+	for _, r := range raw {
+		p, err := parseProduct(r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// siteCanMatter reports whether asking for a site host can still change
+// the outcome. A login that already names only Bitbucket — by flag or by
+// what the context is configured for — has nothing to do with a site, and
+// asking anyway would be a question whose only correct answer is silence.
+func siteCanMatter(f *loginFlags, existing *config.Context) bool {
+	if len(f.products) > 0 {
+		ps, err := parseProducts(f.products)
+		if err != nil {
+			// The bad product name is reported a few lines later, where
+			// the error can be returned; here the safe answer is "ask".
+			return true
+		}
+		return needsSite(ps)
+	}
+	if ps := productsOf(existing); len(ps) > 0 {
+		return needsSite(ps)
+	}
+	return true
+}
+
+// needsSite reports whether any product in ps lives on the Atlassian site
+// host. Bitbucket does not: it has its own origin and no cloud id.
+func needsSite(ps []product.Product) bool {
+	for _, p := range ps {
+		if p != product.Bitbucket {
+			return true
+		}
+	}
+	return false
+}
+
+// probeTokenBase answers which base an api-token authenticates against and
+// returns the token_base value to record. Bitbucket is never probed: both
+// token kinds use api.bitbucket.org, so there is nothing to classify
+// (spec §4.3).
+func probeTokenBase(cmd *cobra.Command, client *http.Client, p product.Product, site, cloudID string, a auth.Authenticator) (string, error) {
+	if p == product.Bitbucket {
+		return "", nil
+	}
+	kind, err := probeCredentialKind(cmd.Context(), client, p, site, cloudID, a)
+	if err != nil {
+		return "", err
+	}
+	switch kind {
+	case product.KindClassicToken:
+		return tokenBaseSite, nil
+	case product.KindScopedToken:
+		return tokenBaseGateway, nil
+	default:
+		return "", exitcode.NewError(fmt.Errorf("the probe classified %s as %q, which is not a token base", p, kind))
+	}
+}
+
+// readToken gets the credential from stdin or a hidden prompt — never from
+// an argument (spec §4.7).
+func readToken(cmd *cobra.Command, fromStdin bool) (string, error) {
+	if fromStdin {
+		raw, err := io.ReadAll(cmd.InOrStdin())
+		if err != nil {
+			return "", exitcode.NewError(fmt.Errorf("reading the token from stdin: %w", err))
+		}
+		token := strings.TrimRight(string(raw), "\r\n")
+		if token == "" {
+			return "", exitcode.NewError(errors.New("--token-stdin was given but stdin was empty"))
+		}
+		return token, nil
+	}
+	if !stdinIsTerminal() {
+		return "", exitcode.NewError(errors.New("no terminal to prompt on: pipe the token in with --token-stdin (atl never accepts a token as an argument)"))
+	}
+	token, err := readSecret(cmd, "API token: ")
+	if err != nil {
+		return "", err
+	}
+	if token == "" {
+		return "", exitcode.NewCancel(errors.New("no token entered"))
+	}
+	return token, nil
+}
+
+// tokenExpiry turns --token-expires-in, or the interactive question, into
+// the date to record. With no answer nothing is recorded and no warning is
+// ever invented (spec §3.5).
+func tokenExpiry(cmd *cobra.Command, f *loginFlags) (*time.Time, error) {
+	days := 0
+	if cmd.Flags().Changed("token-expires-in") {
+		// An explicitly passed value is validated even when it is 0: a
+		// silently ignored --token-expires-in 0 would leave the user
+		// believing a validity had been recorded when none was.
+		return validityDate(f.expiresIn)
+	} else if stdinIsTerminal() && !f.tokenStdin {
+		answer, err := promptFor(cmd, fmt.Sprintf("How many days is this token valid? (1-%d, empty to skip): ", maxTokenValidityDays))
+		if err != nil {
+			return nil, err
+		}
+		if answer == "" {
+			return nil, nil
+		}
+		n, err := strconv.Atoi(answer)
+		if err != nil {
+			return nil, exitcode.NewError(fmt.Errorf("token validity %q is not a number of days", answer))
+		}
+		days = n
+	}
+	if days == 0 {
+		return nil, nil
+	}
+	return validityDate(days)
+}
+
+// validityDate turns an answered number of days into the date to record,
+// rejecting anything outside Atlassian's 1-365 range rather than clamping
+// it: a clamped value would be a date atl invented (spec §3.5).
+func validityDate(days int) (*time.Time, error) {
+	if days < 1 || days > maxTokenValidityDays {
+		return nil, exitcode.NewError(fmt.Errorf("token validity must be between 1 and %d days, got %d", maxTokenValidityDays, days))
+	}
+	t := timeNow().Add(time.Duration(days) * 24 * time.Hour).UTC()
+	return &t, nil
+}
+
+// NewLogoutCommand builds `atl auth logout` / `atl logout`.
+func NewLogoutCommand() *cobra.Command {
+	var purge bool
+	var sf storeFlags
+	c := &cobra.Command{
+		Use:   "logout",
+		Short: "Delete the stored credentials of a context",
+		Long: "Delete every stored credential of a context: the refresh/API token,\n" +
+			"the cached access token and the OAuth client secret.\n\n" +
+			"The context line stays so `atl login --renew` keeps working; --purge\n" +
+			"removes it too. This does not revoke anything at Atlassian.",
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runLogout(cmd, args, purge, &sf)
+		},
+	}
+	c.Flags().BoolVar(&purge, "purge", false, "also remove the context from the config file")
+	registerStoreFlags(c, &sf)
+	return c
+}
+
+func runLogout(cmd *cobra.Command, args []string, purge bool, sf *storeFlags) error {
+	cfg, _, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	arg := ""
+	if len(args) == 1 {
+		arg = args[0]
+	}
+	name, err := resolveContextName(arg, contextName(cmd, cfg), cfg)
+	if err != nil {
+		return err
+	}
+	cc := cfg.Contexts[name]
+	if cc == nil {
+		return exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", name))
+	}
+
+	st, err := openStoreFrom(sf)
+	if err != nil {
+		return err
+	}
+	keys := contextKeys(st, name, cc)
+	if err := deleteKeys(st, keys); err != nil {
+		return exitcode.NewError(err)
+	}
+
+	if purge {
+		err = withConfig(func(cfg *config.File, _ string) error {
+			delete(cfg.Contexts, name)
+			if cfg.CurrentContext == name {
+				cfg.CurrentContext = ""
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "Removed %d stored credential entries for context %q (refresh, access and client-secret for %s).\n",
+		len(keys), name, joinProducts(productsOf(cc)))
+	if purge {
+		fmt.Fprintf(out, "Removed the context %q from the config.\n", name)
+	} else {
+		fmt.Fprintf(out, "The context %q stays in the config so `atl login --renew` keeps working; --purge removes it.\n", name)
+	}
+	fmt.Fprintln(out, "This did not revoke anything at Atlassian: that is only possible in the web UI.")
+	fmt.Fprintf(out, "  API tokens:            %s\n", apiTokenRevokeURL)
+	fmt.Fprintf(out, "  Atlassian app grants:  %s\n", grantRevokeURL)
+	fmt.Fprintf(out, "  Bitbucket consumers:   %s\n", bitbucketRevokeURL)
+	return nil
+}
+
+// newAuthRefreshCommand builds `atl auth refresh`. It drops the cached
+// access tokens so the next call re-derives them (spec §4.4's cache is
+// what would otherwise keep serving the old one for up to two hours).
+func newAuthRefreshCommand() *cobra.Command {
+	var sf storeFlags
+	c := &cobra.Command{
+		Use:   "refresh",
+		Short: "Drop cached access tokens so the next call re-derives them",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, _, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			arg := ""
+			if len(args) == 1 {
+				arg = args[0]
+			}
+			name, err := resolveContextName(arg, contextName(cmd, cfg), cfg)
+			if err != nil {
+				return err
+			}
+			cc := cfg.Contexts[name]
+			if cc == nil {
+				return exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", name))
+			}
+			st, err := openStoreFrom(&sf)
+			if err != nil {
+				return err
+			}
+			var dropped []string
+			for _, p := range productsOf(cc) {
+				key := store.Key(name, string(p), store.KindAccess)
+				if _, err := st.Get(key); err != nil {
+					continue
+				}
+				if err := st.Delete(key); err != nil && !errors.Is(err, store.ErrNotFound) {
+					return exitcode.NewError(err)
+				}
+				dropped = append(dropped, string(p))
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "Dropped %d cached access tokens for context %q.\n", len(dropped), name)
+			if allAPIToken(cc) {
+				fmt.Fprintln(out, "This context authenticates with API tokens, which are not rotated; run `atl login --renew` to replace one.")
+			}
+			return nil
+		},
+	}
+	registerStoreFlags(c, &sf)
+	return c
+}
+
+func allAPIToken(cc *config.Context) bool {
+	for _, p := range productsOf(cc) {
+		if k := cc.Products[string(p)].CredentialKind; k != kindAPIToken && k != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// newAuthStatusCommand builds `atl auth status`. It reads the config and
+// the store and never the network, which is why it is one of the commands
+// that must work on a machine that has never logged in (spec §4.4b).
+func newAuthStatusCommand() *cobra.Command {
+	var sf storeFlags
+	c := &cobra.Command{
+		Use:   "status",
+		Short: "Show what atl knows about each context's credentials",
+		Args:  cobra.NoArgs,
+		RunE:  func(cmd *cobra.Command, _ []string) error { return runAuthStatus(cmd, &sf) },
+	}
+	registerStoreFlags(c, &sf)
+	return c
+}
+
+type productStatus struct {
+	Product        string `json:"product"`
+	CredentialKind string `json:"credential_kind,omitempty"`
+	TokenBase      string `json:"token_base,omitempty"`
+	TokenExpiresAt string `json:"token_expires_at,omitempty"`
+	LastRotationAt string `json:"last_rotation_at,omitempty"`
+	Stored         bool   `json:"credential_stored"`
+}
+
+type contextStatus struct {
+	Name     string          `json:"name"`
+	Site     string          `json:"site,omitempty"`
+	Email    string          `json:"email,omitempty"`
+	Current  bool            `json:"current"`
+	Products []productStatus `json:"products"`
+}
+
+type authStatus struct {
+	Contexts []contextStatus `json:"contexts"`
+	Orphans  []string        `json:"orphan_credentials"`
+}
+
+func runAuthStatus(cmd *cobra.Command, sf *storeFlags) error {
+	cfg, path, err := loadConfig()
+	if err != nil {
+		return err
+	}
+
+	// The store may be unavailable on a fresh machine. That must not make
+	// `atl auth status` fail — it is the command a user runs to find out
+	// what is going on (spec §4.4b) — so the credential and orphan columns
+	// degrade to "unknown" with a note on stderr.
+	var st store.Store
+	if s, serr := openStore(mustSelection(sf)); serr == nil {
+		st = s
+	} else {
+		fmt.Fprintf(cmd.ErrOrStderr(), "atl: cannot read the credential store, so stored-credential and orphan information is missing: %v\n", serr)
+	}
+
+	status := authStatus{Contexts: []contextStatus{}, Orphans: []string{}}
+	for _, name := range sortedContextNames(cfg) {
+		cc := cfg.Contexts[name]
+		cs := contextStatus{
+			Name:     name,
+			Site:     cc.Site,
+			Email:    cc.Email,
+			Current:  cfg.CurrentContext == name,
+			Products: []productStatus{},
+		}
+		for _, p := range productsOf(cc) {
+			pc := cc.Products[string(p)]
+			ps := productStatus{
+				Product:        string(p),
+				CredentialKind: pc.CredentialKind,
+				TokenBase:      pc.TokenBase,
+			}
+			if pc.TokenExpiresAt != nil {
+				ps.TokenExpiresAt = pc.TokenExpiresAt.Format("2006-01-02")
+			}
+			if pc.LastRotationAt != nil {
+				ps.LastRotationAt = pc.LastRotationAt.Format(time.RFC3339)
+			}
+			if st != nil {
+				if _, err := st.Get(store.Key(name, string(p), store.KindRefresh)); err == nil {
+					ps.Stored = true
+				}
+			}
+			cs.Products = append(cs.Products, ps)
+			warnTokenExpiry(cmd.ErrOrStderr(), name, p, pc, timeNow())
+		}
+		status.Contexts = append(status.Contexts, cs)
+	}
+
+	if st != nil {
+		status.Orphans = orphanKeys(st, cfg)
+	}
+	if len(status.Orphans) > 0 {
+		// The orphan notice is a diagnostic, so it goes to stderr in every
+		// output mode (spec §3.3): a script consuming --json still gets
+		// clean JSON on stdout, and the human watching still learns that
+		// there are secrets lying around with no context to reach them.
+		fmt.Fprintf(cmd.ErrOrStderr(), "atl: %d stored credential entries belong to no context; run `atl context delete --orphans` to remove them\n", len(status.Orphans))
+	}
+
+	out := cmd.OutOrStdout()
+	opts := render.DetectOptions(render.AsFile(out), render.AsFile(cmd.ErrOrStderr()), forceJSON(cmd), "", "")
+	if opts.UseJSON() {
+		return render.JSON(out, status, opts)
+	}
+
+	if len(status.Contexts) == 0 {
+		fmt.Fprintf(out, "No contexts configured in %s. Run `atl login` to create one.\n", path)
+	}
+	for _, cs := range status.Contexts {
+		marker := " "
+		if cs.Current {
+			marker = "*"
+		}
+		fmt.Fprintf(out, "%s %s\n", marker, cs.Name)
+		if cs.Site != "" {
+			fmt.Fprintf(out, "    site:  %s\n", cs.Site)
+		}
+		if cs.Email != "" {
+			fmt.Fprintf(out, "    email: %s\n", cs.Email)
+		}
+		for _, ps := range cs.Products {
+			stored := "no credential stored"
+			if ps.Stored {
+				stored = "credential stored"
+			}
+			fmt.Fprintf(out, "    %-11s %s", ps.Product, ps.CredentialKind)
+			if ps.TokenBase != "" {
+				fmt.Fprintf(out, " against the %s base", ps.TokenBase)
+			}
+			fmt.Fprintf(out, ", %s", stored)
+			if ps.TokenExpiresAt != "" {
+				fmt.Fprintf(out, ", expires %s", ps.TokenExpiresAt)
+			}
+			if ps.LastRotationAt != "" {
+				fmt.Fprintf(out, ", last rotation %s", ps.LastRotationAt)
+			}
+			fmt.Fprintln(out)
+		}
+	}
+	if len(status.Orphans) > 0 {
+		fmt.Fprintf(out, "\n%d stored credential entries belong to no context: run `atl context delete --orphans` to remove them.\n", len(status.Orphans))
+		for _, k := range status.Orphans {
+			fmt.Fprintf(out, "    %s\n", k)
+		}
+	}
+	return nil
+}
+
+// orphanKeys lists stored entries whose context is not (or no longer) in
+// the config — what is left behind when a context line is deleted from the
+// YAML by hand (spec §4.4b).
+func orphanKeys(st store.Store, cfg *config.File) []string {
+	keys, err := st.List("atl:")
+	if err != nil {
+		return []string{}
+	}
+	out := []string{}
+	for _, k := range keys {
+		name, ok := keyContextName(k)
+		if !ok {
+			continue
+		}
+		if _, exists := cfg.Contexts[name]; !exists {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// NewWhoamiCommand builds `atl auth whoami` / `atl whoami`.
+func NewWhoamiCommand() *cobra.Command { return newWhoamiCommand(resolveTarget) }
+
+func newWhoamiCommand(resolve targetResolver) *cobra.Command {
+	return &cobra.Command{
+		Use:   "whoami",
+		Short: "Show which account the current context authenticates as",
+		Args:  cobra.NoArgs,
+		RunE:  func(cmd *cobra.Command, _ []string) error { return runWhoami(cmd, resolve) },
+	}
+}
+
+func runWhoami(cmd *cobra.Command, resolve targetResolver) error {
+	cfg, _, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	name := contextName(cmd, cfg)
+	if name == "" {
+		return exitcode.NewAuth(errors.New("no context is configured yet: run atl login"))
+	}
+	cc := cfg.Contexts[name]
+	if cc == nil {
+		return exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", name))
+	}
+
+	p, path := whoamiEndpoint(cc)
+	if path == "" {
+		return exitcode.NewError(fmt.Errorf("context %q has no product configured to ask who you are: run atl login", name))
+	}
+	target, err := resolve(cmd, p)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(cmd.Context(), http.MethodGet, target.BaseURL+path, nil)
+	if err != nil {
+		return exitcode.NewError(err)
+	}
+	if err := target.Auth.Apply(req); err != nil {
+		return exitcode.NewError(err)
+	}
+	resp, err := target.Client.Do(req)
+	if err != nil {
+		return exitcode.NewError(fmt.Errorf("asking %s who you are: %w", p, err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return exitcode.NewAuth(fmt.Errorf("context %q: the stored %s credential was rejected (%d): run atl login --renew", name, p, resp.StatusCode))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return exitcode.NewError(fmt.Errorf("asking %s who you are: %s answered %d", p, target.BaseURL+path, resp.StatusCode))
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return exitcode.NewError(err)
+	}
+
+	info := parseWhoami(body)
+	info.Context = name
+	info.Site = target.Site
+	info.Product = string(p)
+
+	out := cmd.OutOrStdout()
+	opts := render.DetectOptions(render.AsFile(out), render.AsFile(cmd.ErrOrStderr()), forceJSON(cmd), "", "")
+	if opts.UseJSON() {
+		return render.JSON(out, info, opts)
+	}
+	fmt.Fprintf(out, "context %s", info.Context)
+	if info.Site != "" {
+		fmt.Fprintf(out, " · site %s", info.Site)
+	}
+	fmt.Fprintln(out)
+	if info.DisplayName != "" {
+		fmt.Fprintf(out, "%s", info.DisplayName)
+		if info.Email != "" {
+			fmt.Fprintf(out, " <%s>", info.Email)
+		}
+		fmt.Fprintln(out)
+	}
+	if info.AccountID != "" {
+		fmt.Fprintf(out, "account id %s\n", info.AccountID)
+	}
+	return nil
+}
+
+type whoamiInfo struct {
+	Context     string `json:"context"`
+	Site        string `json:"site,omitempty"`
+	Product     string `json:"product"`
+	AccountID   string `json:"account_id,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Email       string `json:"email,omitempty"`
+}
+
+// whoamiEndpoint picks the product whose API can answer "who am I". Jira
+// and Bitbucket have one; Confluence v2 does not, so a Confluence-only
+// context has nothing to ask (spec §2.2's per-product paths).
+func whoamiEndpoint(cc *config.Context) (product.Product, string) {
+	configured := map[string]bool{}
+	for _, p := range productsOf(cc) {
+		configured[string(p)] = true
+	}
+	if configured[string(product.Jira)] {
+		return product.Jira, "/rest/api/3/myself"
+	}
+	if configured[string(product.Bitbucket)] {
+		return product.Bitbucket, "/2.0/user"
+	}
+	return "", ""
+}
+
+// parseWhoami reads the fields Jira's /rest/api/3/myself and Bitbucket's
+// /2.0/user have in common under different names.
+func parseWhoami(body []byte) whoamiInfo {
+	var raw struct {
+		AccountID    string `json:"account_id"`
+		AccountIDAlt string `json:"accountId"`
+		DisplayName  string `json:"display_name"`
+		DisplayName2 string `json:"displayName"`
+		Nickname     string `json:"nickname"`
+		Email        string `json:"emailAddress"`
+	}
+	_ = json.Unmarshal(body, &raw)
+	info := whoamiInfo{
+		AccountID:   firstNonEmpty(raw.AccountIDAlt, raw.AccountID),
+		DisplayName: firstNonEmpty(raw.DisplayName2, raw.DisplayName, raw.Nickname),
+		Email:       raw.Email,
+	}
+	return info
+}
+
+// warnTokenExpiry writes the self-reported-expiry warning from §3.5. It
+// warns only when a validity was actually recorded: an invented warning is
+// worse than none, so a product without token_expires_at is silent.
+func warnTokenExpiry(w io.Writer, ctxName string, p product.Product, pc *config.Product, now time.Time) {
+	if pc == nil || pc.TokenExpiresAt == nil {
+		return
+	}
+	left := pc.TokenExpiresAt.Sub(now)
+	if left > expiryWarningWindow {
+		return
+	}
+	if left < 0 {
+		fmt.Fprintf(w, "atl: the %s API token in context %q expired on %s; run `atl login --renew`\n",
+			p, ctxName, pc.TokenExpiresAt.Format("2006-01-02"))
+		return
+	}
+	fmt.Fprintf(w, "atl: the %s API token in context %q expires in %d days (%s); run `atl login --renew`\n",
+		p, ctxName, int(left.Hours()/24), pc.TokenExpiresAt.Format("2006-01-02"))
+}
+
+// timeNow is indirected so expiry tests do not have to wait or use dates
+// relative to a moving "now".
+var timeNow = time.Now
+
+// fetchCloudID is product.FetchCloudID, indirected for the same reason
+// probeCredentialKind is: the commands that call it must be testable
+// without a network.
+var fetchCloudID = product.FetchCloudID
+
+func openStoreFrom(sf *storeFlags) (store.Store, error) {
+	sel, err := storeSelection(sf)
+	if err != nil {
+		return nil, exitcode.NewError(err)
+	}
+	st, err := openStore(sel)
+	if err != nil {
+		return nil, exitcode.NewError(err)
+	}
+	return st, nil
+}
+
+// mustSelection is openStoreFrom's read-only sibling for the one caller
+// that treats an unusable store as a missing column rather than an error.
+func mustSelection(sf *storeFlags) store.Selection {
+	sel, err := storeSelection(sf)
+	if err != nil {
+		return store.Selection{Mode: "keyring"}
+	}
+	return sel
+}
+
+func stdinIsTerminal() bool { return isTerminal(os.Stdin) }
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func contextSite(cc *config.Context) string {
+	if cc == nil {
+		return ""
+	}
+	return cc.Site
+}
+
+func contextEmail(cc *config.Context) string {
+	if cc == nil {
+		return ""
+	}
+	return cc.Email
+}
+
+func contextCloudID(cc *config.Context) string {
+	if cc == nil {
+		return ""
+	}
+	return cc.CloudID
+}
+
+func contextWorkspace(cc *config.Context) string {
+	if cc == nil {
+		return ""
+	}
+	return cc.BitbucketWorkspace
+}
+
+func joinProducts(ps []product.Product) string {
+	if len(ps) == 0 {
+		return "no products"
+	}
+	var names []string
+	for _, p := range ps {
+		names = append(names, string(p))
+	}
+	return strings.Join(names, ", ")
+}

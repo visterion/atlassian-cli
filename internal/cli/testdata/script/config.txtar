@@ -1,0 +1,91 @@
+# `atl config` (spec §3.1) works on the config file itself, so it needs no
+# credential and must survive whatever is in that file.
+env XDG_CONFIG_HOME=$WORK/config
+env APPDATA=$WORK/config
+mkdir $WORK/config/atl
+cp config.yml $WORK/config/atl/config.yml
+
+exec atl config get contexts.acme.site
+stdout '^acme\.atlassian\.net$'
+
+exec atl config set contexts.acme.email new@example.com
+exec atl config get contexts.acme.email
+stdout '^new@example\.com$'
+
+# A key a newer atl wrote survives a write by this one (spec §4.2): an
+# older binary must never be the reason a field disappears.
+grep 'future_field' $WORK/config/atl/config.yml
+grep 'nested_future' $WORK/config/atl/config.yml
+
+exec atl config unset contexts.acme.email
+exec atl config get contexts.acme.email
+! stdout '\S'
+
+# Values that must mean something are validated rather than stored blindly:
+# a token_base atl does not understand would make every later request go to
+# a base nobody chose.
+! exec atl config set contexts.acme.products.jira.token_base elsewhere
+stderr 'is not "site" or "gateway"'
+! exec atl config set contexts.acme.products.jira.credential_kind magic
+stderr 'is not one of'
+
+# current-context can only name a context that exists.
+! exec atl config set current-context nope
+stderr 'unknown context "nope"'
+
+# An unknown key is a usage error naming the way to discover the real ones.
+! exec atl config set nonsense value
+stderr 'unknown config key "nonsense"'
+status key-code.txt atl config set nonsense value
+cmp key-code.txt want-usage-code.txt
+
+# A context that does not exist is reported, not silently created.
+! exec atl config set contexts.typo.site x.atlassian.net
+stderr 'unknown context "typo"'
+
+exec atl config list
+stdout 'contexts.acme.site'
+
+# A config written by a newer atl aborts with exit 1 and names the file —
+# never a panic, never a guessed migration (spec §4.2).
+cp newer.yml $WORK/config/atl/config.yml
+! exec atl config list
+stderr 'newer atl'
+status newer-code.txt atl config list
+cmp newer-code.txt want-usage-code.txt
+
+# An unparsable config is exit 1 with the path, not a panic.
+cp broken.yml $WORK/config/atl/config.yml
+! exec atl config list
+stderr 'parsing'
+status broken-code.txt atl config list
+cmp broken-code.txt want-usage-code.txt
+
+-- want-usage-code.txt --
+1
+-- config.yml --
+version: 1
+current-context: acme
+future_field: written-by-a-newer-atl
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    nested_future: also-from-the-future
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: gateway
+-- newer.yml --
+version: 99
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+-- broken.yml --
+version: 1
+contexts:
+  acme:
+   site: "unterminated
+    email: [

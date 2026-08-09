@@ -1,0 +1,171 @@
+package cmd
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/ufelmann/atlassian-cli/internal/auth/store"
+	"github.com/ufelmann/atlassian-cli/internal/config"
+	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/ufelmann/atlassian-cli/internal/product"
+)
+
+// allProducts is the fixed set of products a context can serve. It is the
+// iteration order for every "for each product" operation (logout, status,
+// rename) so output and keyring traversal are deterministic.
+var allProducts = []product.Product{product.Jira, product.Confluence, product.Bitbucket}
+
+// rejectUnknownSubcommand makes a grouping command (`atl auth`,
+// `atl context`, `atl config`) fail on an argument that is not one of its
+// subcommands. Cobra's default for a command with children and no Run is
+// to print help and exit 0, which would make `atl auth token` — the
+// command spec §4.7 says must not exist — look like it succeeded.
+func rejectUnknownSubcommand(cmd *cobra.Command, args []string) error {
+	if len(args) > 0 {
+		return exitcode.NewError(fmt.Errorf("unknown command %q for %q", args[0], cmd.CommandPath()))
+	}
+	return cmd.Help()
+}
+
+// loadConfig reads config.yml without taking the lock. It is for read-only
+// commands; anything that writes goes through withConfig.
+func loadConfig() (*config.File, string, error) {
+	path, err := config.Path()
+	if err != nil {
+		return nil, "", exitcode.NewError(fmt.Errorf("locating the config file: %w", err))
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		// A parse error, or a file written by a newer atl, is exit 1 with
+		// the path named — never a panic and never an auth error (§4.2).
+		return nil, path, exitcode.NewError(err)
+	}
+	return cfg, path, nil
+}
+
+// withConfig runs fn against the config file while holding the
+// cross-process lock from §4.6, and saves the result if fn returns nil.
+// The lock covers read-modify-write as a whole: two `atl context rename`
+// runs interleaving would otherwise lose one of them, and the keyring
+// re-keying in rename must not overlap with another process reading the
+// old key.
+//
+// A lock timeout is exit 1, never exit 4 (spec §3.4): a script reacting to
+// exit 4 with `atl login` must not start a browser flow because another
+// atl happened to hold the lock for a moment.
+func withConfig(fn func(cfg *config.File, path string) error) error {
+	path, err := config.Path()
+	if err != nil {
+		return exitcode.NewError(fmt.Errorf("locating the config file: %w", err))
+	}
+	unlock, err := config.Lock(filepath.Dir(path))
+	if err != nil {
+		return exitcode.NewError(err)
+	}
+	defer unlock()
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		return exitcode.NewError(err)
+	}
+	if err := fn(cfg, path); err != nil {
+		return err
+	}
+	if err := cfg.Save(path); err != nil {
+		return exitcode.NewError(fmt.Errorf("writing %s: %w", path, err))
+	}
+	return nil
+}
+
+// contextPrefix is the keyring key prefix owned by one context. Every entry
+// atl creates starts with "atl:" and carries the context name as its second
+// field (spec §4.4), which is what makes logout, rename and orphan cleanup
+// enumerable at all.
+func contextPrefix(name string) string { return "atl:" + name + ":" }
+
+// keyContextName extracts the context name from a keyring key, reporting
+// false for anything that is not an atl key of the documented shape.
+func keyContextName(key string) (string, bool) {
+	if !strings.HasPrefix(key, "atl:") {
+		return "", false
+	}
+	parts := strings.Split(key, ":")
+	if len(parts) != 4 || parts[1] == "" {
+		return "", false
+	}
+	return parts[1], true
+}
+
+// contextKeys lists every stored key belonging to name. It unions what the
+// store can enumerate with the keys the config says should exist: the
+// enumeration is what finds entries for a product no longer in the config,
+// and the config-derived list is what still works if a backend's listing is
+// incomplete. Either source alone would leave a secret behind on logout.
+func contextKeys(st store.Store, name string, cc *config.Context) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(k string) {
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	if listed, err := st.List(contextPrefix(name)); err == nil {
+		for _, k := range listed {
+			add(k)
+		}
+	}
+	for _, p := range productsOf(cc) {
+		for _, kind := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
+			add(store.Key(name, string(p), kind))
+		}
+	}
+	return out
+}
+
+// productsOf returns the products configured in cc, in allProducts order.
+func productsOf(cc *config.Context) []product.Product {
+	if cc == nil {
+		return nil
+	}
+	var out []product.Product
+	for _, p := range allProducts {
+		if pc, ok := cc.Products[string(p)]; ok && pc != nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// deleteKeys removes every key, treating "not found" as success — logout
+// must not fail because one of the three entries was never written (an
+// api-token context has no client secret).
+func deleteKeys(st store.Store, keys []string) error {
+	for _, k := range keys {
+		if err := st.Delete(k); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("deleting %s: %w", k, err)
+		}
+	}
+	return nil
+}
+
+// resolveContextName applies the precedence from §4.2 for a command that
+// may also name the context positionally. The positional argument is the
+// most specific statement of intent and therefore wins over --context,
+// which in turn beats ATL_CONTEXT and current-context (contextName).
+func resolveContextName(arg string, fromFlagOrEnv string, cfg *config.File) (string, error) {
+	if arg != "" {
+		return arg, nil
+	}
+	if fromFlagOrEnv != "" {
+		return fromFlagOrEnv, nil
+	}
+	if cfg.CurrentContext != "" {
+		return cfg.CurrentContext, nil
+	}
+	return "", exitcode.NewError(fmt.Errorf("no context selected: name one as an argument, pass --context, or run atl login"))
+}
