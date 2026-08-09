@@ -193,6 +193,10 @@ wird):
 | `--orphans` | `atl context delete` | Entfernt Keyring-Einträge ohne zugehörigen Kontext |
 | `--json` | global | Erzwingt JSON auch am TTY |
 | `--cloud-id` | `atl login`, `atl context create` | Manuelle cloudId, wenn die automatische Ermittlung scheitert (§4.2) |
+| `--site` | `atl login` | Site-Host ohne Rückfrage — ohne dieses Flag ist der headless-Weg aus §4.4 auf einer frischen Maschine nicht durchführbar |
+| `--email` | `atl login` | Basic-Auth-Benutzer ohne Rückfrage, gleicher Grund |
+| `--product` | `atl login` | Produkt, für das das Credential gilt. Nötig, weil der Keyring-Schlüssel produktbezogen ist (§4.4) und der Probe nur für konfigurierte Produkte läuft |
+| `--store` | global, nicht nur `atl login` | Die Store-Wahl wird im Kontext gespeichert (§4.2, Feld `store`); dieses Flag und `ATL_STORE` überschreiben sie für einen Aufruf |
 | `--purge` | `atl logout` | Entfernt zusätzlich die Kontextzeile aus der Config |
 | `--max-pages N` | `atl api` | Seitenlimit für `--paginate`, Default 100 |
 | `--context` | global | Kontextwahl |
@@ -411,6 +415,7 @@ contexts:
 | `products.*.access_token_expires_at` | Cache-Steuerung (§4.4) |
 | `products.*.token_expires_at` | selbstberichtetes API-Token-Ablaufdatum |
 | `products.*.last_rotation_at` | Zeitpunkt des letzten Refresh-Tauschs |
+| `store` | `keyring` (Default), `file` oder `insecure` — **wo die Credentials dieses Kontexts liegen**. Kein Geheimnis, sondern ein Zeiger. Ohne dieses Feld müsste ein Nutzer nach `atl login --store file` bei **jedem** späteren Aufruf `ATL_STORE=file` setzen, und ein vergessenes Setzen sähe aus wie „nicht angemeldet". `--store`/`ATL_STORE` überschreiben es pro Aufruf |
 | `credential_exec` | optional, siehe §4.7 |
 
 **Niemals ein Secret** — weder Token noch `client_secret` (der liegt im Keyring, §4.4).
@@ -596,6 +601,13 @@ brechen mit Exit 4 und einem Satz ab, der `atl login` nennt. Ausgenommen sind ne
 auf einer frischen Maschine funktionieren. `atl context list` liefert dort eine leere
 Liste mit Exit 0, nicht einen Auth-Fehler; `atl context create --cloud-id …` legt einen
 Kontext an, denn genau dafür existiert das Flag (§4.2, wenn `tenant_info` scheitert).
+
+**Ausgenommen heißt „läuft ohne Login", nicht „meldet Erfolg".** `atl auth status` darf
+auf einer frischen Maschine nicht mit Exit 4 abbrechen und nicht nach einem Login
+verlangen — es beantwortet die Frage, und die Antwort „niemand angemeldet" ist **Exit 1**,
+wie bei `gh`. Damit funktioniert `if atl auth status; then …` so, wie Skripte und Agents
+es von `gh` kennen. Exit 0 gilt, sobald mindestens ein Kontext ein nutzbares Credential
+hat.
 
 `atl login` legt die
 Config an und erzeugt einen Kontext, dessen Name aus dem Site-Host abgeleitet wird
