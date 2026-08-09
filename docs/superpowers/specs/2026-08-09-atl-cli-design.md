@@ -514,9 +514,19 @@ credential_exec:
 - **Exit-Codes:** Kommando bricht ab, liefert leeren stdout oder überschreitet den Timeout
   → **Exit 4** (Credential nicht beschaffbar). Fehlkonfiguration wie ein nicht
   existierendes Kommando → Exit 1.
-- **Rechteprüfung vor Ausführung:** Ist `config.yml` gruppen- oder weltschreibbar, wird
-  die Ausführung **verweigert** (Exit 1). `credential_exec` ist ein Codeausführungspfad;
-  wer die Datei schreiben kann, wählt sonst das Kommando, das als du läuft.
+- **Rechteprüfung vor Ausführung:** Ist `config.yml` oder ihr Verzeichnis gruppen- oder
+  weltschreibbar, oder gehört eines von beiden einem anderen Nutzer, wird die Ausführung
+  **verweigert** (Exit 1). Geprüft wird per `Lstat`, damit ein Symlink den Weg nicht
+  öffnet. `credential_exec` ist ein Codeausführungspfad; wer die Datei **oder ihr
+  Verzeichnis** schreiben kann, wählt sonst das Kommando, das als du läuft.
+
+  **Bekannte Einschränkung: `credential_exec` ist unter Windows derzeit nicht benutzbar.**
+  Dort synthetisiert `os.Stat` für jede nicht schreibgeschützte Datei den Modus `0666`,
+  eine Bit-Prüfung wäre also kein Urteil, sondern ein Zufall. Bis die ACL-Prüfung aus §4.4
+  implementiert ist, verweigert `atl` den Exec-Pfad unter Windows **ausdrücklich** und
+  nennt den Grund — lieber eine benannte Lücke als eine Sicherheitszusage, die nicht hält.
+  Damit gilt die Zusage „gehärtet auf Windows und Linux" aus §1 für alle Pfade **außer**
+  diesem.
 
 **Credential-Art-Erkennung (klassisch vs. scoped) — je Produkt, gegen dessen eigenen
 Endpoint.** Der Probe läuft **nur für Produkte, die im Kontext konfiguriert sind**, und
