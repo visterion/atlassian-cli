@@ -36,6 +36,16 @@ func NewError(err error) *Err  { return &Err{Code: Error, Err: err} }
 func NewCancel(err error) *Err { return &Err{Code: Cancel, Err: err} }
 func NewAuth(err error) *Err   { return &Err{Code: Auth, Err: err} }
 
+// coder is implemented by any error type that knows its own exit code
+// without wrapping an *Err — e.g. api.APIError, whose code depends on
+// HTTP status or a parsed token-endpoint error field rather than on a
+// value this package constructs. Keeping the coupling one-directional
+// (exitcode defines the interface, other packages merely satisfy it)
+// avoids exitcode depending on api.
+type coder interface {
+	ExitCode() Code
+}
+
 func From(err error) Code {
 	if err == nil {
 		return OK
@@ -49,6 +59,10 @@ func From(err error) Code {
 			return Error
 		}
 		return e.Code
+	}
+	var c coder
+	if errors.As(err, &c) {
+		return c.ExitCode()
 	}
 	return Error
 }

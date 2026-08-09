@@ -24,7 +24,10 @@ import (
 	"github.com/ufelmann/atlassian-cli/internal/transport"
 )
 
-// APIError is the normalised representation of a failed API call.
+// APIError is the normalised representation of a failed API call. Raw is
+// redacted at assignment time (see redactedRaw): it is an exported field on
+// an error type, so the first caller that prints it for a debug flag must
+// not be able to leak a token the server happened to echo back.
 type APIError struct {
 	Status   int
 	Product  string
@@ -46,7 +49,13 @@ type APIError struct {
 // server), so every rendered message is redacted defensively.
 func (e *APIError) Error() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s: HTTP %d", e.Product, e.Status)
+	if e.Status == 0 {
+		// No HTTP round trip happened at all (a network failure before any
+		// response arrived). "HTTP 0" would read as a bug; say so plainly.
+		fmt.Fprintf(&b, "%s: no HTTP response", e.Product)
+	} else {
+		fmt.Fprintf(&b, "%s: HTTP %d", e.Product, e.Status)
+	}
 	if len(e.Messages) > 0 {
 		fmt.Fprintf(&b, ": %s", strings.Join(e.Messages, "; "))
 	}
@@ -61,7 +70,9 @@ func (e *APIError) Error() string {
 // always map to exitcode.Auth, regardless of whether a body exists or
 // parses. isAuth covers the token-endpoint shapes, which signal an
 // authentication failure through the "error" field rather than the status
-// (spec §6 rule 2).
+// (spec §6 rule 2). Status 0 (no HTTP response at all, i.e. a network
+// failure) is never Auth: exit 4 is reserved exclusively for
+// authentication, and a connectivity failure is exit 1 (spec §3.4).
 func (e *APIError) ExitCode() exitcode.Code {
 	if e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden {
 		return exitcode.Auth
@@ -84,17 +95,29 @@ var tokenEndpointErrors = map[string]bool{
 }
 
 // jiraOldSearchPath is the removed Jira search endpoint. A 410 there needs a
-// pointer at its replacement (spec §6 rule 8).
+// pointer at its replacement (spec §6, §2.3).
 const jiraOldSearchPath = "/rest/api/3/search"
 
 // jiraNewSearchPath is the replacement endpoint named in the hint.
 const jiraNewSearchPath = "/rest/api/3/search/jql"
 
+// gatewayHost is api.atlassian.com, the host in front of the gateway-shaped
+// responses (spec §2.4 form 6). A 404 with a non-JSON body here is not "the
+// site does not exist" — it is a different failure the gateway-shape branch
+// further down already covers when the body parses as JSON.
+const gatewayHost = "api.atlassian.com"
+
+// bitbucketAPIHost is the fixed host Bitbucket answers on. Bitbucket has no
+// per-tenant "site" the way Jira/Confluence do, so a 404 there must never
+// be reported as "the site does not exist".
+const bitbucketAPIHost = "api.bitbucket.org"
+
 // NormalizeError builds an *APIError from a product's raw HTTP response.
 // product identifies which of Jira/Confluence/Bitbucket issued the call;
 // resp carries the status and (optionally) the originating request, used to
-// recognise the Jira search path for rule 8; body is the raw response body,
-// which may be nil, empty, non-JSON, or one of the eight known JSON shapes.
+// recognise the Jira search path (rule 8) and the request host (site-vs-
+// gateway distinction); body is the raw response body, which may be nil,
+// empty, non-JSON, or one of the eight known JSON shapes.
 func NormalizeError(product string, resp *http.Response, body []byte) *APIError {
 	e := &APIError{
 		Product: product,
@@ -102,6 +125,14 @@ func NormalizeError(product string, resp *http.Response, body []byte) *APIError 
 	}
 	if resp != nil {
 		e.Status = resp.StatusCode
+	}
+
+	// Rule: 410 Gone on the removed Jira search path names its replacement.
+	// Evaluated once, up front, independent of whether the body below turns
+	// out to be empty, non-JSON, or Jira-shaped — the old endpoint can
+	// answer 410 with any of those (spec §6, §2.3).
+	if product == "jira" && e.Status == http.StatusGone && isJiraOldSearchPath(resp) {
+		e.Hint = fmt.Sprintf("the old search endpoint was removed; use %s instead", jiraNewSearchPath)
 	}
 
 	// Rule 2: token-endpoint shape, recognised by the "error" field, never
@@ -120,21 +151,32 @@ func NormalizeError(product string, resp *http.Response, body []byte) *APIError 
 				e.Messages = append(e.Messages, tok.ErrorDescription)
 			}
 			e.Hint = "credentials were rejected by the token endpoint; run `atl auth login` to re-authenticate"
-			e.Raw = json.RawMessage(body)
+			e.Raw = redactedRaw(body)
 			return e
 		}
 	}
 
 	// Rule 3: an empty or non-JSON body is a normal case with its own
 	// branch, never an unmarshal error, and its content is never echoed
-	// raw into the message. A 404 here means the site itself does not
-	// exist or is misspelled (distinguishable from the 401 text/html case
-	// by status).
-	if len(body) == 0 || !json.Valid(body) {
+	// raw into the message. Non-JSON is decided on the Content-Type header
+	// when present (spec §2.4 form 7 is identified by "Content-Type:
+	// text/html", and a server can in principle return a validly-parseable
+	// JSON body under a non-JSON content type); json.Valid is the fallback
+	// when the header is absent or itself claims JSON. A 404 means the
+	// site itself does not exist or is misspelled, but only when the
+	// request actually went to a per-tenant site host — the gateway and
+	// Bitbucket's fixed API host never get this message (distinguishable
+	// from the 401 text/html case by status; spec §6).
+	if isNonJSONBody(resp, body) {
 		switch e.Status {
 		case http.StatusNotFound:
-			e.Messages = []string{"site not found"}
-			e.Hint = fmt.Sprintf("the %s site could not be reached; check the configured URL", product)
+			host := requestHost(resp)
+			if isSiteHost(host) {
+				e.Messages = []string{fmt.Sprintf("the configured host %q does not answer as an Atlassian site", host)}
+				e.Hint = "the site may not exist or be misspelled; check it with `atl context show`"
+			} else {
+				e.Messages = []string{"request failed with no readable error body"}
+			}
 		case http.StatusUnauthorized, http.StatusForbidden:
 			e.Messages = []string{"authentication failed"}
 		default:
@@ -143,7 +185,7 @@ func NormalizeError(product string, resp *http.Response, body []byte) *APIError 
 		return e
 	}
 
-	e.Raw = json.RawMessage(body)
+	e.Raw = redactedRaw(body)
 
 	// Rule 4: the api.atlassian.com gateway shape, returned before the
 	// request reaches the product. A 404 here hints that the cached cloud
@@ -192,8 +234,8 @@ func NormalizeError(product string, resp *http.Response, body []byte) *APIError 
 
 	// Rule 6: Jira shape. errorMessages become Messages, errors becomes
 	// Fields — for a rejected issue create, that field-to-message mapping
-	// is the useful part. Rule 8: a 410 on the removed search path hints
-	// at its replacement.
+	// is the useful part. (The rule-8 410/search-path hint was already
+	// applied above, independent of this branch.)
 	var jira struct {
 		ErrorMessages []string          `json:"errorMessages"`
 		Errors        map[string]string `json:"errors"`
@@ -202,9 +244,6 @@ func NormalizeError(product string, resp *http.Response, body []byte) *APIError 
 		e.Messages = append(e.Messages, jira.ErrorMessages...)
 		for k, v := range jira.Errors {
 			e.Fields[k] = v
-		}
-		if e.Status == http.StatusGone && isJiraOldSearchPath(resp) {
-			e.Hint = fmt.Sprintf("the old search endpoint was removed; use %s instead", jiraNewSearchPath)
 		}
 		return e
 	}
@@ -250,13 +289,75 @@ func NormalizeError(product string, resp *http.Response, body []byte) *APIError 
 	return e
 }
 
+// redactedRaw stores body through transport.Redact before it is ever
+// assigned to APIError.Raw, so a caller that prints Raw for a debug flag
+// cannot leak a token the server happened to echo back.
+func redactedRaw(body []byte) json.RawMessage {
+	return json.RawMessage(transport.Redact(string(body)))
+}
+
+// isNonJSONBody reports whether body should be treated as the "empty or
+// non-JSON" case (rule 3) rather than parsed as one of the JSON shapes. An
+// empty body always qualifies. When the response carries a Content-Type
+// that does not mention JSON, that header wins outright — spec §2.4 form 7
+// is identified by "Content-Type: text/html", and a server can in
+// principle serve a validly-parseable JSON body under a non-JSON content
+// type, which json.Valid alone would miss. Otherwise json.Valid decides.
+func isNonJSONBody(resp *http.Response, body []byte) bool {
+	if len(body) == 0 {
+		return true
+	}
+	if resp != nil {
+		if ct := resp.Header.Get("Content-Type"); ct != "" && !strings.Contains(strings.ToLower(ct), "json") {
+			return true
+		}
+	}
+	return !json.Valid(body)
+}
+
+// requestHost returns the host resp's originating request was sent to, or
+// "" if that information is unavailable.
+func requestHost(resp *http.Response) string {
+	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
+		return ""
+	}
+	return resp.Request.URL.Host
+}
+
+// isSiteHost reports whether host is a per-tenant Atlassian site host, as
+// opposed to the fixed api.atlassian.com gateway or api.bitbucket.org
+// hosts. Only a site host can be "the site does not exist" (spec §6).
+func isSiteHost(host string) bool {
+	return host != "" && host != gatewayHost && host != bitbucketAPIHost
+}
+
 // isJiraOldSearchPath reports whether resp's originating request targeted
 // the removed /rest/api/3/search endpoint, as opposed to its replacement or
-// an unrelated path.
+// an unrelated path. It matches the path as a segment anywhere in the URL
+// (not just as a prefix) because the gateway prepends /ex/jira/{cloudId}
+// ahead of the product path (spec §2.2) — a prefix-only check would never
+// fire for OAuth or scoped-token callers, who are routed through the
+// gateway and are, per spec §3.5, the preferred interactive path. The
+// match is anchored to a path segment boundary so
+// "/rest/api/3/searchfoo" is correctly rejected.
 func isJiraOldSearchPath(resp *http.Response) bool {
 	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
 		return false
 	}
 	path := resp.Request.URL.Path
-	return strings.HasPrefix(path, jiraOldSearchPath) && !strings.HasPrefix(path, jiraNewSearchPath)
+	idx := strings.Index(path, jiraOldSearchPath)
+	if idx == -1 {
+		return false
+	}
+	rest := path[idx+len(jiraOldSearchPath):]
+	if rest != "" && rest[0] != '/' {
+		// A false-positive prefix match, e.g. ".../search-suggestions".
+		return false
+	}
+	if strings.HasPrefix(rest, jiraNewSearchPath[len(jiraOldSearchPath):]) {
+		// This is the replacement endpoint itself ("/search/jql"), not the
+		// removed one.
+		return false
+	}
+	return true
 }
