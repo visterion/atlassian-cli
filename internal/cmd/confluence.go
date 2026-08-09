@@ -1,0 +1,103 @@
+package cmd
+
+import (
+	"net/url"
+
+	"github.com/spf13/cobra"
+	"github.com/ufelmann/atlassian-cli/internal/api"
+	"github.com/ufelmann/atlassian-cli/internal/product"
+)
+
+// NewConfluenceCommand builds `atl confluence`, the convenience surface for
+// Confluence pages (spec §3.1). Every subcommand builds exactly the
+// request the equivalent `atl api confluence …` call would (spec §4.1).
+func NewConfluenceCommand() *cobra.Command { return newConfluenceCommand(resolveTarget) }
+
+func newConfluenceCommand(resolve targetResolver) *cobra.Command {
+	root := &cobra.Command{
+		Use:   "confluence",
+		Short: "Work with Confluence pages",
+	}
+	page := &cobra.Command{
+		Use:   "page",
+		Short: "List and view Confluence pages",
+	}
+	page.AddCommand(newConfluencePageListCommand(resolve))
+	page.AddCommand(newConfluencePageViewCommand(resolve))
+	root.AddCommand(page)
+	return root
+}
+
+// confluencePath builds a v2 Confluence API path.
+//
+// V-5 (spec §9, blocking for §5, reported blocked in this task's report):
+// whether the /wiki prefix is still required once the base already carries
+// /ex/confluence/{cloudId} is unproven — the earlier "evidence" was a 404
+// that only echoed the request path back, which shows nothing. This keeps
+// /wiki/api/v2/… unconditionally, which matches spec §2.2's literal
+// "Die Pfade lauten immer vollständig: … /wiki/api/v2/…" and the example
+// already shipped in `atl api` (spec §3.2: `atl api confluence
+// /wiki/api/v2/spaces …`) — so this is the same path convention already in
+// use, not a second, divergent one. See confluence_integration_test.go for
+// the settling test.
+func confluencePath(suffix string) string {
+	return "/wiki/api/v2" + suffix
+}
+
+// confluencePageRow and confluencePagePairs are named so a test can drive
+// them directly with a hand-built decoded JSON object.
+func confluencePageRow(item map[string]any) []string {
+	return []string{
+		str(item, "id", ""),
+		str(item, "title", ""),
+		str(item, "spaceId", ""),
+		str(item, "status", ""),
+	}
+}
+
+func confluencePagePairs(item map[string]any) [][2]string {
+	return [][2]string{
+		{"ID", str(item, "id", "")},
+		{"Title", str(item, "title", "")},
+		{"Space ID", str(item, "spaceId", "")},
+		{"Status", str(item, "status", "")},
+		{"Version", str(item, "version.number", "")},
+		{"Created At", str(item, "createdAt", "")},
+	}
+}
+
+func newConfluencePageListCommand(resolve targetResolver) *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "List Confluence pages",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			fields := &api.Fields{}
+			must(fields.AddTyped("limit=25"))
+			return runList(cmd, resolve, listSpec{
+				product: product.Confluence,
+				method:  "GET",
+				path:    staticPath(confluencePath("/pages")),
+				fields:  fields,
+				columns: []string{"ID", "TITLE", "SPACE", "STATUS"},
+				row:     confluencePageRow,
+			})
+		},
+	}
+}
+
+func newConfluencePageViewCommand(resolve targetResolver) *cobra.Command {
+	return &cobra.Command{
+		Use:   "view <page-id>",
+		Short: "View a Confluence page",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runView(cmd, resolve, viewSpec{
+				product: product.Confluence,
+				method:  "GET",
+				path:    staticPath(confluencePath("/pages/" + url.PathEscape(args[0]))),
+				pairs:   confluencePagePairs,
+			})
+		},
+	}
+}

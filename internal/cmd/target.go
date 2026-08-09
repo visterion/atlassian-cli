@@ -27,6 +27,13 @@ type apiTarget struct {
 	Client      *http.Client
 	Auth        auth.Authenticator
 	Allowlist   transport.HostChecker
+
+	// BitbucketWorkspace is the context's configured workspace (spec §4.2).
+	// The convenience commands under `atl bitbucket` need it to build a
+	// path (/2.0/repositories/{workspace}) and have no --workspace flag of
+	// their own (spec §3.1's flag table lists none), so it is threaded
+	// through the target instead.
+	BitbucketWorkspace string
 }
 
 // targetResolver is the seam that lets a test drive a command against an
@@ -98,12 +105,13 @@ func resolveTarget(cmd *cobra.Command, p product.Product) (*apiTarget, error) {
 	}
 
 	return &apiTarget{
-		ContextName: name,
-		Site:        ctx.Site,
-		BaseURL:     base,
-		Client:      client,
-		Auth:        authenticator,
-		Allowlist:   transport.Allowlist{SiteHost: ctx.Site},
+		ContextName:        name,
+		Site:               ctx.Site,
+		BaseURL:            base,
+		Client:             client,
+		Auth:               authenticator,
+		Allowlist:          transport.Allowlist{SiteHost: ctx.Site},
+		BitbucketWorkspace: ctx.BitbucketWorkspace,
 	}, nil
 }
 

@@ -50,6 +50,9 @@ func NewRoot() *cobra.Command {
 	root.AddCommand(cmd.NewAuthCommand())
 	root.AddCommand(cmd.NewConfigCommand())
 	root.AddCommand(cmd.NewContextCommand())
+	root.AddCommand(cmd.NewJiraCommand())
+	root.AddCommand(cmd.NewConfluenceCommand())
+	root.AddCommand(cmd.NewBitbucketCommand())
 
 	// Top-level aliases for the three auth verbs people type most (spec
 	// §3.1). They are separately constructed commands, not the same

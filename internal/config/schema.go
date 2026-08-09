@@ -35,7 +35,11 @@ type Context struct {
 
 type Product struct {
 	// CredentialKind names the authentication *mechanism*: api-token,
-	// atlassian-oauth, bitbucket-oauth or exec. It deliberately says nothing
+	// atlassian-oauth or bitbucket-oauth. "exec" is deliberately not a
+	// fourth value here — it is a credential *source*, layered on top of
+	// one of the three kinds via CredentialExec below, not a kind of its
+	// own (spec §4.3; see also internal/cmd/target.go's authenticatorFor).
+	// It deliberately says nothing
 	// about which host the credential is valid against — that is TokenBase's
 	// job. Folding both into one value is what made a scoped API token
 	// resolve to the site URL (Task 7 review, N-1).
