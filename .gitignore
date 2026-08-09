@@ -1,0 +1,5 @@
+/atl
+/atl.exe
+dist/
+*.test
+coverage.out
