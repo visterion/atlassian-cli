@@ -167,8 +167,11 @@ func writeKey(cfg *config.File, ref keyRef, value string) error {
 	}
 	switch ref.field {
 	case "credential_kind":
-		if value != "" && !contains([]string{kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth, kindExec}, value) {
-			return exitcode.NewError(fmt.Errorf("credential_kind %q is not one of %s, %s, %s, %s", value, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth, kindExec))
+		if value == "exec" {
+			return exitcode.NewError(fmt.Errorf("credential_kind %q is not valid: exec is a token source, not a kind — set credential_kind to %s or %s as usual, and configure credential_exec on the context to source its token from a command instead of the store", value, kindAPIToken, kindAtlassianOAuth))
+		}
+		if value != "" && !contains([]string{kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth}, value) {
+			return exitcode.NewError(fmt.Errorf("credential_kind %q is not one of %s, %s, %s", value, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth))
 		}
 		pc.CredentialKind = value
 	case "token_base":

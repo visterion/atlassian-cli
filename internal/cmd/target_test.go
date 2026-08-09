@@ -2,14 +2,17 @@ package cmd
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"github.com/ufelmann/atlassian-cli/internal/auth"
+	"github.com/ufelmann/atlassian-cli/internal/config"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
 	"github.com/ufelmann/atlassian-cli/internal/product"
 )
@@ -352,5 +355,132 @@ contexts:
 	}
 	if !strings.Contains(err.Error(), "atl login --oauth") {
 		t.Fatalf("the message must name the way out, got %q", err.Error())
+	}
+}
+
+// TestAuthenticatorFor_APITokenWithCredentialExec_IsReachableAsBasic guards
+// against Task 10's own warning: nine earlier tasks each shipped a piece of
+// logic no login path could reach. Before this test, authenticatorFor
+// never consulted ctx.CredentialExec at all, making auth.NewExec dead code
+// no build could exercise. credential_kind stays api-token — the spec's
+// corrected §4.3 reading is that credential_exec only swaps the token
+// *source*, never the scheme — so the result must still be Basic auth with
+// the context's email, exactly like a store-backed api-token context.
+func TestAuthenticatorFor_APITokenWithCredentialExec_IsReachableAsBasic(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "cred.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'exec-token'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// config.Path() must resolve to a real, owner-only file: the exec
+	// authenticator's permission check (spec §4.3/§4.7) stats it before
+	// ever running the command.
+	writeConfig(t, "version: 1\ncontexts: {}\n")
+
+	ctx := &config.Context{
+		Site:           "acme.atlassian.net",
+		Email:          "me@example.com",
+		CredentialExec: &config.ExecSpec{Command: script},
+		Products: map[string]*config.Product{
+			"jira": {CredentialKind: "api-token"},
+		},
+	}
+
+	a, err := authenticatorFor(flagCmd(t, ""), "acme", ctx, product.Jira)
+	if err != nil {
+		t.Fatalf("authenticatorFor: %v", err)
+	}
+	if got := a.Kind(); got != "exec" {
+		t.Fatalf("Kind() = %q, want %q", got, "exec")
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply(req); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("me@example.com:exec-token"))
+	if got := req.Header.Get("Authorization"); got != want {
+		t.Fatalf("Authorization = %q, want %q", got, want)
+	}
+}
+
+// TestAuthenticatorFor_OAuthWithCredentialExec_UsesBearer_NoTokenEndpointCalls
+// pins the other half of the corrected §4.3 reading: credential_kind
+// atlassian-oauth plus credential_exec sources a bearer *access* token from
+// the command, not a refresh grant. There is nothing to rotate and nothing
+// to refresh, so this must bypass newAtlassianOAuth — and with it the §4.4
+// store and the §4.6 cross-process lock — entirely: the token endpoint
+// must see zero calls.
+func TestAuthenticatorFor_OAuthWithCredentialExec_UsesBearer_NoTokenEndpointCalls(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "cred.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'access-from-vault'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, "version: 1\ncontexts: {}\n")
+
+	var tokenEndpointCalls atomic.Int64
+	fakeTokenEndpoint(t, &tokenEndpointCalls)
+
+	ctx := &config.Context{
+		Site:           "acme.atlassian.net",
+		CredentialExec: &config.ExecSpec{Command: script},
+		Products: map[string]*config.Product{
+			"jira": {
+				CredentialKind: "atlassian-oauth",
+				OAuth:          &config.OAuthSpec{ClientID: "client-1"},
+			},
+		},
+	}
+
+	a, err := authenticatorFor(flagCmd(t, ""), "acme", ctx, product.Jira)
+	if err != nil {
+		t.Fatalf("authenticatorFor: %v", err)
+	}
+	if got := a.Kind(); got != "exec" {
+		t.Fatalf("Kind() = %q, want %q", got, "exec")
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply(req); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got, want := req.Header.Get("Authorization"), "Bearer access-from-vault"; got != want {
+		t.Fatalf("Authorization = %q, want %q", got, want)
+	}
+	if n := tokenEndpointCalls.Load(); n != 0 {
+		t.Fatalf("token endpoint was called %d times, want 0: an exec-sourced OAuth credential must never rotate or refresh", n)
+	}
+}
+
+// TestAuthenticatorFor_UnknownCredentialKindExecIsRejected guards the
+// spec correction: "exec" is a token source (credential_exec), not a
+// fourth credential_kind value. A config that still names it that way must
+// get a clear, actionable rejection, not be silently accepted as if it
+// selected a scheme.
+func TestAuthenticatorFor_UnknownCredentialKindExecIsRejected(t *testing.T) {
+	writeConfig(t, "version: 1\ncontexts: {}\n")
+
+	ctx := &config.Context{
+		Site:  "acme.atlassian.net",
+		Email: "me@example.com",
+		Products: map[string]*config.Product{
+			"jira": {CredentialKind: "exec"},
+		},
+	}
+
+	_, err := authenticatorFor(flagCmd(t, ""), "acme", ctx, product.Jira)
+	if err == nil {
+		t.Fatal("authenticatorFor succeeded with credential_kind \"exec\", want a rejection")
+	}
+	if code := exitcode.From(err); code != exitcode.Error {
+		t.Fatalf("exit %d, want %d (Error)", code, exitcode.Error)
+	}
+	if !strings.Contains(err.Error(), "api-token") || !strings.Contains(err.Error(), "atlassian-oauth") {
+		t.Fatalf("message must point at the correct shape (credential_kind + credential_exec), got %q", err.Error())
 	}
 }

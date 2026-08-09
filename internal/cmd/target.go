@@ -122,11 +122,16 @@ func contextName(cmd *cobra.Command, cfg *config.File) string {
 // Credential kinds as they appear in the config file. These name the
 // authentication *mechanism* only; which host the credential is valid
 // against is the separate token_base axis (spec §4.2, config.Product).
+//
+// "exec" is deliberately not a fourth value here. An earlier draft of the
+// spec listed it as one, which self-contradicted §4.3's very next
+// sentence: the auth scheme is derived from credential_kind, and "exec"
+// does not answer Basic-or-Bearer. credential_exec is a *source*, layered
+// on top of one of the three kinds below — see authenticatorFor.
 const (
 	kindAPIToken       = "api-token"
 	kindAtlassianOAuth = "atlassian-oauth"
 	kindBitbucketOAuth = "bitbucket-oauth"
-	kindExec           = "exec"
 )
 
 // Values of products.*.token_base.
@@ -209,11 +214,35 @@ func baseKind(ctx context.Context, client *http.Client, name string, cc *config.
 // authenticatorFor builds the Authorization applier. An environment token
 // binds to the resolved context and its site only (spec §4.2); it is read
 // before the store so CI does not need a keyring.
+//
+// credential_kind decides the scheme (Basic for api-token, Bearer for the
+// OAuth kinds) exactly as before; credential_exec, when set on the
+// context, only changes *where the token comes from* for whichever kind is
+// configured — the command's stdout instead of the keyring or a stored
+// refresh token (spec §4.3). That is one axis (scheme, from
+// credential_kind) crossed with one override (source, from
+// credential_exec), not a fourth credential_kind value: an earlier spec
+// draft had "exec" as a literal credential_kind, which contradicted its
+// own scheme-derivation rule ("exec" answers neither Basic nor Bearer) and
+// was corrected after review.
 func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p product.Product) (auth.Authenticator, error) {
 	switch kind := productConfig(ctx, p).CredentialKind; kind {
 	case "", kindAPIToken:
-		// Falls through to the API-token path below.
+		if ctx.CredentialExec != nil {
+			return newExecAuthenticator(ctx.CredentialExec, auth.ExecBasic, ctx.Email)
+		}
+		// Falls through to the store-backed API-token path below.
 	case kindAtlassianOAuth:
+		if ctx.CredentialExec != nil {
+			// An exec-sourced OAuth credential is a bare access token, not
+			// a refresh grant: there is nothing to rotate and nothing to
+			// refresh, so this bypasses newAtlassianOAuth (and with it the
+			// §4.4 store and the §4.6 cross-process lock) entirely, the
+			// same way the api-token arm above does. Caching stays
+			// process-local, inside auth.NewExec itself — see
+			// TestAuthenticatorFor_OAuthWithCredentialExec_NoTokenEndpointCalls.
+			return newExecAuthenticator(ctx.CredentialExec, auth.ExecBearer, "")
+		}
 		// The OAuth path deliberately ignores ATL_TOKEN and
 		// ATL_{PRODUCT}_TOKEN: those carry an API token, which is applied
 		// as Basic auth with the account email, and silently sending one
@@ -221,10 +250,10 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 		// credential mix-up presented as a login. A context that wants an
 		// environment token is an api-token context.
 		return newAtlassianOAuth(cmd, name, ctx, p)
-	case kindBitbucketOAuth, kindExec:
+	case kindBitbucketOAuth:
 		return nil, exitcode.NewError(fmt.Errorf("context %q uses %s for %s, which this build cannot apply yet: use an API token for now", name, kind, p))
 	default:
-		return nil, exitcode.NewError(fmt.Errorf("context %q: unknown credential_kind %q for %s: expected %q, %q, %q or %q", name, kind, p, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth, kindExec))
+		return nil, exitcode.NewError(fmt.Errorf("context %q: unknown credential_kind %q for %s: expected %q, %q or %q", name, kind, p, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth))
 	}
 
 	token := os.Getenv("ATL_" + strings.ToUpper(string(p)) + "_TOKEN")
@@ -242,6 +271,25 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no email, which an API token needs as its Basic-auth user: run atl login", name))
 	}
 	return auth.NewAPIToken(ctx.Email, token), nil
+}
+
+// newExecAuthenticator builds the credential_exec-sourced authenticator for
+// one product of one context (spec §4.3): the command's stdout stands in
+// for the store, wrapped in whichever scheme the caller already decided
+// from credential_kind. It is the only path that never touches the store
+// or the §4.6 lock: the token is sourced fresh from the configured command
+// on first use and kept process-local only (auth.NewExec's own caching).
+func newExecAuthenticator(spec *config.ExecSpec, scheme auth.ExecScheme, email string) (auth.Authenticator, error) {
+	path, err := config.Path()
+	if err != nil {
+		return nil, exitcode.NewError(fmt.Errorf("locating the config file: %w", err))
+	}
+	return auth.NewExec(auth.ExecConfig{
+		Command: spec.Command,
+		Args:    spec.Args,
+		Env:     spec.Env,
+		Timeout: spec.Timeout,
+	}, scheme, email, path), nil
 }
 
 // errStream is cmd.ErrOrStderr() that tolerates a nil command, so a

@@ -114,6 +114,36 @@ func TestConfigSetValidatesValuesThatMeanSomething(t *testing.T) {
 	}
 }
 
+// TestConfigSetCredentialKindExecIsRejectedWithGuidance guards the spec
+// correction: an earlier draft listed "exec" as a fourth credential_kind
+// value, which contradicted the very next rule (the scheme is derived from
+// credential_kind, and "exec" answers neither Basic nor Bearer).
+// credential_exec is a token source layered on top of api-token or
+// atlassian-oauth, not a kind of its own, and `atl config set` must say so
+// rather than silently accepting the old shape.
+func TestConfigSetCredentialKindExecIsRejectedWithGuidance(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+
+	root := testRoot(t, NewConfigCommand())
+	_, stderr, err := runCommand(t, root, "", "config", "set", "contexts.acme.products.jira.credential_kind", "exec")
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1", exitcode.From(err))
+	}
+	msg := err.Error() + stderr
+	if !strings.Contains(msg, "credential_exec") {
+		t.Fatalf("message must point at credential_exec as the correct shape, got %q", msg)
+	}
+	if !strings.Contains(msg, "api-token") || !strings.Contains(msg, "atlassian-oauth") {
+		t.Fatalf("message must name the valid credential_kind values, got %q", msg)
+	}
+
+	cfg := loadWrittenConfig(t)
+	if got := cfg.Contexts["acme"].Products["jira"].CredentialKind; got != "api-token" {
+		t.Fatalf("credential_kind was changed to %q despite the rejection", got)
+	}
+}
+
 func TestConfigListNamesEveryKnownKey(t *testing.T) {
 	writeConfig(t, twoContexts)
 	t.Setenv("ATL_CONTEXT", "")
