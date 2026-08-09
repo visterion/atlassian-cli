@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -28,6 +29,12 @@ const defaultExecTimeout = 10 * time.Second
 // holding the pipe's write end open, and Cmd.Wait blocks until the
 // grandchild exits on its own — silently defeating the configured timeout.
 // See https://pkg.go.dev/os/exec#Cmd.WaitDelay.
+//
+// This is not a spec requirement; it is a finding from measurement. Without
+// it, a 100ms-timeout test against a script whose grandchild slept 5s took
+// the full 5s, not 100ms — confirmed by a mutation that removed the field
+// and stayed green until this comment's test started asserting an upper
+// bound tight enough to catch it.
 const execWaitDelay = 500 * time.Millisecond
 
 // ExecConfig is the parsed shape of config.yml's credential_exec block
@@ -41,7 +48,7 @@ const execWaitDelay = 500 * time.Millisecond
 //
 // It is a value type independent of package config so this package does not
 // have to import config purely to describe a command line; internal/cmd
-// adapts config.ExecSpec into this at the call site.
+// adapts config.ExecSpec into it at the call site.
 type ExecConfig struct {
 	Command string
 	Args    []string
@@ -73,46 +80,95 @@ const (
 type execAuthenticator struct {
 	cfg        ExecConfig
 	scheme     ExecScheme
+	kind       string // the configured credential_kind: api-token, atlassian-oauth or bitbucket-oauth
 	email      string
 	configPath string
+	stderrOut  io.Writer
 
-	once   sync.Once
-	token  string
-	stderr string // redacted, spec §4.5
-	err    error
+	mu    sync.Mutex
+	token string
+	ok    bool // true once run has produced a usable token
 }
 
 // NewExec builds an Authenticator that sources its credential from an
 // external command instead of the keyring or a stored refresh token.
-// configPath is the config.yml file whose permissions are checked before
-// the command ever runs (spec §4.3/§4.7): if it is group- or
-// world-writable, execution is refused, because whoever can write that
-// file could otherwise choose a command that runs as the calling user.
 //
-// Caching is process-local only (spec §4.3): the command runs at most once
-// per execAuthenticator instance, on the first Apply call, and the result
-// is kept in memory only — it never reaches the keyring or the config, so
-// it bypasses the §4.4 store and the §4.6 cross-process lock entirely.
-func NewExec(cfg ExecConfig, scheme ExecScheme, email, configPath string) Authenticator {
+// kind is the *configured* credential_kind (api-token, atlassian-oauth or
+// bitbucket-oauth) — see Kind's doc comment for why this matters: it is
+// not "exec".
+//
+// configPath is the config.yml file whose permissions are checked before
+// the command ever runs (spec §4.3/§4.7): if it or its directory is
+// group- or world-writable, or not owned by the calling user, execution is
+// refused — whoever can write either could otherwise point it at a command
+// that runs as the calling user.
+//
+// stderrOut receives the command's stderr, redacted, after every run
+// (success or failure), so the promise that "the child's stderr is passed
+// through" (spec §4.3) is not merely something a caller *could* inspect —
+// it actually happens. A nil stderrOut discards it (a test that does not
+// care can pass nil).
+//
+// Caching is process-local only (spec §4.3): a successful run's result is
+// kept in memory for the lifetime of this authenticator and never reaches
+// the keyring or the config, so it bypasses the §4.4 store and the §4.6
+// cross-process lock entirely. A *failed* run is not cached — a transient
+// failure (the broker was briefly unreachable, the TPM was busy) must not
+// become permanent for the rest of the process merely because the first
+// Apply call hit it.
+func NewExec(cfg ExecConfig, scheme ExecScheme, kind, email, configPath string, stderrOut io.Writer) Authenticator {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultExecTimeout
 	}
-	return &execAuthenticator{cfg: cfg, scheme: scheme, email: email, configPath: configPath}
+	if stderrOut == nil {
+		stderrOut = io.Discard
+	}
+	return &execAuthenticator{cfg: cfg, scheme: scheme, kind: kind, email: email, configPath: configPath, stderrOut: stderrOut}
 }
 
-func (e *execAuthenticator) Kind() string { return "exec" }
+// Kind reports the *configured* credential_kind (api-token, atlassian-oauth
+// or bitbucket-oauth), not "exec". This is deliberate and load-bearing:
+// auth.Probe (spec §4.3's classic/scoped disambiguation) dispatches on
+// Kind() to decide whether a credential is probeable at all, and an
+// exec-sourced api-token credential — the spec's own flagship example, a
+// hand-written Vault config with no recorded token_base — must reach that
+// probe exactly like a store-backed one. Reporting "exec" here made the
+// probe reject it outright ("probe only applies to api-token credentials,
+// got \"exec\""), which meant the example in §4.2 could not complete a
+// single request. Source reports the "exec" half of that distinction.
+func (e *execAuthenticator) Kind() string { return e.kind }
+
+// Source reports where this authenticator's credential comes from, as
+// opposed to Kind's scheme. Not part of the Authenticator interface;
+// nothing but observability and tests need it.
+func (e *execAuthenticator) Source() string { return "exec" }
 
 func (e *execAuthenticator) Apply(r *http.Request) error {
-	e.once.Do(func() { e.token, e.err = e.run() })
-	if e.err != nil {
-		return e.err
+	e.mu.Lock()
+	if !e.ok {
+		token, err := e.run()
+		if err != nil {
+			e.mu.Unlock()
+			return err
+		}
+		e.token = token
+		e.ok = true
 	}
+	token := e.token
+	e.mu.Unlock()
+
 	switch e.scheme {
 	case ExecBasic:
-		return applyBasic(r, e.email, e.token)
-	default:
-		r.Header.Set("Authorization", "Bearer "+e.token)
+		return applyBasic(r, e.email, token)
+	case ExecBearer:
+		r.Header.Set("Authorization", "Bearer "+token)
 		return nil
+	default:
+		// Not reachable through NewExec's two exported constants; guards
+		// against a future third constant being added without teaching
+		// Apply about it, which would otherwise silently fall back to
+		// Bearer for a scheme nobody chose.
+		return exitcode.NewError(fmt.Errorf("credential_exec: unknown ExecScheme %d", e.scheme))
 	}
 }
 
@@ -122,13 +178,9 @@ func applyBasic(r *http.Request, email, token string) error {
 	return NewAPIToken(email, token).Apply(r)
 }
 
-// LastStderr returns the most recently captured child stderr, already
-// redacted (spec §4.5). It is exported for observability/testing; nothing
-// requires a caller to read it.
-func (e *execAuthenticator) LastStderr() string { return e.stderr }
-
-// run executes the configured command exactly once and returns the bare
-// token from its stdout, trailing whitespace trimmed (spec §4.3).
+// run executes the configured command exactly once per successful call and
+// returns the bare token from its stdout, trailing whitespace trimmed
+// (spec §4.3).
 func (e *execAuthenticator) run() (string, error) {
 	if err := checkConfigPermissions(e.configPath); err != nil {
 		return "", err
@@ -149,7 +201,14 @@ func (e *execAuthenticator) run() (string, error) {
 
 	cmd := exec.CommandContext(ctx, e.cfg.Command, e.cfg.Args...)
 	cmd.WaitDelay = execWaitDelay
-	cmd.Env = append(os.Environ(), envPairs(e.cfg.Env)...)
+	// The child inherits a *sanitized* copy of the environment, not the
+	// raw one: ATL_TOKEN, ATL_{PRODUCT}_TOKEN and ATL_STORE_PASSPHRASE are
+	// exactly the secrets credential_exec exists to avoid handling (spec
+	// §4.7's own threat class is environment inheritance to child
+	// processes), and a broker running as a separate OS user (§4.8's
+	// recommended hardening) must not receive its invoker's secrets as a
+	// starting gift.
+	cmd.Env = append(sanitizeInheritedEnv(), envPairs(e.cfg.Env)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -171,10 +230,18 @@ func (e *execAuthenticator) run() (string, error) {
 	// The child's stderr is redacted before it is kept around or surfaced
 	// anywhere, including in the error messages built below (spec §4.5) —
 	// otherwise the exec path would be a hole in the redaction guarantee.
-	e.stderr = transport.Redact(stderr.String())
+	// transport.Redact only masks values it has been told about (via
+	// RegisterSecret above, or elsewhere in the process) and, per its own
+	// doc comment, never touches anything shorter than 8 characters — a
+	// short token leaking here is a limit of the guarantee, not a bug in
+	// this call site.
+	stderrText := transport.Redact(stderr.String())
+	if stderrText != "" {
+		fmt.Fprintf(e.stderrOut, "credential_exec (%s): %s\n", e.cfg.Command, stderrText)
+	}
 
 	if ctx.Err() == context.DeadlineExceeded {
-		return "", exitcode.NewAuth(fmt.Errorf("credential_exec command %q timed out after %s%s", e.cfg.Command, timeout, stderrSuffix(e.stderr)))
+		return "", exitcode.NewAuth(fmt.Errorf("credential_exec command %q timed out after %s%s", e.cfg.Command, timeout, stderrSuffix(stderrText)))
 	}
 	if runErr != nil {
 		// exec.Cmd.Run returns an *exec.Error (not *exec.ExitError) when
@@ -186,15 +253,32 @@ func (e *execAuthenticator) run() (string, error) {
 		// classification correct across platforms.
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
-			return "", exitcode.NewAuth(fmt.Errorf("credential_exec command %q failed: %s%s", e.cfg.Command, exitErr, stderrSuffix(e.stderr)))
+			return "", exitcode.NewAuth(fmt.Errorf("credential_exec command %q failed: %s%s", e.cfg.Command, exitErr, stderrSuffix(stderrText)))
 		}
 		return "", exitcode.NewError(fmt.Errorf("credential_exec command %q could not be run: %w", e.cfg.Command, runErr))
 	}
 
 	if token == "" {
-		return "", exitcode.NewAuth(fmt.Errorf("credential_exec command %q produced no output%s", e.cfg.Command, stderrSuffix(e.stderr)))
+		return "", exitcode.NewAuth(fmt.Errorf("credential_exec command %q produced no output%s", e.cfg.Command, stderrSuffix(stderrText)))
+	}
+	if err := validateToken(token); err != nil {
+		return "", err
 	}
 	return token, nil
+}
+
+// validateToken rejects a token containing a control character. This is
+// the least-trusted input on the whole path — an external command's stdout
+// — and an embedded CR or LF would otherwise fail opaquely deep inside
+// net/http's header writer (or, worse, attempt a header/response split)
+// instead of being reported as the credential problem it is.
+func validateToken(token string) error {
+	for _, r := range token {
+		if r < 0x20 || r == 0x7f {
+			return exitcode.NewAuth(fmt.Errorf("credential_exec command produced a token containing a control character, which cannot be used in an HTTP header"))
+		}
+	}
+	return nil
 }
 
 func stderrSuffix(stderr string) string {
@@ -212,23 +296,48 @@ func envPairs(env map[string]string) []string {
 	return pairs
 }
 
+// secretEnvVars are the exact keys stripped from the inherited environment
+// before a credential_exec command runs (spec §4.7). ATL_STORE_PASSPHRASE
+// unlocks the encrypted file store (spec §2.5); ATL_TOKEN and the
+// per-product ATL_*_TOKEN variables are bare credentials. None of them are
+// credential_exec's business — it is the mechanism for cases where those
+// don't apply at all.
+var secretEnvVars = map[string]bool{
+	"ATL_TOKEN":            true,
+	"ATL_STORE_PASSPHRASE": true,
+}
+
+// sanitizeInheritedEnv returns os.Environ() with every atl-secret variable
+// removed: the exact names in secretEnvVars, plus any ATL_*_TOKEN
+// (ATL_JIRA_TOKEN, ATL_CONFLUENCE_TOKEN, ATL_BITBUCKET_TOKEN, and any
+// future product added the same way).
+func sanitizeInheritedEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		if secretEnvVars[key] {
+			continue
+		}
+		if strings.HasPrefix(key, "ATL_") && strings.HasSuffix(key, "_TOKEN") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 // checkConfigPermissions refuses to proceed if the config file backing
-// credential_exec is writable by anyone other than its owner (spec §4.3,
-// §4.7): credential_exec is a code-execution path, and whoever can write
-// that file could otherwise point it at a command that runs as the
-// invoking user. An empty path skips the check — it means the caller has
-// no config file to check against (e.g. a unit test exercising the
-// authenticator directly).
+// credential_exec — or its containing directory — is unsafe to trust (spec
+// §4.3, §4.7): credential_exec is a code-execution path, and whoever can
+// write either could point it at a command that runs as the invoking user.
+// The platform-specific half of the check (checkPathPermissions) lives in
+// exec_perm_unix.go / exec_perm_windows.go. An empty path skips the check
+// entirely — it means the caller has no config file to check against (e.g.
+// a unit test exercising the authenticator directly).
 func checkConfigPermissions(path string) error {
 	if path == "" {
 		return nil
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return exitcode.NewError(fmt.Errorf("checking permissions of %s before running credential_exec: %w", path, err))
-	}
-	if perm := info.Mode().Perm(); perm&0o022 != 0 {
-		return exitcode.NewError(fmt.Errorf("refusing to run credential_exec: %s is group- or world-writable (mode %o); credential_exec runs an arbitrary command, and whoever can write that file could choose one that runs as you", path, perm))
-	}
-	return nil
+	return checkPathPermissions(path)
 }

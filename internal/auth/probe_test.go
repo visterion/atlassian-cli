@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -136,3 +138,42 @@ type oauthStub struct{}
 
 func (oauthStub) Apply(*http.Request) error { return nil }
 func (oauthStub) Kind() string              { return "atlassian-oauth" }
+
+// TestProbeAcceptsExecSourcedAPIToken is C-1's regression test, against the
+// real Probe (not a substitute): a credential_exec-sourced api-token
+// context — the spec's own §4.2 flagship example, a hand-written Vault
+// config with no recorded token_base — must reach the probe exactly like a
+// store-backed api-token credential does. Before Kind()/Source() were
+// split, an exec authenticator's Kind() always returned "exec", and Probe
+// rejected it outright ("probe only applies to api-token credentials, got
+// \"exec\""), so this exact context could never complete a single request.
+func TestProbeAcceptsExecSourcedAPIToken(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "cred.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'vault-token'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.yml")
+	if err := os.WriteFile(cfgPath, []byte("version: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// BaseURL always prepends "https://" for the site candidate, so the
+	// fake server must speak TLS with a certificate srv.Client() trusts —
+	// same reasoning as TestProbeRejectsNonAPITokenAuthenticator.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "https://")
+
+	execAuth := NewExec(ExecConfig{Command: script}, ExecBasic, "api-token", "me@example.com", cfgPath, nil)
+
+	kind, err := Probe(context.Background(), srv.Client(), product.Jira, host, "cid", execAuth)
+	if err != nil {
+		t.Fatalf("Probe rejected an exec-sourced api-token credential: %v", err)
+	}
+	if kind != product.KindClassicToken {
+		t.Fatalf("kind = %q, want classic-token (the site candidate answered 200 first)", kind)
+	}
+}

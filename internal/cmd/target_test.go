@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -390,8 +391,12 @@ func TestAuthenticatorFor_APITokenWithCredentialExec_IsReachableAsBasic(t *testi
 	if err != nil {
 		t.Fatalf("authenticatorFor: %v", err)
 	}
-	if got := a.Kind(); got != "exec" {
-		t.Fatalf("Kind() = %q, want %q", got, "exec")
+	// Kind() reports the configured credential_kind, not "exec" — see C-1:
+	// auth.Probe dispatches on Kind() to decide whether a credential is
+	// probeable, and TestResolveTarget_APITokenWithCredentialExec_NoTokenBase_ReachesProbe
+	// below is the end-to-end regression test for the failure this caused.
+	if got := a.Kind(); got != "api-token" {
+		t.Fatalf("Kind() = %q, want %q", got, "api-token")
 	}
 	req, err := http.NewRequest(http.MethodGet, "https://example.com/x", nil)
 	if err != nil {
@@ -403,6 +408,40 @@ func TestAuthenticatorFor_APITokenWithCredentialExec_IsReachableAsBasic(t *testi
 	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("me@example.com:exec-token"))
 	if got := req.Header.Get("Authorization"); got != want {
 		t.Fatalf("Authorization = %q, want %q", got, want)
+	}
+}
+
+// TestAuthenticatorFor_APITokenWithCredentialExec_NoEmailIsExit4 is I-3's
+// regression test: the exec arm used to return before the store-backed
+// arm's ctx.Email == "" check ever ran, so a context with credential_exec
+// but no email built an authenticator that would have sent
+// "Basic base64(\":token\")" — a request failing opaquely at the server —
+// instead of atl saying what configuration is missing.
+func TestAuthenticatorFor_APITokenWithCredentialExec_NoEmailIsExit4(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "cred.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'exec-token'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, "version: 1\ncontexts: {}\n")
+
+	ctx := &config.Context{
+		Site:           "acme.atlassian.net",
+		CredentialExec: &config.ExecSpec{Command: script},
+		Products: map[string]*config.Product{
+			"jira": {CredentialKind: "api-token"},
+		},
+	}
+
+	_, err := authenticatorFor(flagCmd(t, ""), "acme", ctx, product.Jira)
+	if err == nil {
+		t.Fatal("authenticatorFor succeeded without an email, want an error naming what's missing")
+	}
+	if code := exitcode.From(err); code != exitcode.Auth {
+		t.Fatalf("exit %d, want %d (Auth)", code, exitcode.Auth)
+	}
+	if !strings.Contains(err.Error(), "email") {
+		t.Fatalf("message must name the missing email, got %q", err.Error())
 	}
 }
 
@@ -439,8 +478,8 @@ func TestAuthenticatorFor_OAuthWithCredentialExec_UsesBearer_NoTokenEndpointCall
 	if err != nil {
 		t.Fatalf("authenticatorFor: %v", err)
 	}
-	if got := a.Kind(); got != "exec" {
-		t.Fatalf("Kind() = %q, want %q", got, "exec")
+	if got := a.Kind(); got != "atlassian-oauth" {
+		t.Fatalf("Kind() = %q, want %q", got, "atlassian-oauth")
 	}
 	req, err := http.NewRequest(http.MethodGet, "https://example.com/x", nil)
 	if err != nil {
@@ -454,6 +493,121 @@ func TestAuthenticatorFor_OAuthWithCredentialExec_UsesBearer_NoTokenEndpointCall
 	}
 	if n := tokenEndpointCalls.Load(); n != 0 {
 		t.Fatalf("token endpoint was called %d times, want 0: an exec-sourced OAuth credential must never rotate or refresh", n)
+	}
+}
+
+// TestResolveTarget_APITokenWithCredentialExec_WithTokenBase_Succeeds is
+// C-1's resolveTarget-level regression test for the case where token_base
+// was already recorded (e.g. by a previous `atl login`): baseKind returns
+// straight from the switch on TokenBase and never reaches the probe, so
+// this exercises the api-token+credential_exec path end to end without
+// needing a fake probe at all.
+func TestResolveTarget_APITokenWithCredentialExec_WithTokenBase_Succeeds(t *testing.T) {
+	scriptDir := t.TempDir()
+	script := filepath.Join(scriptDir, "cred.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'vault-token'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	writeConfig(t, fmt.Sprintf(`version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    credential_exec:
+      command: %s
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+`, script))
+	t.Setenv("ATL_CONTEXT", "")
+
+	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err != nil {
+		t.Fatalf("resolveTarget: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Auth.Apply(req); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("me@example.com:vault-token"))
+	if got := req.Header.Get("Authorization"); got != want {
+		t.Fatalf("Authorization = %q, want %q", got, want)
+	}
+}
+
+// TestResolveTarget_APITokenWithCredentialExec_NoTokenBase_ReachesProbe is
+// C-1's other resolveTarget-level regression test: the spec's own §4.2
+// flagship example is a *hand-written* Vault config, which by construction
+// has no recorded token_base (nothing ever ran `atl login` to record the
+// probe's answer). That must still reach the probe, exactly like a
+// store-backed api-token context with no token_base does — before Kind()
+// and Source() were split, the exec authenticator's Kind() always returned
+// "exec", and auth.Probe rejected it outright, so this exact context could
+// never complete a single request. probeCredentialKind is substituted
+// (the same seam TestResolveTargetMissingTokenBaseAsksTheProbeNotTheSite
+// uses) so this test does not need real TLS to exercise the real
+// auth.Probe — that is what TestProbeAcceptsExecSourcedAPIToken in
+// probe_test.go does — but the substitute reasserts the exact contract
+// auth.Probe enforces (Kind() must be "api-token"), so a regression here
+// is still caught here, at the point where resolveTarget's own plumbing
+// decides what reaches the probe.
+func TestResolveTarget_APITokenWithCredentialExec_NoTokenBase_ReachesProbe(t *testing.T) {
+	scriptDir := t.TempDir()
+	script := filepath.Join(scriptDir, "cred.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'vault-token'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	writeConfig(t, fmt.Sprintf(`version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    credential_exec:
+      command: %s
+    products:
+      jira:
+        credential_kind: api-token
+`, script))
+	t.Setenv("ATL_CONTEXT", "")
+
+	called := 0
+	prev := probeCredentialKind
+	probeCredentialKind = func(_ context.Context, _ *http.Client, p product.Product, site, cloudID string, a auth.Authenticator) (product.CredentialKind, error) {
+		called++
+		if got := a.Kind(); got != "api-token" {
+			t.Errorf("probe received an authenticator with Kind() = %q, want %q — this is exactly the bug that made the spec's Vault example unable to complete a request", got, "api-token")
+		}
+		return product.KindClassicToken, nil
+	}
+	t.Cleanup(func() { probeCredentialKind = prev })
+
+	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err != nil {
+		t.Fatalf("resolveTarget: %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("probe called %d times, want 1", called)
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Auth.Apply(req); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("me@example.com:vault-token"))
+	if got := req.Header.Get("Authorization"); got != want {
+		t.Fatalf("Authorization = %q, want %q", got, want)
 	}
 }
 
