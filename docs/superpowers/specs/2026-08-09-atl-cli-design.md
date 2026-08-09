@@ -1,7 +1,7 @@
 # `atl` — Unified CLI für Atlassian Cloud (Jira, Confluence, Bitbucket)
 
 **Datum:** 2026-08-09
-**Status:** Design / Spec, Runde 3 (nach zwei adversarischen Review-Runden)
+**Status:** Design / Spec, Runde 4 (nach drei adversarischen Review-Runden)
 **Sprache:** Code und Kommentare Englisch; dieses Dokument Deutsch
 
 ---
@@ -98,11 +98,17 @@ tatsächlich erhalten bleiben muss, ist **nicht** bewiesen — der frühere „B
 
 ### 2.3 Pagination — drei unterschiedliche Schemata
 
-| API | Mechanik | Belegter Fallstrick |
-|---|---|---|
-| **Jira** | Cursor über `nextPageToken`. `GET/POST /rest/api/3/search` ist **entfernt** (`410 Gone`); nur `/rest/api/3/search/jql`. Kein `total`; Zählung über `POST /rest/api/3/search/approximate-count`. | Beim **POST**-Suchpfad steht der Cursor im **Request-Body**, nicht in der URL. `nextPageToken` kann sich wiederholen → **Endlosschleife**: <https://community.atlassian.com/forums/Jira-questions/JIRA-Search-pagination-with-nextPageToken-doesn-t-updated-on-2nd/qaq-p/3101873> |
-| **Confluence v2** | Cursor im **`Link`-Header** (`rel="next"`) **und** im Body unter `_links.next`. Beide sind **wurzelabsolute** Verweise wie `/wiki/api/v2/pages?limit=5&cursor=…`. | Muss per Konkatenation an die Base gehängt werden, **nicht** per RFC-3986-Auflösung (§2.2). Wörtlich: „This relative URL will also be available under the `_links.next` property of paginated responses." <https://developer.atlassian.com/cloud/confluence/rest/v2/intro/> |
-| **Bitbucket** | Body-Felder `values`, `next` (**absolute** URL), `page`, `pagelen`, `size`. | `next` ist eine vollständige URL → Host muss gegen die Allowlist geprüft werden. |
+**Die Paginierung hängt am Response-Shape, nicht am Produkt.** Jira allein benutzt drei
+verschiedene Formen — wer nur `nextPageToken` implementiert, kürzt bei den übrigen
+Endpoints still auf eine Seite.
+
+| Shape | Vorkommen | Mechanik | Belegter Fallstrick |
+|---|---|---|---|
+| **Jira-Cursor** | `/rest/api/3/search/jql` | `nextPageToken`. `GET/POST /rest/api/3/search` ist **entfernt** (`410 Gone`). Kein `total`; Zählung über `POST /rest/api/3/search/approximate-count`. Items im Feld **`issues`** | Beim **POST**-Suchpfad steht der Cursor im **Request-Body**, nicht in der URL. `nextPageToken` kann sich wiederholen → **Endlosschleife**: <https://community.atlassian.com/forums/Jira-questions/JIRA-Search-pagination-with-nextPageToken-doesn-t-updated-on-2nd/qaq-p/3101873> |
+| **Jira-Offset (`PageBean`)** | `/rest/api/3/project/search`, `/rest/api/3/users/search` u. v. m. | `startAt` / `maxResults` / `total` / `isLast` / `nextPage`. Items im Feld **`values`** | Belegt aus <https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json>: `PageBeanProject → ['isLast','maxResults','nextPage','self','startAt','total','values']`, **nicht** deprecated |
+| **Jira-Offset ohne `isLast`** | `/rest/api/3/issue/{key}/comment` | `startAt` / `maxResults` / `total`, **kein** Cursor, **kein** `isLast`. Items im Feld **`comments`** | Belegt: `PageOfComments → ['comments','maxResults','startAt','total']`. Ende erst über `startAt + len(items) >= total` erkennbar |
+| **Confluence v2** | alle v2-Endpoints | Cursor im **`Link`-Header** (`rel="next"`) **und** im Body unter `_links.next`. Beide **wurzelabsolut** wie `/wiki/api/v2/pages?limit=5&cursor=…`. Items im Feld **`results`** | Muss per Konkatenation an die Base gehängt werden, **nicht** per RFC-3986-Auflösung (§2.2). Wörtlich: „This relative URL will also be available under the `_links.next` property of paginated responses." <https://developer.atlassian.com/cloud/confluence/rest/v2/intro/> |
+| **Bitbucket** | alle 2.0-Endpoints | `next` (**absolute** URL), `page`, `pagelen`, `size`. Items im Feld **`values`** | `next` ist eine vollständige URL → Host muss gegen die Allowlist geprüft werden |
 
 **Verifikationskommando Bitbucket (live geprüft am 2026-08-09):**
 
@@ -150,10 +156,10 @@ Budget frisst.
 ### 3.1 Command-Oberfläche
 
 ```
-atl auth   login | logout | status | switch | refresh | whoami   # KEIN `atl auth token`
+atl auth   login | logout | status | refresh | whoami            # KEIN `atl auth token`
 atl api    jira | confluence | bitbucket  <path>                 # Herzstück
-atl config get | set | list
-atl context list | use | show | refresh-cloudid
+atl config get | set | unset | list
+atl context list | use | show | create | delete | rename | refresh-cloudid
 atl completion  bash | zsh | fish | powershell
 atl version
 
@@ -165,6 +171,10 @@ atl bitbucket  repo list  | pr list | pr view
 `atl login`, `atl logout`, `atl whoami` sind Top-Level-Aliase auf die
 `atl auth …`-Varianten (oc-Gewohnheit), ohne die gh-Struktur aufzugeben.
 
+**Kontextwechsel heißt `atl context use`, nicht `atl auth switch`.** Ein zweiter Name für
+dieselbe Operation war ein Überbleibsel aus der gh-Anlehnung und ist gestrichen — `gh auth
+switch` wechselt dort den *Account*, was bei uns der Kontext ist.
+
 **Vollständige Liste der nicht-generischen Flags** (damit nichts pro Task neu erfunden
 wird):
 
@@ -173,6 +183,8 @@ wird):
 | `--renew` | `atl login` | Übernimmt Site, E-Mail, Client-ID, Scopes aus dem Kontext |
 | `--token-stdin` | `atl login` | Token von stdin lesen — der empfohlene nicht-interaktive Weg |
 | `--insecure-storage` | `atl login` | Klartext-Fallback, nur explizit |
+| `--cloud-id` | `atl login`, `atl context create` | Manuelle cloudId, wenn die automatische Ermittlung scheitert (§4.2) |
+| `--purge` | `atl logout` | Entfernt zusätzlich die Kontextzeile aus der Config |
 | `--max-pages N` | `atl api` | Seitenlimit für `--paginate`, Default 100 |
 | `--context` | global | Kontextwahl |
 
@@ -210,17 +222,23 @@ ein explizites Feld-Set.
 - **Pipe/kein TTY:** JSON, keine Farben, keine Fortschrittsanzeigen.
 - `--json` erzwingt JSON auch am TTY; `--jq`/`--template` transformieren.
 - **Warnungen und Diagnostik gehen immer auf stderr**, damit stdout maschinenlesbar bleibt.
-- **Vor jeder schreibenden Operation** — auch bei `atl api -X POST|PUT|PATCH|DELETE` —
-  schreibt `atl` eine Zeile auf stderr, die Kontext und Ziel-Site nennt
-  (`→ context "prod-b" · site acme.atlassian.net`). Gegenmaßnahme gegen den
-  Falsche-Site-Unfall (§4.2).
+- **Vor jeder schreibenden Operation** schreibt `atl` eine Zeile auf stderr, die Kontext
+  und Ziel-Site nennt (`→ context "prod-b" · site acme.atlassian.net`). Gegenmaßnahme
+  gegen den Falsche-Site-Unfall (§4.2).
+
+  Diese Warnung hängt an der **effektiven** HTTP-Methode, nicht am `-X`-Flag. Grund:
+  `gh` schaltet beim Anhängen von Parametern implizit auf POST um — wörtlich „Adding
+  parameters via `-F/--field` automatically switches the request method to POST"
+  (<https://cli.github.com/manual/gh_api>). `atl api jira /rest/api/3/issue -F fields=…`
+  ist also ein POST **ohne** `-X`, und genau dieser Aufruf darf die Warnung nicht
+  verpassen.
 
 ### 3.4 Exit-Codes (an `gh` ausgerichtet)
 
 | Code | Bedeutung |
 |---|---|
 | 0 | Erfolg |
-| 1 | Allgemeiner Fehler: Usage-Fehler, HTTP 4xx/5xx nach Normalisierung, Lock-Timeout, Loop-Guard |
+| 1 | Allgemeiner Fehler: Usage-Fehler, HTTP 4xx/5xx nach Normalisierung, Lock-Timeout, Loop-Guard, unlesbare/zu neue Config, Default-Seitenlimit erreicht |
 | 2 | **Abbruch durch den Nutzer** (Ctrl-C, abgebrochener Browser-Flow, verneinter Prompt) |
 | 4 | Authentifizierung: fehlend, ungültig oder abgelaufen |
 
@@ -252,10 +270,16 @@ nach erfolgreichem Body-Parsing — sonst verschluckt die leere Bitbucket-401-An
   - *API-Token:* `atl login` **fragt die gewählte Gültigkeit ab** (1–365 Tage) und legt
     das errechnete Datum als *selbstberichtet* im Kontext ab. Warnung ab 14 Tagen vorher.
     Ohne Angabe gibt es keine Warnung — lieber keine als eine erfundene.
-  - *Atlassian 3LO:* es existiert **kein Ablaufdatum**, nur ein gleitendes Fenster. Der
-    Kontext speichert den Zeitpunkt des letzten **Refresh-Token-Tauschs**; gewarnt wird,
-    wenn dieser älter als 76 Tage ist (90 minus 14). Weil ein Tausch nur bei abgelaufenem
-    Access-Token stattfindet (§4.4), ist dieser Zeitstempel aussagekräftig.
+  - *Atlassian 3LO:* es existiert **kein Ablaufdatum**, nur ein gleitendes Fenster, und
+    eine zuverlässige Warnung ist strukturell unmöglich: Das Fenster läuft nur, solange
+    `atl` **nicht** benutzt wird — aber warnen kann `atl` nur bei einer Benutzung, und
+    dieselbe Benutzung setzt den Zähler zurück. Wer nach 76 Tagen etwas tut, braucht die
+    Warnung nicht; wer 90 Tage pausiert, sieht sie nie.
+    Deshalb: Der Kontext speichert den Zeitpunkt des letzten Refresh-Token-Tauschs, und
+    `atl auth status` zeigt ihn samt errechnetem Verfallsdatum immer an. Zusätzlich
+    erscheint ab Tag 60 bei jedem Aufruf ein stderr-Hinweis — sein Zweck ist Gewöhnung,
+    nicht ein Schwellwert. Als Sicherheitsnetz wird der Verlust des Grants sauber
+    behandelt (Exit 4 mit Re-Login-Anleitung), statt ihn verhindern zu wollen.
   - *Bitbucket-OAuth:* Access-Token 2 h, Refresh im Hintergrund; keine Nutzerwarnung.
 - `atl login --renew` übernimmt alles aus dem bestehenden Kontext; es bleibt nur der
   Browser-Klick bzw. das Einfügen des neuen Tokens.
@@ -299,23 +323,43 @@ Convenience-Commands rufen `internal/api` auf und implementieren nichts parallel
 Eine Config-Datei (`%APPDATA%\atl\config.yml` bzw. `~/.config/atl/config.yml`) mit
 mehreren benannten Kontexten. Ein Kontext enthält:
 
-- Name
-- Site-Host (`acme.atlassian.net` oder Custom Domain) und gecachte `cloudId`
-- **Bitbucket-Workspace** — eigenes Feld, weil `accessible-resources` keine
-  Bitbucket-Workspaces liefert (§2.1) und Bitbucket kein cloudId-Konzept hat
-- Credential-Art je Produkt (ein Kontext darf Jira per 3LO und Bitbucket per API-Token
-  bedienen)
-- `access_token_expires_at` je Produkt (§4.4)
-- optional selbstberichtetes Token-Ablaufdatum, Zeitpunkt des letzten Refresh-Tauschs
-- optional `credential-exec`
+| Feld | Zweck |
+|---|---|
+| `version: 1` | **Pflicht.** Schema-Version, siehe unten |
+| `name` | Kontextname, beschränkt auf `[A-Za-z0-9_-]` — er ist Bestandteil der Keyring-Schlüssel (§4.4) und darf dort nicht mit dem `:`-Trenner kollidieren |
+| `site` | Site-Host (`acme.atlassian.net` oder Custom Domain). **Optional** — ein reiner Bitbucket-Kontext hat keinen |
+| `cloud_id` | gecacht, siehe unten |
+| `bitbucket_workspace` | eigenes Feld, weil `accessible-resources` keine Bitbucket-Workspaces liefert (§2.1) und Bitbucket kein cloudId-Konzept hat |
+| `email` | Basic-Auth-Benutzer für API-Token (§4.3) |
+| `products.{jira,confluence,bitbucket}.credential_kind` | Credential-Art **je Produkt** — ein Kontext darf Jira per 3LO und Bitbucket per API-Token bedienen |
+| `products.*.oauth.client_id`, `products.*.oauth.scopes` | für `--renew` und den Refresh-Pfad |
+| `products.*.access_token_expires_at` | Cache-Steuerung (§4.4) |
+| `products.*.token_expires_at` | selbstberichtetes API-Token-Ablaufdatum |
+| `products.*.last_rotation_at` | Zeitpunkt des letzten Refresh-Tauschs |
+| `credential_exec` | optional, siehe §4.7 |
 
-**Niemals das Secret selbst.**
+**Niemals ein Secret** — weder Token noch `client_secret` (der liegt im Keyring, §4.4).
 
-**cloudId-Beschaffung.** Bei Token-Auth über `GET {site}/_edge/tenant_info` — das
-funktioniert **ohne Credentials** (§2.1) und ist damit auch beim allerersten `atl login`
-verfügbar, bevor irgendein Probe laufen kann. Bei 3LO zusätzlich über
-`accessible-resources`, das auch die Site-Auswahl speist. `atl context refresh-cloudid`
-löst neu auf; §6 verweist bei Gateway-404 genau auf dieses Kommando.
+**Dateihandhabung.** `config.yml` bekommt `0600` bzw. Owner-only-ACL — nicht wegen der
+Secrets, sondern weil `credential_exec` ein Codeausführungspfad ist (§4.7). Geschrieben
+wird **atomar** (temp + rename) unter demselben Lock wie §4.6. Beim Zurückschreiben
+werden **unbekannte Schlüssel erhalten**, damit ein älteres `atl` die Felder eines
+neueren nicht wegwirft. Eine höhere `version` als die eigene führt zum Abbruch mit
+Meldung (Exit 1), nicht zu einer Rate-Migration. Eine nicht parsbare Config ergibt Exit 1
+mit Pfadangabe, niemals einen Panic.
+
+**cloudId-Beschaffung — mit Fehlerzweig, nicht als Selbstverständlichkeit.** Bei
+Token-Auth über `GET {site}/_edge/tenant_info`; das funktioniert ohne Credentials (§2.1)
+und ist damit schon beim allerersten `atl login` verfügbar. Der Endpoint ist aber nur an
+**einem** Host verifiziert (V-8), und benachbarte Atlassian-Hosts antworten darauf mit
+404 oder mit einem 302 auf `id.atlassian.com`.
+
+Deshalb gilt: Antwortet `tenant_info` nicht mit `200` und `application/json`, ist das ein
+**eigener Fehlerfall mit eigener Meldung** — kein Auth-Fehler und keine Weiterleitung, der
+gefolgt wird. Die Meldung nennt `--cloud-id` als manuellen Ausweg. Bei 3LO ist
+`accessible-resources` der Zweitweg, der zugleich die Site-Auswahl speist.
+`atl context refresh-cloudid` löst neu auf; §6 verweist bei Gateway-404 auf dieses
+Kommando.
 
 **Bindung von Credential an Site.** Kontext: `--context` > `ATL_CONTEXT` >
 `current-context`. Für Credentials zusätzlich `ATL_TOKEN` / `ATL_JIRA_TOKEN` etc.
@@ -346,29 +390,46 @@ Vier Implementierungen: **APIToken** (Basic, `email:token`), **AtlassianOAuth**
 konfiguriertes Kommando aus und liest den Token von dessen stdout — Anschlusspunkt für
 Vault, TPM oder einen späteren Broker).
 
-**Credential-Art-Erkennung (klassisch vs. scoped).** Die cloudId liegt dank
-`_edge/tenant_info` bereits vor, also sind beide Kandidaten-Basen konstruierbar.
-`GET /rest/api/3/myself` wird gegen beide versucht; die erste **2xx**-Antwort gewinnt und
-wird im Kontext vermerkt.
+**Credential-Art-Erkennung (klassisch vs. scoped) — nur für Jira und Confluence.**
+Bitbucket ist ausgenommen: Dort ist die Base für beide Token-Arten dieselbe
+(`api.bitbucket.org`, §2.2), die Unterscheidung also gegenstandslos. Ein reiner
+Bitbucket-Kontext ohne Site-Host darf deshalb **niemals** in diesen Probe laufen — sonst
+scheitert `atl login` mit Exit 4 bei einem völlig gültigen Bitbucket-Token.
+
+Das Ergebnis wird **pro Produkt** gespeichert (§4.2), nicht pro Kontext.
+
+Die cloudId liegt dank `_edge/tenant_info` bzw. `--cloud-id` vor, also sind beide
+Kandidaten-Basen konstruierbar. `GET /rest/api/3/myself` wird gegen beide versucht; die
+erste **2xx**-Antwort gewinnt.
 
 - Beide Basen antworten nicht-2xx → **Auth-Fehler, Exit 4**. Es wird *nichts*
   klassifiziert und *nichts* persistiert. Sonst würde ein vertipptes E-Mail-Feld
   dauerhaft als „scoped" eingefroren und jeder Folgeaufruf liefe in den Gateway-404.
-- 403 ist ein eigener Ausgang: erreichbar, aber Scopes fehlen — mit einer Meldung, die
-  das sagt, nicht mit einer Klassifikation.
+- 403 ist ein eigener Ausgang: erreichbar, aber Scopes fehlen — **Exit 4**, jedoch mit
+  einer Meldung, die von „Credential ungültig" klar unterscheidbar ist, und ohne
+  Klassifikation.
 - Die Klassifikation wird bei der nächsten Auth-Störung **neu bewertet**, nicht auf
   Lebenszeit festgeschrieben.
 
 ### 4.4 Credential-Speicherung und Access-Token-Cache
 
-Im Keyring liegen **zwei getrennte Einträge pro Kontext und Produkt**:
+Im Keyring liegen **drei getrennte Einträge pro Kontext und Produkt**:
 
 | Eintrag | Inhalt | Lebensdauer |
 |---|---|---|
 | `atl:{context}:{product}:refresh` | Refresh-Token bzw. API-Token, nackt | bis zur Rotation |
 | `atl:{context}:{product}:access` | Access-Token, nackt | bis `access_token_expires_at` |
+| `atl:{context}:{product}:client-secret` | OAuth-Client-Secret (3LO bzw. Bitbucket-Consumer), nackt | bis zum Widerruf |
 
-Der zugehörige Ablaufzeitpunkt steht in der Config, nicht im Blob (§2.5).
+Der dritte Eintrag ist nicht optional: Der Token-Exchange verlangt `client_secret`
+zwingend (§2.1), also braucht **jeder** Refresh nach Ablauf des Access-Tokens Zugriff
+darauf. Läge es nur im Speicher des Login-Prozesses, wäre jeder nicht-interaktive Aufruf
+nach einer Stunde tot. Die Client-**ID** ist kein Geheimnis und steht in der Config.
+
+Der Kontextname wird auf `[A-Za-z0-9_-]` beschränkt (§4.2), damit der `:`-Trenner der
+Schlüssel eindeutig bleibt. Zugehörige Ablaufzeitpunkte stehen in der Config, nicht im
+Blob (§2.5) — und die V-1-Messung muss **alle drei** Einträge gegen das 2560-Byte-Limit
+prüfen.
 
 **Das Access-Token wird wiederverwendet, bis es abgelaufen ist** (abzüglich 60 Sekunden
 Skew). Nur dann wird der Rotationspfad aus §4.6 betreten. Ohne diesen Cache müsste jeder
@@ -393,6 +454,28 @@ und schickt in einem Fall bei Keychain-Fehlern sogar unauthentifizierte Requests
 **Fallback-Datei** nur mit Passphrase-Ableitung (Argon2id → AES-256-GCM). Dateirechte
 `0600` (Linux) bzw. Owner-only-ACL (Windows).
 
+### 4.4b Lebenszyklus: erster Start, Logout, Kontext löschen
+
+**Erster Start ohne Config.** Jedes Kommando außer `login`, `version`, `completion` und
+`--help` bricht mit Exit 4 und einem Satz ab, der `atl login` nennt. `atl login` legt die
+Config an und erzeugt einen Kontext, dessen Name aus dem Site-Host abgeleitet wird
+(`acme.atlassian.net` → `acme`), per `--context` überschreibbar; er wird zugleich
+`current-context`.
+
+**`atl logout`** löscht **alle drei** Keyring-Einträge des Kontexts für alle Produkte —
+ausdrücklich auch das gecachte Access-Token. Täte es das nicht, bliebe der Nutzer nach
+dem „Logout" bis zu zwei Stunden weiter angemeldet, weil §4.4 das Access-Token bis
+`access_token_expires_at` verwendet. Die Kontextzeile in der Config bleibt erhalten,
+damit `atl login --renew` weiter funktioniert; `--purge` entfernt sie mit.
+
+**Nicht-Ziel, explizit benannt:** `atl logout` widerruft den OAuth-Grant bei Atlassian
+bzw. Bitbucket **nicht**. Das geht nur in der jeweiligen Weboberfläche, und die Meldung
+sagt das mit URL.
+
+**`atl context delete`** räumt die Keyring-Einträge mit ab. Wer stattdessen eine
+Kontextzeile von Hand aus der YAML entfernt, hinterlässt verwaiste Einträge; `atl auth
+status` weist auf gefundene Waisen hin und `atl context delete --orphans` entfernt sie.
+
 ### 4.5 Transport-Härtung
 
 - TLS-Minimum 1.2; kein Schalter, der die Zertifikatsprüfung abschaltet.
@@ -408,6 +491,9 @@ und schickt in einem Fall bei Keychain-Fehlern sogar unauthentifizierte Requests
      Hier gilt die feste Allowlist: `api.atlassian.com`, `auth.atlassian.com`,
      `api.bitbucket.org`, `bitbucket.org`, der konfigurierte Site-Host, sowie Hosts, die
      auf `.atlassian.net` enden und **genau ein** zusätzliches Label tragen.
+     `id.atlassian.com` steht bewusst **nicht** darauf: Ein Redirect dorthin bedeutet
+     „nicht angemeldet, hier ist die Login-Seite" und wird als Auth-Fehler behandelt,
+     nicht verfolgt (§4.2, `tenant_info`).
 - **Matching-Algorithmus:** Hostname lowercase-normalisiert und IDNA-kodiert, danach
   exakte Gleichheit oder die genannte Suffixregel. `evil.atlassian.net.attacker.com` und
   `a.b.atlassian.net` fallen durch.
@@ -478,14 +564,22 @@ type Paginator interface {
 }
 ```
 
-- **Jira:** liest `nextPageToken`; bei POST `/rest/api/3/search/jql` wird der Cursor in
-  den **Body** der Folgeanfrage geschrieben, Methode und URL bleiben gleich.
-- **Confluence:** parst den `Link`-Header auf `rel="next"`, fällt auf `_links.next` im
-  Body zurück. Der Verweis ist wurzelabsolut und wird **per Konkatenation**
-  `base + ref` an die Base gehängt — ausdrücklich **nicht** über
-  `url.URL.ResolveReference`, das unter `…/ex/confluence/{cloudId}` das Präfix
-  verschlucken würde (§2.2).
-- **Bitbucket:** nimmt `next` (absolut) aus dem Body, prüft den Host gegen die Allowlist.
+**Vier Adapter, ausgewählt am Response-Shape** (§2.3), nicht am Produkt:
+
+| Adapter | Erkennung | Nächste Seite | Items aus |
+|---|---|---|---|
+| Jira-Cursor | Feld `nextPageToken` vorhanden | bei POST `/search/jql` Cursor in den **Body**, Methode und URL bleiben gleich | `issues` |
+| Jira-Offset | `startAt` + `maxResults` + `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true` bzw. — wenn `isLast` fehlt — bei `startAt + len(items) >= total` | `values` bzw. `comments` |
+| Confluence | `Link`-Header `rel="next"` oder `_links.next` | wurzelabsoluter Verweis, **per Konkatenation** `base + ref` — ausdrücklich **nicht** `url.URL.ResolveReference`, das unter `…/ex/confluence/{cloudId}` das Präfix verschlucken würde (§2.2) | `results` |
+| Bitbucket | Feld `next` (absolute URL) | URL direkt, Host gegen Allowlist | `values` |
+
+**Unbekanntes Shape bricht laut ab.** Enthält eine Antwort weder ein bekanntes Cursor-
+noch ein Offset-Feld, endet `--paginate` mit einer Fehlermeldung — nicht sauber mit
+Exit 0. Sonst sähe eine stille Kürzung auf Seite 1 exakt wie ein vollständiges Ergebnis
+aus, und das ist derselbe Fehler, den das Seitenlimit unten ausdrücklich vermeidet.
+
+**Das Items-Feld ist Teil des Adapters**, nicht geraten: Ein fehlendes erwartetes Feld ist
+ein Fehler, keine leere Ernte.
 
 Die Allowlist-Prüfung erfolgt **nach** der Auflösung, auf der fertigen absoluten URL.
 
@@ -496,7 +590,9 @@ Die Allowlist-Prüfung erfolgt **nach** der Auflösung, auf der fertigen absolut
 | Leere Seite **ohne** Folge-Cursor | Sauberes Ende, **Exit 0** |
 | Leere Seite **mit** bereits gesehenem Folge-Cursor | Loop-Guard |
 | Cursor identisch zu einem bereits gesehenen | Loop-Guard (dokumentierter Jira-Bug) |
-| Seitenlimit `--max-pages` erreicht | Abbruch mit klarer Meldung, keine stille Kürzung |
+| Seitenlimit erreicht, Limit **explizit** gesetzt | Ende mit **Exit 0** plus stderr-Hinweis, dass gekürzt wurde — der Nutzer hat es so gewollt |
+| Seitenlimit erreicht, **Default** (100) | Abbruch mit **Exit 1** und klarer Meldung — eine stille Kürzung bei einem Limit, das der Nutzer nie gewählt hat, wäre irreführend |
+| Antwort in unbekanntem Shape | Abbruch mit Exit 1 (siehe oben) |
 
 Ein Treffer mit 0 Ergebnissen und eine Ergebnismenge, die ein exaktes Vielfaches der
 Seitengröße ist, sind **normale Fälle** und dürfen nie als Endlosschleife gemeldet werden.
@@ -542,6 +638,15 @@ Regeln:
   sollte, ist typischerweise ein Berechtigungs- oder Scope-Problem — Confluence antwortet
   unautorisiert mit 404, nicht mit 401 (live belegt). Der Hinweis nennt fehlende Scopes,
   **nicht** eine veraltete cloudId.
+- **Antworten des Token-Endpoints** (§2.4 Form 8) werden am Feld `error` erkannt, nicht
+  am Status: `invalid_grant`, `unauthorized_client` oder `invalid_client` → **Exit 4**
+  mit Re-Login-Hinweis, unabhängig vom HTTP-Status. Notwendig, weil die beiden Systeme
+  sich unterscheiden — live geprüft 2026-08-09: Atlassian antwortet auf ein ungültiges
+  Refresh-Token mit **403**, Bitbucket mit **400** (RFC 6749 §5.2 schreibt 400 vor). Ohne
+  diese Regel liefe das von §3.4 selbst zitierte Skriptmuster
+  `if [ $? -eq 4 ]; then atl login; fi` bei Bitbucket ins Leere und retryte endlos.
+- Beim Bitbucket-410 wandert `data.announcement_url` aus der **obersten** Ebene (§2.4
+  Form 3) in `Messages` — bei einer Deprecation ist genau diese URL der nützliche Teil.
 - `410 Gone` auf einem Jira-Suchpfad erzeugt den gezielten Hinweis auf
   `/rest/api/3/search/jql` (§2.3).
 
@@ -589,6 +694,23 @@ Regeln:
 | 26 | `TestBitbucketOAuth_UsesOwnEndpoints` | Token-Request an `bitbucket.org/site/oauth2/access_token`, **nicht** `auth.atlassian.com` |
 | 27 | `TestExitCode_UserCancel_Is2` | Ctrl-C bzw. abgebrochener Browser-Flow → Exit 2 |
 | 28 | `TestApiFlags_MatchGhSemantics` | `-F k=50` erzeugt `50` (Zahl), `-f k=50` erzeugt `"50"` (String) |
+| 29 | `TestPaginate_JiraOffsetBean_ProjectSearch` | `isLast:false` + `startAt/maxResults/total` → mehrere Seiten, **nicht** Ende nach Seite 1 |
+| 30 | `TestPaginate_JiraOffset_NoIsLast_UsesTotal` | `PageOfComments`-Shape: Ende bei `startAt + len >= total` |
+| 31 | `TestPaginate_UnknownShape_FailsLoud` | Antwort ohne Cursor- und Offset-Feld → Exit 1, keine stille Seite-1-Ernte |
+| 32 | `TestPaginate_ItemFieldPerShape` | `issues` / `values` / `comments` / `results` — je ein Golden File; fehlendes Feld = Fehler |
+| 33 | `TestErrors_TokenEndpoint_InvalidGrant_IsExit4` | Getrennt für Atlassian (403) und Bitbucket (400) |
+| 34 | `TestCloudId_TenantInfo_NonJson_Redirect_404` | Eigene Meldung mit `--cloud-id`-Hinweis; **kein** Auth-Fehler, **kein** Redirect-Follow auf `id.atlassian.com` |
+| 35 | `TestLogout_RemovesRefreshAccessAndClientSecret` | Alle drei Einträge weg; Access-Token überlebt den Logout **nicht** |
+| 36 | `TestContextDelete_NoOrphanKeyringEntries` | Keyring nach dem Löschen leer für diesen Kontext |
+| 37 | `TestFirstRun_NoConfig_ExitsWithLoginHint` | Exit 4, nennt `atl login`; kein Panic, keine leere Config |
+| 38 | `TestMixedProductContext_Jira3LO_BitbucketApiToken` | Authenticator-Auswahl je Produkt in **einem** Kontext |
+| 39 | `TestProbe_BitbucketOnlyContext_NoJiraProbe` | Kontext ohne Site-Host → kein `/rest/api/3/myself`, kein Exit 4 |
+| 40 | `TestConfig_UnknownKeysPreservedOnRewrite` | `atl config set` wirft unbekannte Felder **nicht** weg |
+| 41 | `TestConfig_NewerVersion_Aborts` / `_Corrupt_Exit1_NotPanic` / `_AtomicWrite` | Schema-Handhabung aus §4.2 |
+| 42 | `TestConfig_GroupWritable_RefusesCredentialExec` | Zu offene Rechte → Ausführung verweigert |
+| 43 | `TestApiCommand_ImplicitPostViaDashF_PrintsTargetSite` | `-F` ohne `-X` ist ein POST und muss die Ziel-Site-Zeile erzeugen |
+| 44 | `TestProbe_403InsufficientScopes_IsExit4` | Exit 4, aber unterscheidbare Meldung |
+| 45 | `TestPaginate_MaxPagesReached_ExplicitIs0_DefaultIs1` | Beide Exit-Codes aus §5 |
 
 ### P2
 
@@ -640,5 +762,6 @@ CI-Assertions verifiziert, nicht über Tests.
 | V-5 | Bleibt unter `/ex/confluence/{cloudId}` das `/wiki`-Präfix erforderlich? Der frühere „Beleg" war eine 404-Antwort des Gateways, die nur den Anfragepfad zurückspiegelt und nichts beweist. | **blockierend für §5** | Ein authentifizierter Aufruf mit echter cloudId |
 | V-6 | Unterstützt Atlassian 3LO inzwischen PKCE? Quelle stammt von 05/2024. Falls ja, entfällt die Bring-Your-Own-App-Pflicht für den interaktiven Flow. | nicht blockierend | Vor dem OAuth-Task einmal prüfen |
 | V-7 | Liefert `/rest/api/3/search/jql` ohne `fields`-Angabe nur IDs? | nicht blockierend | Beim ersten authentifizierten Suchaufruf |
+| V-8 | Verhalten von `{site}/_edge/tenant_info` jenseits des einen verifizierten Hosts: Custom Domain, Site mit erzwungenem SSO, Site mit IP-Allowlist. Belegt ist bisher nur `ecosystem.atlassian.net` → 200; Nachbarhosts liefern 404 bzw. 302 auf `id.atlassian.com`. | **blockierend für §4.2** | Vor dem Login-Task, gegen eine echte Custom-Domain-Site |
 
 Blockierende Punkte blockieren ihre jeweilige Task, nicht die Planung.
