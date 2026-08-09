@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,6 +32,7 @@ func testRoot(t *testing.T, sub ...*cobra.Command) *cobra.Command {
 	r := &cobra.Command{Use: "atl", SilenceUsage: true, SilenceErrors: true}
 	r.PersistentFlags().String("context", "", "")
 	r.PersistentFlags().Bool("json", false, "")
+	RegisterStoreFlags(r.PersistentFlags())
 	for _, s := range sub {
 		r.AddCommand(s)
 	}
@@ -214,6 +216,35 @@ func TestLoginProbeRejectionPersistsNothing(t *testing.T) {
 	}
 	if keys, _ := fake.List("atl:"); len(keys) != 0 {
 		t.Fatalf("a rejected login stored %v, want nothing", keys)
+	}
+}
+
+// TestLoginRollsBackTheStoredTokenWhenTheConfigWriteFails is review round
+// 1's I-1: a lock timeout or a failed save returns exit 1 while the token
+// already sits in the store under a context that does not exist — a failed
+// login that silently creates an orphan credential, which the next `atl
+// auth status` then reports as a mystery.
+func TestLoginRollsBackTheStoredTokenWhenTheConfigWriteFails(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	stubCloudID(t, "cid-42")
+	stubProbe(t, product.KindScopedToken, nil)
+
+	prevSave := saveConfigFile
+	saveConfigFile = func(*config.File, string) error { return errors.New("disk full") }
+	t.Cleanup(func() { saveConfigFile = prevSave })
+
+	root := testRoot(t, NewLoginCommand())
+	_, _, err := runCommand(t, root, "s3cret\n",
+		"login", "--site", "acme.atlassian.net", "--email", "me@example.com",
+		"--product", "jira", "--product", "confluence", "--token-stdin")
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1: %v", exitcode.From(err), err)
+	}
+	if keys, _ := fake.List("atl:"); len(keys) != 0 {
+		t.Fatalf("a failed login left %v in the store", keys)
 	}
 }
 
@@ -646,8 +677,11 @@ func TestAuthStatusReportsOrphans(t *testing.T) {
 	}
 }
 
-// TestAuthStatusWorksWithoutAStore is §4.4b: status must function on a
-// machine that has never logged in, including one with no usable keyring.
+// TestAuthStatusWorksWithoutAStore is §4.4b: status must still produce its
+// report on a machine with no usable keyring rather than refuse to run.
+// The exit code is 1 because nothing is logged in (review round 1, C-2),
+// but that is a verdict, not a refusal — the JSON is on stdout either way,
+// and the unreadable store is named on stderr.
 func TestAuthStatusWorksWithoutAStore(t *testing.T) {
 	writeConfig(t, "")
 	t.Setenv("ATL_CONTEXT", "")
@@ -657,14 +691,63 @@ func TestAuthStatusWorksWithoutAStore(t *testing.T) {
 
 	root := testRoot(t, newAuthStatusCommand())
 	out, errOut, err := runCommand(t, root, "", "status")
-	if err != nil {
-		t.Fatalf("auth status must not fail without a keyring: %v", err)
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1: %v", exitcode.From(err), err)
 	}
-	if !strings.Contains(errOut, "cannot read the credential store") {
+	if !strings.Contains(errOut, "cannot read the") {
 		t.Fatalf("status must say what is missing: %q", errOut)
 	}
 	if !strings.Contains(out, `"contexts":[]`) {
 		t.Fatalf("status = %q", out)
+	}
+}
+
+// TestAuthStatusExitsOneWhenNobodyIsLoggedIn and its sibling below are the
+// C-2 ruling: gh exits 1 when not logged in, and scripts are trained on
+// that, so `if atl auth status; then …` has to mean "there is a usable
+// credential". The report is still written in both cases.
+func TestAuthStatusExitsOneWhenNobodyIsLoggedIn(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	useFakeStore(t) // empty: contexts exist, credentials do not
+
+	root := testRoot(t, newAuthStatusCommand())
+	out, _, err := runCommand(t, root, "", "status")
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1: %v", exitcode.From(err), err)
+	}
+	if !strings.Contains(out, `"name":"acme"`) {
+		t.Fatalf("the report must still be written: %q", out)
+	}
+}
+
+func TestAuthStatusExitsZeroWithAStoredCredential(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	fake := useFakeStore(t)
+	seed(t, fake, "acme", "jira")
+
+	root := testRoot(t, newAuthStatusCommand())
+	if _, _, err := runCommand(t, root, "", "status"); err != nil {
+		t.Fatalf("one stored credential must be enough for exit 0: %v", err)
+	}
+}
+
+// TestAuthStatusNamesAnUnreadablePassphraseFile is review round 1's I-2:
+// swallowing the selection error made `atl auth status --passphrase-file
+// /does/not/exist` fall back to the keyring and report "no credential
+// stored" — the reading "you are logged out" for a file that is merely
+// misspelt, which is the exact confusion the recorded store field exists
+// to prevent.
+func TestAuthStatusNamesAnUnreadablePassphraseFile(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	useFakeStore(t)
+
+	root := testRoot(t, newAuthStatusCommand())
+	_, errOut, _ := runCommand(t, root, "", "status", "--store", "file", "--passphrase-file", "/does/not/exist")
+	if !strings.Contains(errOut, "passphrase-file") {
+		t.Fatalf("stderr must name the unreadable file: %q", errOut)
 	}
 }
 
@@ -764,6 +847,22 @@ func TestDeriveContextNameFromSiteHost(t *testing.T) {
 	}
 }
 
+// storeFlagCmd builds a command carrying the global store flags, with the
+// named ones set — the shape storeSelection actually reads them from now
+// that they live on the root (review round 1, C-3).
+func storeFlagCmd(t *testing.T, args ...string) *cobra.Command {
+	t.Helper()
+	c := &cobra.Command{Use: "x", RunE: func(*cobra.Command, []string) error { return nil }}
+	RegisterStoreFlags(c.Flags())
+	c.SetArgs(args)
+	c.SetOut(new(bytes.Buffer))
+	c.SetErr(new(bytes.Buffer))
+	if err := c.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
 func TestStoreSelection(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
@@ -774,10 +873,10 @@ func TestStoreSelection(t *testing.T) {
 
 	// --insecure-storage is the documented shorthand, and contradicting it
 	// with --store is a usage error rather than a silent winner.
-	if _, err := storeSelection(&storeFlags{mode: "file", insecure: true}); err == nil {
+	if _, err := storeSelection(storeFlagCmd(t, "--store", "file", "--insecure-storage"), ""); err == nil {
 		t.Error("--insecure-storage plus --store file must be refused")
 	}
-	sel, err := storeSelection(&storeFlags{insecure: true})
+	sel, err := storeSelection(storeFlagCmd(t, "--insecure-storage"), "")
 	if err != nil || sel.Mode != "insecure" {
 		t.Fatalf("sel = %+v, err = %v", sel, err)
 	}
@@ -790,7 +889,7 @@ func TestStoreSelection(t *testing.T) {
 	if err := os.WriteFile(pf, []byte("hunter2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sel, err = storeSelection(&storeFlags{mode: "file", passphraseFile: pf})
+	sel, err = storeSelection(storeFlagCmd(t, "--store", "file", "--passphrase-file", pf), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -799,31 +898,90 @@ func TestStoreSelection(t *testing.T) {
 	}
 
 	t.Setenv("ATL_STORE_PASSPHRASE", "from-env")
-	sel, err = storeSelection(&storeFlags{mode: "file"})
+	sel, err = storeSelection(storeFlagCmd(t, "--store", "file"), "")
 	if err != nil || string(sel.Passphrase) != "from-env" {
 		t.Fatalf("sel = %+v, err = %v", sel, err)
 	}
+
+	// An unreadable --passphrase-file is reported, never silently ignored:
+	// falling back would read as "no credential stored", i.e. as being
+	// logged out (review round 1, I-2).
+	if _, err := storeSelection(storeFlagCmd(t, "--store", "file", "--passphrase-file", filepath.Join(dir, "nope")), ""); err == nil {
+		t.Error("an unreadable --passphrase-file must be reported")
+	}
+
+	// A mode nothing understands fails where it is written, rather than
+	// surfacing later as an opaque store error.
+	if _, err := storeSelection(storeFlagCmd(t), "keyrig"); err == nil {
+		t.Error("an unknown store mode must be refused")
+	}
 }
 
-// TestUnusableStoreOnTheReadPathNamesTheEnvironment: store.Open's own
-// message names --store, a flag only `atl login` carries. Every other
-// command chooses the store through the environment, so repeating that
-// wording verbatim would send the user hunting for a flag that is not
-// there.
-func TestUnusableStoreOnTheReadPathNamesTheEnvironment(t *testing.T) {
-	writeConfig(t, twoContexts)
-	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "")
-	prev := openStore
-	openStore = func(store.Selection) (store.Store, error) { return nil, store.ErrUnavailable }
-	t.Cleanup(func() { openStore = prev })
+// TestStoreSelectionPrecedence is the C-1 ruling: the context's recorded
+// store is the default, and flag and environment override it. Without the
+// default, every command after `atl login --store file` would need
+// ATL_STORE set forever, and forgetting it looks exactly like being
+// logged out.
+func TestStoreSelectionPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("ATL_STORE_FILE", "")
+	t.Setenv("ATL_STORE_PASSPHRASE", "x")
 
-	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
-	if err == nil {
-		t.Fatal("an unusable store must not be silently ignored")
+	t.Setenv("ATL_STORE", "")
+	sel, err := storeSelection(storeFlagCmd(t), "file")
+	if err != nil || sel.Mode != "file" {
+		t.Fatalf("the context's store must be the default: %+v %v", sel, err)
 	}
-	if !strings.Contains(err.Error(), "ATL_STORE") {
-		t.Fatalf("the message must name the environment variable that works here: %v", err)
+	if sel.Path != filepath.Join(dir, "atl", "credentials.enc") {
+		t.Fatalf("file store path = %q", sel.Path)
+	}
+
+	t.Setenv("ATL_STORE", "insecure")
+	if sel, _ := storeSelection(storeFlagCmd(t), "file"); sel.Mode != "insecure" {
+		t.Fatalf("ATL_STORE must beat the context's store, got %q", sel.Mode)
+	}
+	if sel, _ := storeSelection(storeFlagCmd(t, "--store", "keyring"), "file"); sel.Mode != "keyring" {
+		t.Fatalf("--store must beat ATL_STORE and the context, got %q", sel.Mode)
+	}
+}
+
+// TestLoginRecordsTheStoreItUsed and its read-path half: the whole point
+// of the recorded field is that nothing afterwards has to repeat the
+// choice.
+func TestLoginRecordsTheStoreItUsed(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	t.Setenv("ATL_TOKEN", "")
+	fake := useFakeStore(t)
+	stubProbe(t, product.KindClassicToken, nil)
+
+	root := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, root, "s3cret\n",
+		"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com",
+		"--token-stdin", "--insecure-storage"); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadWrittenConfig(t).Contexts["bb"].Store; got != "insecure" {
+		t.Fatalf("recorded store = %q, want insecure", got)
+	}
+
+	// The read path must now find the credential with no flag and no
+	// environment variable at all: the selection comes from the context.
+	var seen store.Selection
+	prev := openStore
+	openStore = func(sel store.Selection) (store.Store, error) {
+		seen = sel
+		return fake, nil
+	}
+	t.Cleanup(func() { openStore = prev })
+	if _, err := resolveTarget(flagCmd(t, "bb"), product.Bitbucket); err != nil {
+		t.Fatal(err)
+	}
+	if seen.Mode != "insecure" {
+		t.Fatalf("the read path opened the %q store; it must follow the context's recorded choice", seen.Mode)
 	}
 }
 

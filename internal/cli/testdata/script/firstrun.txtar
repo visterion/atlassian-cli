@@ -34,9 +34,13 @@ stdout '^\[\]$'
 status list-code.txt atl context list
 cmp list-code.txt want-ok-code.txt
 
-exec atl auth status
+# `atl auth status` runs — it does not demand a login — but it exits 1
+# because nobody is logged in, matching gh so that `if atl auth status`
+# answers the question a script is actually asking (review round 1, C-2).
+! exec atl auth status
+stdout '"contexts":\[\]'
 status status-code.txt atl auth status
-cmp status-code.txt want-ok-code.txt
+cmp status-code.txt want-usage-code.txt
 
 exec atl config list
 stdout 'current-context'

@@ -38,6 +38,10 @@ func NewRoot() *cobra.Command {
 
 	root.PersistentFlags().String("context", "", "context to use (defaults to the current context)")
 	root.PersistentFlags().Bool("json", false, "force JSON output even at a terminal")
+	// The credential-store flags are global, not login-only: every command
+	// that reaches a credential needs to be able to say which store it
+	// lives in (spec §3.1's flag table).
+	cmd.RegisterStoreFlags(root.PersistentFlags())
 
 	root.AddCommand(cmd.NewAPICommand())
 	root.AddCommand(cmd.NewVersionCommand())

@@ -2,11 +2,13 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/ufelmann/atlassian-cli/internal/auth/store"
 	"github.com/ufelmann/atlassian-cli/internal/config"
 )
@@ -15,44 +17,87 @@ import (
 // keyring without an OS keyring, a D-Bus session or a temp file.
 var openStore = store.Open
 
-// storeFlags are the credential-store flags of `atl login` (spec §3.1).
-// They describe where the credential *goes*; --token-stdin describes where
-// it comes *from*. Keeping those two axes apart is what makes the headless
-// path in §4.4 work at all — stdin is already carrying the token, so the
-// Argon2id passphrase has to arrive through a different channel.
+// Store modes, as they appear in --store, ATL_STORE and the config's
+// per-context `store` field.
+const (
+	storeKeyring  = "keyring"
+	storeFile     = "file"
+	storeInsecure = "insecure"
+)
+
+// RegisterStoreFlags registers the credential-store flags on the root
+// command's persistent flag set. They are global rather than login-only
+// (spec §3.1's amended flag table): every command that touches a
+// credential has to be able to say which store it lives in, and a flag
+// that existed only on `atl login` would leave `atl api` with no way to
+// reach a credential it had just written.
+//
+// The flags describe where a credential *goes* or *comes from*;
+// --token-stdin describes the channel the token itself arrives on. Keeping
+// those two axes apart is what makes the headless path in §4.4 work at
+// all — stdin is already carrying the token, so the Argon2id passphrase
+// has to arrive through a different channel.
+func RegisterStoreFlags(fs *pflag.FlagSet) {
+	fs.String("store", "", "credential store: keyring (default), file or insecure")
+	fs.String("passphrase-file", "", "file holding the passphrase for --store file")
+	fs.Bool("insecure-storage", false, "shorthand for --store insecure")
+}
+
+// storeFlags is the parsed form of the three flags above.
 type storeFlags struct {
 	mode           string
 	passphraseFile string
 	insecure       bool
 }
 
-func registerStoreFlags(c *cobra.Command, f *storeFlags) {
-	c.Flags().StringVar(&f.mode, "store", "", "credential store: keyring (default), file or insecure")
-	c.Flags().StringVar(&f.passphraseFile, "passphrase-file", "", "file holding the passphrase for --store file")
-	c.Flags().BoolVar(&f.insecure, "insecure-storage", false, "shorthand for --store insecure")
+// storeFlagsFrom reads the global store flags off cmd, tolerating their
+// absence so a command constructed outside the real root (a test) still
+// works. Flags cobra does not know about simply read as unset.
+func storeFlagsFrom(cmd *cobra.Command) storeFlags {
+	f := storeFlags{}
+	if cmd == nil {
+		return f
+	}
+	if v, err := cmd.Flags().GetString("store"); err == nil {
+		f.mode = v
+	}
+	if v, err := cmd.Flags().GetString("passphrase-file"); err == nil {
+		f.passphraseFile = v
+	}
+	if v, err := cmd.Flags().GetBool("insecure-storage"); err == nil {
+		f.insecure = v
+	}
+	return f
 }
 
-// storeSelection turns flags and environment into a store.Selection. f may
-// be nil for commands that have no store flags of their own (every command
-// that only *reads* a credential); the environment alone then decides.
+// storeSelection decides which credential store to open for one context.
 //
-// The passphrase is read from --passphrase-file or ATL_STORE_PASSPHRASE and
-// never from argv (spec §4.4, §4.7).
-func storeSelection(f *storeFlags) (store.Selection, error) {
-	mode := ""
-	passphraseFile := ""
-	if f != nil {
-		mode = f.mode
-		passphraseFile = f.passphraseFile
-		if f.insecure {
-			if mode != "" && mode != "insecure" {
-				return store.Selection{}, fmt.Errorf("--insecure-storage contradicts --store %s: pick one", mode)
-			}
-			mode = "insecure"
+// Precedence is flag > environment > the context's recorded `store` field
+// (spec §4.2). The recorded value is the default rather than the winner so
+// that a one-off `--store insecure` or an ATL_STORE in a CI job still
+// works, while the ordinary case — log in once with --store file, then
+// never think about it again — needs nothing repeated.
+//
+// The passphrase is read from --passphrase-file or ATL_STORE_PASSPHRASE
+// and never from argv (spec §4.4, §4.7).
+func storeSelection(cmd *cobra.Command, contextStore string) (store.Selection, error) {
+	f := storeFlagsFrom(cmd)
+
+	mode := f.mode
+	if f.insecure {
+		if mode != "" && mode != storeInsecure {
+			return store.Selection{}, fmt.Errorf("--insecure-storage contradicts --store %s: pick one", mode)
 		}
+		mode = storeInsecure
 	}
 	if mode == "" {
 		mode = os.Getenv("ATL_STORE")
+	}
+	if mode == "" {
+		mode = contextStore
+	}
+	if err := validateStoreMode(mode); err != nil {
+		return store.Selection{}, err
 	}
 
 	path := os.Getenv("ATL_STORE_FILE")
@@ -65,8 +110,8 @@ func storeSelection(f *storeFlags) (store.Selection, error) {
 	}
 
 	passphrase := []byte(os.Getenv("ATL_STORE_PASSPHRASE"))
-	if passphraseFile != "" {
-		raw, err := os.ReadFile(passphraseFile)
+	if f.passphraseFile != "" {
+		raw, err := os.ReadFile(f.passphraseFile)
 		if err != nil {
 			return store.Selection{}, fmt.Errorf("reading --passphrase-file: %w", err)
 		}
@@ -79,12 +124,23 @@ func storeSelection(f *storeFlags) (store.Selection, error) {
 	return store.Selection{Mode: mode, Path: path, Passphrase: passphrase}, nil
 }
 
+// validateStoreMode rejects a mode nothing understands here rather than
+// letting store.Open report it later, so `atl config set contexts.x.store
+// keyrig` fails where it is typed.
+func validateStoreMode(mode string) error {
+	switch mode {
+	case "", storeKeyring, storeFile, storeInsecure:
+		return nil
+	}
+	return fmt.Errorf("unknown store mode %q: expected %s, %s or %s", mode, storeKeyring, storeFile, storeInsecure)
+}
+
 // defaultStorePath places the file-backed stores next to config.yml, so a
 // user who chose --store file once does not have to repeat the location on
 // every later invocation. The keyring mode has no path at all.
 func defaultStorePath(mode string) (string, error) {
 	switch mode {
-	case "file", "insecure":
+	case storeFile, storeInsecure:
 	default:
 		return "", nil
 	}
@@ -93,8 +149,78 @@ func defaultStorePath(mode string) (string, error) {
 		return "", err
 	}
 	name := "credentials.enc"
-	if mode == "insecure" {
+	if mode == storeInsecure {
 		name = "credentials.json"
 	}
 	return filepath.Join(filepath.Dir(cfgPath), name), nil
+}
+
+// openStoreFor opens the store belonging to one context.
+func openStoreFor(cmd *cobra.Command, cc *config.Context) (store.Store, error) {
+	sel, err := storeSelection(cmd, contextStoreMode(cc))
+	if err != nil {
+		return nil, err
+	}
+	return openStore(sel)
+}
+
+func contextStoreMode(cc *config.Context) string {
+	if cc == nil {
+		return ""
+	}
+	return cc.Store
+}
+
+// openAllStores opens every distinct store the config points at, plus the
+// one the flags and environment select on their own. Contexts may live in
+// different stores now that the choice is recorded per context (§4.2), so
+// a command that reasons about *all* credentials — auth status, and
+// `context delete --orphans` — has to look in each of them rather than
+// assume one.
+//
+// A store that cannot be opened is reported on warn and skipped, never
+// fatal: on a machine with no keyring, "I could not look here" is a
+// different and more useful answer than a failed command.
+func openAllStores(cmd *cobra.Command, cfg *config.File, warn io.Writer) []store.Store {
+	var modes []string
+	for _, name := range sortedContextNames(cfg) {
+		modes = append(modes, cfg.Contexts[name].Store)
+	}
+	if len(modes) == 0 {
+		// Nothing configured: still look in the store the flags and
+		// environment select, so orphans left by a hand-deleted config are
+		// found. Adding this unconditionally would instead make every
+		// status run on a file-store-only config also poke the OS keyring
+		// and warn about its absence.
+		modes = []string{""}
+	}
+
+	seen := map[string]bool{}
+	var out []store.Store
+	for _, mode := range modes {
+		sel, err := storeSelection(cmd, mode)
+		if err != nil {
+			fmt.Fprintf(warn, "atl: cannot work out which credential store to read: %v\n", err)
+			continue
+		}
+		key := sel.Mode + "\x00" + sel.Path
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		st, err := openStore(sel)
+		if err != nil {
+			fmt.Fprintf(warn, "atl: cannot read the %s credential store, so stored-credential and orphan information from it is missing: %v\n", storeLabel(sel.Mode), err)
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func storeLabel(mode string) string {
+	if mode == "" {
+		return storeKeyring
+	}
+	return mode
 }

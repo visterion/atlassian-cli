@@ -19,12 +19,18 @@ type File struct {
 }
 
 type Context struct {
-	Site               string              `yaml:"site,omitempty"`
-	CloudID            string              `yaml:"cloud_id,omitempty"`
-	BitbucketWorkspace string              `yaml:"bitbucket_workspace,omitempty"`
-	Email              string              `yaml:"email,omitempty"`
-	Products           map[string]*Product `yaml:"products,omitempty"`
-	CredentialExec     *ExecSpec           `yaml:"credential_exec,omitempty"`
+	Site               string `yaml:"site,omitempty"`
+	CloudID            string `yaml:"cloud_id,omitempty"`
+	BitbucketWorkspace string `yaml:"bitbucket_workspace,omitempty"`
+	Email              string `yaml:"email,omitempty"`
+	// Store records which credential store this context's secrets live in:
+	// "keyring" (or empty, the default), "file" or "insecure". It is not a
+	// secret and not a duplicate of anything — without it, every command
+	// after `atl login --store file` would need ATL_STORE=file set forever,
+	// and forgetting it looks exactly like being logged out.
+	Store          string              `yaml:"store,omitempty"`
+	Products       map[string]*Product `yaml:"products,omitempty"`
+	CredentialExec *ExecSpec           `yaml:"credential_exec,omitempty"`
 }
 
 type Product struct {

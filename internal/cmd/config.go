@@ -25,7 +25,7 @@ func NewConfigCommand() *cobra.Command {
 		Long: "Read and write atl's configuration.\n\n" +
 			"Keys are dotted paths:\n" +
 			"  current-context\n" +
-			"  contexts.<name>.{site,cloud_id,bitbucket_workspace,email}\n" +
+			"  contexts.<name>.{site,cloud_id,bitbucket_workspace,email,store}\n" +
 			"  contexts.<name>.products.<product>.{credential_kind,token_base,token_expires_at}\n\n" +
 			"Credentials are never part of the config and cannot be read or written here.",
 		Args: cobra.ArbitraryArgs,
@@ -49,7 +49,7 @@ type keyRef struct {
 }
 
 var (
-	contextFields = []string{"site", "cloud_id", "bitbucket_workspace", "email"}
+	contextFields = []string{"site", "cloud_id", "bitbucket_workspace", "email", "store"}
 	productFields = []string{"credential_kind", "token_base", "token_expires_at"}
 )
 
@@ -96,6 +96,8 @@ func readKey(cfg *config.File, ref keyRef) (string, bool) {
 			return cc.BitbucketWorkspace, true
 		case "email":
 			return cc.Email, true
+		case "store":
+			return cc.Store, true
 		}
 		return "", false
 	}
@@ -144,6 +146,11 @@ func writeKey(cfg *config.File, ref keyRef, value string) error {
 			cc.BitbucketWorkspace = value
 		case "email":
 			cc.Email = value
+		case "store":
+			if err := validateStoreMode(value); err != nil {
+				return exitcode.NewError(err)
+			}
+			cc.Store = value
 		}
 		return nil
 	}

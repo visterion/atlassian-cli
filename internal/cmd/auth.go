@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -78,8 +79,6 @@ type loginFlags struct {
 	tokenStdin bool
 	renew      bool
 	expiresIn  int
-
-	store storeFlags
 }
 
 // NewLoginCommand builds the login command. It is registered twice: as
@@ -105,16 +104,10 @@ func NewLoginCommand() *cobra.Command {
 	c.Flags().BoolVar(&f.tokenStdin, "token-stdin", false, "read the token from stdin")
 	c.Flags().BoolVar(&f.renew, "renew", false, "reuse site, email and products from the existing context")
 	c.Flags().IntVar(&f.expiresIn, "token-expires-in", 0, "self-reported token validity in days (1-365)")
-	registerStoreFlags(c, &f.store)
 	return c
 }
 
 func runLogin(cmd *cobra.Command, f *loginFlags) error {
-	sel, err := storeSelection(&f.store)
-	if err != nil {
-		return exitcode.NewError(err)
-	}
-
 	cfg, _, err := loadConfig()
 	if err != nil {
 		return err
@@ -123,6 +116,14 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 	name, existing, err := loginContext(cmd, cfg, f)
 	if err != nil {
 		return err
+	}
+
+	// The store choice is resolved against the context being logged in to,
+	// so `atl login --renew` reuses the store the context already lives in
+	// without repeating --store (spec §4.2's per-context `store` field).
+	sel, err := storeSelection(cmd, contextStoreMode(existing))
+	if err != nil {
+		return exitcode.NewError(err)
 	}
 
 	site := firstNonEmpty(f.site, contextSite(existing))
@@ -196,10 +197,16 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 		bases[p] = base
 	}
 
+	var written []string
 	for _, p := range products {
-		if err := st.Set(store.Key(name, string(p), store.KindRefresh), token); err != nil {
+		key := store.Key(name, string(p), store.KindRefresh)
+		if err := st.Set(key, token); err != nil {
+			// Undo the credentials already written, for the same reason
+			// the config-write failure below is undone.
+			rollbackCopies(st, written)
 			return exitcode.NewError(fmt.Errorf("storing the %s credential: %w", p, err))
 		}
+		written = append(written, key)
 		// A fresh credential invalidates any cached access token for the
 		// same product; leaving it would keep signing requests with the
 		// previous login's token until it expired.
@@ -215,6 +222,11 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 		cc.Site = site
 		cc.Email = email
 		cc.CloudID = cloudID
+		// Record where the credential actually went, so no later command
+		// needs ATL_STORE to find it again (§4.2). "keyring" is written
+		// explicitly rather than left empty only when it was chosen
+		// explicitly; the empty default means the same thing.
+		cc.Store = sel.Mode
 		if workspace != "" {
 			cc.BitbucketWorkspace = workspace
 		}
@@ -240,6 +252,11 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 		return nil
 	})
 	if err != nil {
+		// A lock timeout or a failed save must not leave the token sitting
+		// in the store under a context that does not exist: that is a
+		// failed login that silently creates an orphan credential (review
+		// round 1, I-1).
+		rollbackCopies(st, written)
 		return err
 	}
 
@@ -459,7 +476,6 @@ func validityDate(days int) (*time.Time, error) {
 // NewLogoutCommand builds `atl auth logout` / `atl logout`.
 func NewLogoutCommand() *cobra.Command {
 	var purge bool
-	var sf storeFlags
 	c := &cobra.Command{
 		Use:   "logout",
 		Short: "Delete the stored credentials of a context",
@@ -469,15 +485,14 @@ func NewLogoutCommand() *cobra.Command {
 			"removes it too. This does not revoke anything at Atlassian.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runLogout(cmd, args, purge, &sf)
+			return runLogout(cmd, args, purge)
 		},
 	}
 	c.Flags().BoolVar(&purge, "purge", false, "also remove the context from the config file")
-	registerStoreFlags(c, &sf)
 	return c
 }
 
-func runLogout(cmd *cobra.Command, args []string, purge bool, sf *storeFlags) error {
+func runLogout(cmd *cobra.Command, args []string, purge bool) error {
 	cfg, _, err := loadConfig()
 	if err != nil {
 		return err
@@ -495,7 +510,7 @@ func runLogout(cmd *cobra.Command, args []string, purge bool, sf *storeFlags) er
 		return exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", name))
 	}
 
-	st, err := openStoreFrom(sf)
+	st, err := openStoreForContext(cmd, cc)
 	if err != nil {
 		return err
 	}
@@ -536,7 +551,6 @@ func runLogout(cmd *cobra.Command, args []string, purge bool, sf *storeFlags) er
 // access tokens so the next call re-derives them (spec §4.4's cache is
 // what would otherwise keep serving the old one for up to two hours).
 func newAuthRefreshCommand() *cobra.Command {
-	var sf storeFlags
 	c := &cobra.Command{
 		Use:   "refresh",
 		Short: "Drop cached access tokens so the next call re-derives them",
@@ -558,7 +572,7 @@ func newAuthRefreshCommand() *cobra.Command {
 			if cc == nil {
 				return exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", name))
 			}
-			st, err := openStoreFrom(&sf)
+			st, err := openStoreForContext(cmd, cc)
 			if err != nil {
 				return err
 			}
@@ -581,7 +595,6 @@ func newAuthRefreshCommand() *cobra.Command {
 			return nil
 		},
 	}
-	registerStoreFlags(c, &sf)
 	return c
 }
 
@@ -598,15 +611,15 @@ func allAPIToken(cc *config.Context) bool {
 // the store and never the network, which is why it is one of the commands
 // that must work on a machine that has never logged in (spec §4.4b).
 func newAuthStatusCommand() *cobra.Command {
-	var sf storeFlags
-	c := &cobra.Command{
+	return &cobra.Command{
 		Use:   "status",
 		Short: "Show what atl knows about each context's credentials",
-		Args:  cobra.NoArgs,
-		RunE:  func(cmd *cobra.Command, _ []string) error { return runAuthStatus(cmd, &sf) },
+		Long: "Show what atl knows about each context's credentials.\n\n" +
+			"Exits 1 when no context has a usable credential, so `if atl auth status`\n" +
+			"answers the question a script is asking.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error { return runAuthStatus(cmd) },
 	}
-	registerStoreFlags(c, &sf)
-	return c
 }
 
 type productStatus struct {
@@ -631,22 +644,19 @@ type authStatus struct {
 	Orphans  []string        `json:"orphan_credentials"`
 }
 
-func runAuthStatus(cmd *cobra.Command, sf *storeFlags) error {
-	cfg, path, err := loadConfig()
+func runAuthStatus(cmd *cobra.Command) error {
+	cfg, _, err := loadConfig()
 	if err != nil {
 		return err
 	}
 
-	// The store may be unavailable on a fresh machine. That must not make
-	// `atl auth status` fail — it is the command a user runs to find out
-	// what is going on (spec §4.4b) — so the credential and orphan columns
-	// degrade to "unknown" with a note on stderr.
-	var st store.Store
-	if s, serr := openStore(mustSelection(sf)); serr == nil {
-		st = s
-	} else {
-		fmt.Fprintf(cmd.ErrOrStderr(), "atl: cannot read the credential store, so stored-credential and orphan information is missing: %v\n", serr)
-	}
+	// A store may be unavailable on a fresh machine, and different
+	// contexts may live in different stores now that the choice is
+	// recorded per context. Neither is a reason for this command to fail:
+	// it is the one a user runs to find out what is going on (spec §4.4b),
+	// so an unreadable store becomes a note on stderr and the columns it
+	// would have filled stay empty.
+	stores := openAllStores(cmd, cfg, cmd.ErrOrStderr())
 
 	status := authStatus{Contexts: []contextStatus{}, Orphans: []string{}}
 	for _, name := range sortedContextNames(cfg) {
@@ -671,10 +681,8 @@ func runAuthStatus(cmd *cobra.Command, sf *storeFlags) error {
 			if pc.LastRotationAt != nil {
 				ps.LastRotationAt = pc.LastRotationAt.Format(time.RFC3339)
 			}
-			if st != nil {
-				if _, err := st.Get(store.Key(name, string(p), store.KindRefresh)); err == nil {
-					ps.Stored = true
-				}
+			if anyStoreHas(stores, store.Key(name, string(p), store.KindRefresh)) {
+				ps.Stored = true
 			}
 			cs.Products = append(cs.Products, ps)
 			warnTokenExpiry(cmd.ErrOrStderr(), name, p, pc, timeNow())
@@ -682,9 +690,7 @@ func runAuthStatus(cmd *cobra.Command, sf *storeFlags) error {
 		status.Contexts = append(status.Contexts, cs)
 	}
 
-	if st != nil {
-		status.Orphans = orphanKeys(st, cfg)
-	}
+	status.Orphans = orphanKeys(stores, cfg)
 	if len(status.Orphans) > 0 {
 		// The orphan notice is a diagnostic, so it goes to stderr in every
 		// output mode (spec §3.3): a script consuming --json still gets
@@ -693,14 +699,21 @@ func runAuthStatus(cmd *cobra.Command, sf *storeFlags) error {
 		fmt.Fprintf(cmd.ErrOrStderr(), "atl: %d stored credential entries belong to no context; run `atl context delete --orphans` to remove them\n", len(status.Orphans))
 	}
 
+	// The report is written first and the verdict returned afterwards, in
+	// every output mode: a script running `atl auth status --json` gets
+	// its JSON on stdout and the answer in the exit code, not one or the
+	// other (spec §3.3, §3.4).
 	out := cmd.OutOrStdout()
 	opts := render.DetectOptions(render.AsFile(out), render.AsFile(cmd.ErrOrStderr()), forceJSON(cmd), "", "")
 	if opts.UseJSON() {
-		return render.JSON(out, status, opts)
+		if err := render.JSON(out, status, opts); err != nil {
+			return err
+		}
+		return loggedInVerdict(cmd, status)
 	}
 
 	if len(status.Contexts) == 0 {
-		fmt.Fprintf(out, "No contexts configured in %s. Run `atl login` to create one.\n", path)
+		fmt.Fprintln(out, "No contexts are configured.")
 	}
 	for _, cs := range status.Contexts {
 		marker := " "
@@ -739,27 +752,59 @@ func runAuthStatus(cmd *cobra.Command, sf *storeFlags) error {
 			fmt.Fprintf(out, "    %s\n", k)
 		}
 	}
-	return nil
+	return loggedInVerdict(cmd, status)
+}
+
+// loggedInVerdict turns the gathered report into an exit code. gh exits 1
+// when nobody is logged in, and scripts and agents are trained on that:
+// `if atl auth status; then …` has to mean "there is a usable credential"
+// rather than "the command ran". §4.4b's exemption is about not *demanding*
+// a login to run at all, which is why the report above is produced either
+// way — the exit code carries the answer, not a refusal.
+func loggedInVerdict(cmd *cobra.Command, status authStatus) error {
+	for _, cs := range status.Contexts {
+		for _, ps := range cs.Products {
+			if ps.Stored {
+				return nil
+			}
+		}
+	}
+	return exitcode.NewError(errors.New("no context has a stored credential: run atl login"))
+}
+
+func anyStoreHas(stores []store.Store, key string) bool {
+	for _, st := range stores {
+		if _, err := st.Get(key); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // orphanKeys lists stored entries whose context is not (or no longer) in
 // the config — what is left behind when a context line is deleted from the
-// YAML by hand (spec §4.4b).
-func orphanKeys(st store.Store, cfg *config.File) []string {
-	keys, err := st.List("atl:")
-	if err != nil {
-		return []string{}
-	}
+// YAML by hand (spec §4.4b). Every store the config points at is scanned,
+// because contexts may live in different ones.
+func orphanKeys(stores []store.Store, cfg *config.File) []string {
+	seen := map[string]bool{}
 	out := []string{}
-	for _, k := range keys {
-		name, ok := keyContextName(k)
-		if !ok {
+	for _, st := range stores {
+		keys, err := st.List("atl:")
+		if err != nil {
 			continue
 		}
-		if _, exists := cfg.Contexts[name]; !exists {
-			out = append(out, k)
+		for _, k := range keys {
+			name, ok := keyContextName(k)
+			if !ok || seen[k] {
+				continue
+			}
+			if _, exists := cfg.Contexts[name]; !exists {
+				seen[k] = true
+				out = append(out, k)
+			}
 		}
 	}
+	sort.Strings(out)
 	return out
 }
 
@@ -923,26 +968,15 @@ var timeNow = time.Now
 // without a network.
 var fetchCloudID = product.FetchCloudID
 
-func openStoreFrom(sf *storeFlags) (store.Store, error) {
-	sel, err := storeSelection(sf)
-	if err != nil {
-		return nil, exitcode.NewError(err)
-	}
-	st, err := openStore(sel)
+// openStoreForContext opens the store cc's credentials live in, mapping
+// both failure modes onto exit 1 (a store that cannot be opened is not an
+// authentication verdict, spec §3.4).
+func openStoreForContext(cmd *cobra.Command, cc *config.Context) (store.Store, error) {
+	st, err := openStoreFor(cmd, cc)
 	if err != nil {
 		return nil, exitcode.NewError(err)
 	}
 	return st, nil
-}
-
-// mustSelection is openStoreFrom's read-only sibling for the one caller
-// that treats an unusable store as a missing column rather than an error.
-func mustSelection(sf *storeFlags) store.Selection {
-	sel, err := storeSelection(sf)
-	if err != nil {
-		return store.Selection{Mode: "keyring"}
-	}
-	return sel
 }
 
 func stdinIsTerminal() bool { return isTerminal(os.Stdin) }

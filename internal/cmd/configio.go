@@ -75,11 +75,19 @@ func withConfig(fn func(cfg *config.File, path string) error) error {
 	if err := fn(cfg, path); err != nil {
 		return err
 	}
-	if err := cfg.Save(path); err != nil {
+	if err := saveConfigFile(cfg, path); err != nil {
 		return exitcode.NewError(fmt.Errorf("writing %s: %w", path, err))
 	}
 	return nil
 }
+
+// saveConfigFile is (*config.File).Save, indirected so a test can make the
+// write fail. That failure has a consequence worth pinning: `atl login`
+// has already put a token in the store by then, and it must not be left
+// behind under a context the config does not know about (review round 1,
+// I-1). Permissions are no substitute here — the suite also runs as root,
+// where an unwritable directory is not unwritable.
+var saveConfigFile = func(cfg *config.File, path string) error { return cfg.Save(path) }
 
 // contextPrefix is the keyring key prefix owned by one context. Every entry
 // atl creates starts with "atl:" and carries the context name as its second

@@ -79,7 +79,7 @@ func resolveTarget(cmd *cobra.Command, p product.Product) (*apiTarget, error) {
 
 	client := transport.New(transport.Options{Allowlist: transport.Allowlist{SiteHost: ctx.Site}})
 
-	authenticator, err := authenticatorFor(name, ctx, p)
+	authenticator, err := authenticatorFor(cmd, name, ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +200,7 @@ func baseKind(ctx context.Context, client *http.Client, name string, cc *config.
 // authenticatorFor builds the Authorization applier. An environment token
 // binds to the resolved context and its site only (spec §4.2); it is read
 // before the store so CI does not need a keyring.
-func authenticatorFor(name string, ctx *config.Context, p product.Product) (auth.Authenticator, error) {
+func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p product.Product) (auth.Authenticator, error) {
 	switch kind := productConfig(ctx, p).CredentialKind; kind {
 	case "", kindAPIToken:
 		// The only mechanism this build can apply.
@@ -216,7 +216,7 @@ func authenticatorFor(name string, ctx *config.Context, p product.Product) (auth
 	}
 	if token == "" {
 		var err error
-		token, err = tokenFromStore(name, p)
+		token, err = tokenFromStore(cmd, name, ctx, p)
 		if err != nil {
 			return nil, err
 		}
@@ -237,21 +237,13 @@ func errStream(cmd *cobra.Command) io.Writer {
 	return cmd.ErrOrStderr()
 }
 
-func tokenFromStore(name string, p product.Product) (string, error) {
-	// The same selection logic `atl login` writes with, so a credential
-	// stored under --store file is found again without repeating the flag
-	// on every read (internal/cmd/store.go).
-	sel, err := storeSelection(nil)
+func tokenFromStore(cmd *cobra.Command, name string, cc *config.Context, p product.Product) (string, error) {
+	// The store is the one the context records (spec §4.2), which is what
+	// makes `atl login --store file` a one-off decision rather than an
+	// ATL_STORE every later command has to carry.
+	st, err := openStoreFor(cmd, cc)
 	if err != nil {
 		return "", exitcode.NewError(err)
-	}
-	st, err := openStore(sel)
-	if err != nil {
-		// store.Open's own guidance names --store, which only `atl login`
-		// has. On the read path the same choice is made through the
-		// environment, so saying "--store file" here would send the user
-		// looking for a flag that does not exist on this command.
-		return "", exitcode.NewError(fmt.Errorf("%w\nOn this command the store is chosen with ATL_STORE=file|insecure (plus ATL_STORE_PASSPHRASE for file), not with --store", err))
 	}
 	token, err := st.Get(store.Key(name, string(p), store.KindRefresh))
 	if err != nil {

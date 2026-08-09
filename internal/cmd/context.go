@@ -237,7 +237,6 @@ func newContextCreateCommand() *cobra.Command {
 // context is already gone (spec §4.4b).
 func newContextDeleteCommand() *cobra.Command {
 	var orphans bool
-	var sf storeFlags
 	c := &cobra.Command{
 		Use:   "delete [NAME]",
 		Short: "Delete a context and its stored credentials",
@@ -250,17 +249,16 @@ func newContextDeleteCommand() *cobra.Command {
 				return exitcode.NewError(errors.New("name the context to delete, or pass --orphans"))
 			}
 			if orphans {
-				return runDeleteOrphans(cmd, &sf)
+				return runDeleteOrphans(cmd)
 			}
-			return runDeleteContext(cmd, args[0], &sf)
+			return runDeleteContext(cmd, args[0])
 		},
 	}
 	c.Flags().BoolVar(&orphans, "orphans", false, "delete stored credentials that belong to no context")
-	registerStoreFlags(c, &sf)
 	return c
 }
 
-func runDeleteContext(cmd *cobra.Command, name string, sf *storeFlags) error {
+func runDeleteContext(cmd *cobra.Command, name string) error {
 	cfg, _, err := loadConfig()
 	if err != nil {
 		return err
@@ -269,7 +267,7 @@ func runDeleteContext(cmd *cobra.Command, name string, sf *storeFlags) error {
 	if cc == nil {
 		return exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", name))
 	}
-	st, err := openStoreFrom(sf)
+	st, err := openStoreForContext(cmd, cc)
 	if err != nil {
 		return err
 	}
@@ -291,18 +289,19 @@ func runDeleteContext(cmd *cobra.Command, name string, sf *storeFlags) error {
 	return nil
 }
 
-func runDeleteOrphans(cmd *cobra.Command, sf *storeFlags) error {
+func runDeleteOrphans(cmd *cobra.Command) error {
 	cfg, _, err := loadConfig()
 	if err != nil {
 		return err
 	}
-	st, err := openStoreFrom(sf)
-	if err != nil {
-		return err
-	}
-	keys := orphanKeys(st, cfg)
-	if err := deleteKeys(st, keys); err != nil {
-		return exitcode.NewError(err)
+	// Contexts may live in different stores (spec §4.2's per-context
+	// `store`), so the sweep covers every store the config points at.
+	stores := openAllStores(cmd, cfg, cmd.ErrOrStderr())
+	keys := orphanKeys(stores, cfg)
+	for _, st := range stores {
+		if err := deleteKeys(st, keys); err != nil {
+			return exitcode.NewError(err)
+		}
 	}
 	out := cmd.OutOrStdout()
 	fmt.Fprintf(out, "Deleted %d orphaned credential entries.\n", len(keys))
@@ -318,33 +317,26 @@ func runDeleteOrphans(cmd *cobra.Command, sf *storeFlags) error {
 // product behind. The entries are copied, verified and only then deleted
 // under the config lock (spec §4.4b).
 func newContextRenameCommand() *cobra.Command {
-	var sf storeFlags
-	c := &cobra.Command{
+	return &cobra.Command{
 		Use:   "rename OLD NEW",
 		Short: "Rename a context, re-keying its stored credentials",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runContextRename(cmd, args[0], args[1], &sf)
+			return runContextRename(cmd, args[0], args[1])
 		},
 	}
-	registerStoreFlags(c, &sf)
-	return c
 }
 
-func runContextRename(cmd *cobra.Command, oldName, newName string, sf *storeFlags) error {
+func runContextRename(cmd *cobra.Command, oldName, newName string) error {
 	if !config.ValidContextName(newName) {
 		return exitcode.NewError(fmt.Errorf("context name %q must match [A-Za-z0-9_-]+: it forms part of the keyring key", newName))
 	}
 	if oldName == newName {
 		return exitcode.NewError(errors.New("the old and new context names are the same"))
 	}
-	st, err := openStoreFrom(sf)
-	if err != nil {
-		return err
-	}
 
-	var copied []string
-	err = withConfig(func(cfg *config.File, _ string) error {
+	copied := 0
+	err := withConfig(func(cfg *config.File, _ string) error {
 		cc := cfg.Contexts[oldName]
 		if cc == nil {
 			return exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", oldName))
@@ -352,32 +344,45 @@ func runContextRename(cmd *cobra.Command, oldName, newName string, sf *storeFlag
 		if _, exists := cfg.Contexts[newName]; exists {
 			return exitcode.NewError(fmt.Errorf("context %q already exists", newName))
 		}
+		// The store is opened inside the lock because which store to open
+		// is itself read from the context (spec §4.2's `store` field).
+		st, err := openStoreForContext(cmd, cc)
+		if err != nil {
+			return err
+		}
 
-		// Copy and verify before anything is deleted. If a copy fails
-		// halfway, the already-copied entries are removed again so the
-		// old name stays the single complete truth.
+		// Copy, verify, then delete the originals — the whole re-key under
+		// the §4.6 lock (§4.4b). If a copy or a verification fails
+		// halfway, the already-copied entries are removed again so the old
+		// name stays the single complete truth.
+		var written, stale []string
 		for _, oldKey := range contextKeys(st, oldName, cc) {
 			value, err := st.Get(oldKey)
 			if errors.Is(err, store.ErrNotFound) {
 				continue
 			}
 			if err != nil {
-				rollbackCopies(st, copied)
+				rollbackCopies(st, written)
 				return exitcode.NewError(fmt.Errorf("reading %s: %w", oldKey, err))
 			}
 			newKey := strings.Replace(oldKey, contextPrefix(oldName), contextPrefix(newName), 1)
 			if err := st.Set(newKey, value); err != nil {
-				rollbackCopies(st, copied)
+				rollbackCopies(st, written)
 				return exitcode.NewError(fmt.Errorf("writing %s: %w", newKey, err))
 			}
 			// Verify: a store that accepted the write but did not keep it
 			// would otherwise turn the delete below into data loss.
 			if got, err := st.Get(newKey); err != nil || got != value {
-				rollbackCopies(st, append(copied, newKey))
+				rollbackCopies(st, append(written, newKey))
 				return exitcode.NewError(fmt.Errorf("verifying %s after copying it: the store did not return what was written", newKey))
 			}
-			copied = append(copied, newKey)
+			written = append(written, newKey)
+			stale = append(stale, oldKey)
 		}
+		if err := deleteKeys(st, stale); err != nil {
+			return exitcode.NewError(err)
+		}
+		copied = len(written)
 
 		cfg.Contexts[newName] = cc
 		delete(cfg.Contexts, oldName)
@@ -390,17 +395,7 @@ func runContextRename(cmd *cobra.Command, oldName, newName string, sf *storeFlag
 		return err
 	}
 
-	// Only now, with the copies verified and the config saved, is it safe
-	// to drop the originals.
-	var stale []string
-	for _, newKey := range copied {
-		stale = append(stale, strings.Replace(newKey, contextPrefix(newName), contextPrefix(oldName), 1))
-	}
-	if err := deleteKeys(st, stale); err != nil {
-		return exitcode.NewError(err)
-	}
-
-	fmt.Fprintf(cmd.OutOrStdout(), "Renamed context %q to %q and re-keyed %d stored credential entries.\n", oldName, newName, len(copied))
+	fmt.Fprintf(cmd.OutOrStdout(), "Renamed context %q to %q and re-keyed %d stored credential entries.\n", oldName, newName, copied)
 	return nil
 }
 

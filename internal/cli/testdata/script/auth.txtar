@@ -105,22 +105,28 @@ stdout 'API tokens, which are not rotated'
 # the Argon2id passphrase through the environment, because stdin is already
 # carrying the token. Sharing one channel for both is what would make the
 # secure store unusable on a CI box without D-Bus (§7 P1 #51).
+#
+# ATL_STORE and ATL_STORE_FILE are cleared here on purpose: the point of
+# the per-context `store` field (§4.2) is that only the login names the
+# store, and every command afterwards finds it from the config.
 env ATL_STORE=
-env ATL_STORE_FILE=$WORK/enc.bin
+env ATL_STORE_FILE=
 env ATL_STORE_PASSPHRASE=hunter2
 stdin token.txt
 exec atl login --context enc --product bitbucket --email me@example.com --token-stdin --store file
+exec atl config get contexts.enc.store
+stdout '^file$'
 # Encrypted means the token is not in the file.
-! grep 's3cret-token' enc.bin
-# ...and still readable with the passphrase, which is the half that proves
-# the round trip rather than just that something was written.
-exec atl auth status --store file
+! grep 's3cret-token' $WORK/config/atl/credentials.enc
+# ...and still readable afterwards with no --store and no ATL_STORE, which
+# is the half that proves the recorded choice is actually used.
+exec atl auth status
 stdout '"name":"enc"'
 stdout '"credential_stored":true'
 
 # A wrong passphrase says so, rather than presenting as an empty store.
 env ATL_STORE_PASSPHRASE=wrong
-! exec atl auth refresh --context enc --store file
+! exec atl auth refresh --context enc
 stderr 'passphrase'
 
 -- token.txt --
