@@ -107,7 +107,7 @@ Endpoints still auf eine Seite.
 |---|---|---|---|
 | **Jira-Cursor** | `/rest/api/3/search/jql`, als GET **und** POST | `nextPageToken` plus **`isLast`**. `GET/POST /rest/api/3/search` ist **entfernt** (`410 Gone`). Kein `total`; Zählung über `POST /rest/api/3/search/approximate-count`. Items im Feld **`issues`**. Belegt: `SearchAndReconcileResults → ['isLast','issues','names','nextPageToken','schema','warnings']` | Beim **POST**-Suchpfad steht der Cursor im **Request-Body**, nicht in der URL. `nextPageToken` kann sich wiederholen → **Endlosschleife**: <https://community.atlassian.com/forums/Jira-questions/JIRA-Search-pagination-with-nextPageToken-doesn-t-updated-on-2nd/qaq-p/3101873> |
 | **Jira-Offset (`PageBean`)** | `/rest/api/3/project/search`, `/rest/api/3/field/search`, `/rest/api/3/issue/{key}/changelog` | `startAt` / `maxResults` / `total` / `isLast` / `nextPage`. Items im Feld **`values`** | Belegt aus <https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json>: `PageBeanProject → ['isLast','maxResults','nextPage','self','startAt','total','values']`, **nicht** deprecated |
-| **Jira-Offset ohne `isLast`** | `/rest/api/3/issue/{key}/comment`, `/issue/{id}/worklog`, `/dashboard`, `/issue/{id}/changelog/list` | `startAt` / `maxResults` / `total`, **kein** Cursor, **kein** `isLast`. Das Items-Feld **wechselt pro Endpoint** | Belegt: `PageOfComments → ['comments',…]`, `PageOfWorklogs → ['worklogs',…]`, `PageOfChangelogs → ['histories',…]`, `PageOfDashboards → ['dashboards',…]`. Ende erst über `startAt + len(items) >= total` erkennbar |
+| **Jira-Offset ohne `isLast`** | `/rest/api/3/issue/{key}/comment`, `/issue/{id}/worklog`, `/dashboard`, `/issue/{id}/changelog/list` | `startAt` / `maxResults` / `total`, **kein** Cursor, **kein** `isLast`. Das Items-Feld **wechselt pro Endpoint** | Belegt: `PageOfComments → ['comments',…]`, `PageOfWorklogs → ['worklogs',…]`, `PageOfChangelogs → ['histories',…]`, `PageOfDashboards → ['dashboards',…]`. Ende nur an der unvollen oder leeren Seite erkennbar — `total` ist hier laut Swagger die Seitenlänge, nicht die Gesamtzahl (§5) |
 | **Jira-Bare-Array** | `/rest/api/3/users/search`, `/user/search`, `/users` und fünf weitere User-Endpoints | Antwort ist ein **nacktes JSON-Array**, kein Umschlag; Paginierung nur über die Query-Parameter `startAt`/`maxResults` | Belegt: `/rest/api/3/users/search` liefert laut Swagger `{"type":"array","items":{"$ref":"…/User"}}` — kein `$ref` auf einen PageBean. Ohne `total` ist das Ende nur an einer unvollen Seite erkennbar |
 | **Confluence v2** | alle v2-Endpoints | Cursor im **`Link`-Header** (`rel="next"`) **und** im Body unter `_links.next`. Beide **wurzelabsolut** wie `/wiki/api/v2/pages?limit=5&cursor=…`. Items im Feld **`results`** | Muss per Konkatenation an die Base gehängt werden, **nicht** per RFC-3986-Auflösung (§2.2). Wörtlich: „This relative URL will also be available under the `_links.next` property of paginated responses." <https://developer.atlassian.com/cloud/confluence/rest/v2/intro/> |
 | **Bitbucket** | alle 2.0-Endpoints | `next` (**absolute** URL), `page`, `pagelen`, `size`. Items im Feld **`values`** | `next` ist eine vollständige URL → Host muss gegen die Allowlist geprüft werden |
@@ -221,7 +221,7 @@ Komma-String wäre der falsche Typ.
 | Kombination | Verhalten |
 |---|---|
 | `--paginate` allein | Ein zusammengeführtes JSON-Array der **Items** (§5). `gh` gibt stattdessen die Seiten-Dokumente aus; unsere Antworten sind aber durchweg Objekte mit einem Items-Feld, ein reines Aneinanderreihen wäre unbrauchbar |
-| `--paginate --slurp` | Array der **vollständigen Seitenobjekte** — für Fälle, in denen Metadaten wie `total` gebraucht werden. Bei Adapter 0 ist das Seitenobjekt der Array selbst, das Ergebnis also ein Array von Arrays ohne Metadaten |
+| `--paginate --slurp` | Array der **vollständigen Seitenobjekte** — für Fälle, in denen Metadaten wie `total` gebraucht werden. Bei Adapter 0 ist das Seitenobjekt der Array selbst, das Ergebnis also ein Array von Arrays ohne Metadaten. Bei den Adaptern 0 und 1 kann die letzte Seite regelmäßig **leer** sein (§5, exakt volle vorletzte Seite) — sie erscheint im `--slurp`-Ergebnis mit |
 | `--paginate --jq` / `--template` | Der Filter läuft auf dem **fertigen** Array. Streaming entfällt für diese Kombination, weil `jq` eine geschlossene Eingabe braucht; bei mehr als `--max-pages` Seiten greift ohnehin das Limit |
 | `--paginate -i` | **Usage-Fehler, Exit 1.** Header-Blöcke zwischen Array-Elementen wären kein gültiges JSON und würden die Parsbarkeits-Garantie aus §5 brechen |
 | `--slurp` **ohne** `--paginate` | **Usage-Fehler, Exit 1** — wie bei `gh`. Ohne Paginierung gibt es nur eine Seite, ein Array darum wäre bedeutungslos |
@@ -727,7 +727,7 @@ Die Erkennung wird **in dieser Reihenfolge** geprüft; die erste passende Regel 
 | # | Adapter | Erkennung am Umschlag | Nächste Seite | Items aus |
 |---|---|---|---|---|
 | 0 | Jira-Bare-Array | Antwortkörper ist ein **JSON-Array** statt eines Objekts | `startAt += Seitengröße` als Query-Parameter. Seitengröße = `maxResults` aus dem Request, ersatzweise `len(items)` der ersten Seite. Ende bei einer Seite mit **0 Elementen** oder mit **weniger** Elementen als die Seitengröße | der Array selbst |
-| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true`, sonst bei einer **unvollen oder leeren Seite** (`len(items) < maxResults`). `total` dient **nur** als Sicherheitsschranke, nie als alleiniges Abbruchkriterium — Begründung unten | das Items-Feld nach der **Vier-Stufen-Regel** unten |
+| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true`, sonst bei einer **unvollen oder leeren Seite**. **Maßgeblich ist immer das `maxResults` aus dem Antwortkörper**, nie das angeforderte — siehe Server-Deckel unten. Fehlt das Feld, gilt ersatzweise der Request-Wert. `total` terminiert **nicht** | das Items-Feld nach der **Vier-Stufen-Regel** unten |
 | 2 | Jira-Cursor | `issues` vorhanden **und** (`nextPageToken` **oder** `isLast`) | bei **POST** `/search/jql` Cursor in den **Body**, Methode und URL bleiben gleich; bei **GET** als Query-Parameter `nextPageToken` | `issues` |
 | 3 | Confluence | `results` vorhanden | `Link`-Header `rel="next"`, sonst `_links.next`: wurzelabsoluter Verweis, **per Konkatenation** `base + ref` — ausdrücklich **nicht** `url.URL.ResolveReference`, das unter `…/ex/confluence/{cloudId}` das Präfix verschlucken würde (§2.2) | `results` |
 | 4 | Bitbucket | `values` vorhanden **und** eines von `page`, `pagelen`, `size` | `next` (absolute URL) direkt, Host gegen Allowlist | `values` |
@@ -758,6 +758,24 @@ Belegte Fälle, an denen sich die Stufen entscheiden (alle aus der Jira-Swagger-
 | `PageOfCreateMetaIssueTypeWithField` | `fields`, **`results`** | Stufe 3 → `results` |
 | `ExpandPrioritySchemePage` | keine | Stufe 4 → Exit 1 |
 
+**Der Server deckelt `maxResults` — deshalb zählt nur der Antwortwert.** Jira begrenzt
+`maxResults` endpointabhängig; die Swagger sagt für `/rest/api/3/project/search` wörtlich:
+„Must be less than or equal to 100. If a value greater than 100 is provided, the
+`maxResults` parameter will default to 100." Die Antwort **echot** den effektiven Wert.
+Live geprüft 2026-08-09:
+
+```bash
+curl -s 'https://ecosystem.atlassian.net/rest/api/3/project/search?maxResults=500&startAt=0'
+# → maxResults: 100, startAt: 0, isLast: true, len(values): 100   (angefordert: 500)
+```
+
+Würde die Terminierung gegen den **angeforderten** Wert prüfen, bräche
+`atl api jira /rest/api/3/project/search -F maxResults=500 --paginate` auf einer Site mit
+400 Projekten nach 100 Treffern ab — `100 < 500` sieht wie eine unvolle Seite aus. Beim
+Offset wäre der Fehler spiegelbildlich: `startAt += 500` überspränge 400 Projekte.
+**Adapter 0 ist die einzige Ausnahme**, weil ein nacktes Array kein `maxResults` zurückgibt
+— dort bleibt nur der Request-Wert.
+
 **Warum `total` nicht terminieren darf.** Die Jira-Swagger beschreibt `total` in drei
 verschiedenen Bedeutungen — geprüft am 2026-08-09 gegen
 `swagger-v3.v3.json`:
@@ -772,12 +790,22 @@ Nähme man `total` als Gesamtzahl, bräche `/rest/api/3/issue/{id}/worklog --pag
 Seite 1 ab, falls die erste Lesart zutrifft — genau die stille Kürzung, die §5 an anderer
 Stelle ausschließt. Die Terminierung an der **unvollen Seite** ist gegen alle drei Lesarten
 robust und braucht die Frage gar nicht zu beantworten. `total` wird nur noch als obere
-Schranke gegen Endlosläufe mitgeführt: Liefert der Server mehr Elemente, als `total`
-verspricht, ist das eine Warnung auf stderr, kein Abbruch.
+Schranke mitgeführt — und die Warnung bei Überschreitung feuert **ausschließlich, wenn die
+Antwort ein `isLast`-Feld trägt**. Nur in der `PageBean`-Familie ist `total` belegt die
+Gesamtzahl (live: `maxResults=2` → `total: 100`, `isLast: false`). Ohne diese Einschränkung
+wäre die Warnung auf genau den Endpoints garantiertes Rauschen, die die ganze Regel
+begründen: Bei der Worklog-Lesart überschreitet **jeder** mehrseitige Lauf ab Seite 2 die
+Schranke, und Nutzer lernen, die Meldung zu ignorieren.
 
-*Nebenwirkung, bewusst in Kauf genommen:* Ist die letzte Seite zufällig exakt voll, kostet
-das einen zusätzlichen Request, der eine leere Seite liefert. Ein Request gegen die
-Gewissheit, nichts zu verschlucken — das ist der richtige Tausch.
+*Zwei bewusst in Kauf genommene Nebenwirkungen:*
+
+1. Ist die letzte Seite zufällig exakt voll, kostet das einen zusätzlichen Request, der
+   eine leere Seite liefert. Ein Request gegen die Gewissheit, nichts zu verschlucken.
+2. **Restrisiko:** Liefert ein Endpoint mitten im Lauf eine kurze Seite aus anderem Grund
+   als Erschöpfung — etwa weil die Berechtigungsfilterung Elemente entfernt, *nachdem*
+   gezählt wurde —, endet der Lauf zu früh. Ob Jira das auf Offset-Endpoints tut, ist
+   unbestätigt (V-10). Das ist der eingetauschte Preis dafür, `total` nicht zu trauen, und
+   steht hier, damit er nicht unbemerkt bleibt.
 
 **Warum die Reihenfolge nötig ist:** `PageBeanProject` trägt `isLast` **und** `values`
 (§2.3) — es erfüllt damit sowohl die Offset- als auch, bei naiver Prüfung, die
@@ -834,18 +862,23 @@ Die Allowlist-Prüfung erfolgt **nach** der Auflösung, auf der fertigen absolut
 | Offset-Adapter: `startAt` wächst nicht streng monoton | Loop-Guard |
 | Kein passender Umschlag auf Seite 1 (Items-Feld fehlt) | Abbruch mit Exit 1 (siehe oben) |
 | **Adapter 2–4:** fehlendes Cursor-Feld auf **irgendeiner** Seite, auch der ersten | Reguläres Ende, **Exit 0** |
-| **Adapter 0 und 1:** ausschließlich die Terminierungsbedingung ihrer Tabellenzeile — `isLast`, `startAt + len >= total` bzw. unvolle Seite. `nextPage` wird **nicht** ausgewertet | Reguläres Ende, **Exit 0** |
+| **Adapter 0 und 1:** ausschließlich die Terminierungsbedingung ihrer Tabellenzeile — `isLast == true` bzw. unvolle oder leere Seite. Weder `nextPage` noch `total` werden ausgewertet | Reguläres Ende, **Exit 0** |
 | **Adapter 0:** Seite mit **0 Elementen** | Sofortiges reguläres Ende, **Exit 0** — vor jeder Seitengrößen- oder Loop-Guard-Prüfung |
 | `isLast == true` | Reguläres Ende, **Exit 0**, vor jeder Loop-Guard-Prüfung |
 
 **Die Limitprüfung greift erst, wenn nach der abgerufenen Seite noch eine Folgeseite
 existiert.** Ein Lauf, der auf genau der Limitseite regulär endet, ist vollständig →
-Exit 0, **ohne** Kürzungshinweis. Bei den Adaptern 1–4 ist das an der Seite selbst
-ablesbar (`total`, `isLast`, Cursor, `next`). **Bei Adapter 0 gibt es kein solches
-Signal** — dort gilt: Ist die Terminierungsbedingung nicht eingetreten, wird eine
-Folgeseite angenommen und der Kürzungshinweis erscheint. Eine volle letzte Seite genau am
-Limit wird dort also als gekürzt gemeldet; das ist die einzige verbleibende Unschärfe und
-sie liegt auf der sicheren Seite. Andernfalls meldete ein Ergebnis mit exakt 100 Seiten
+Exit 0, **ohne** Kürzungshinweis. Ablesbar ist das an der Seite selbst nur bei den
+**Adaptern 2–4** (Cursor, `next`) sowie bei Adapter 1, **wenn** die Antwort `isLast`
+trägt.
+
+**Bei Adapter 0 und bei Adapter 1 ohne `isLast`** — also gerade bei `PageOfComments` und
+`PageOfWorklogs` — gibt es kein solches Signal: Eine volle Seite kann die letzte sein oder
+nicht. Dort gilt: Ist die Terminierungsbedingung nicht eingetreten, wird eine Folgeseite
+angenommen und der Kürzungshinweis erscheint. Eine zufällig exakt volle letzte Seite genau
+am Limit wird also als gekürzt gemeldet. Das ist die verbleibende Unschärfe, und sie liegt
+auf der sicheren Seite — lieber ein Hinweis zu viel als ein stillschweigend
+abgeschnittenes Ergebnis. Andernfalls meldete ein Ergebnis mit exakt 100 Seiten
 eine Kürzung, die nicht stattgefunden hat — beim Default sogar mit Exit 1.
 
 Ein Treffer mit 0 Ergebnissen und eine Ergebnismenge, die ein exaktes Vielfaches der
@@ -964,7 +997,7 @@ Regeln:
 | 27 | `TestExitCode_UserCancel_Is2` | Ctrl-C bzw. abgebrochener Browser-Flow → Exit 2 |
 | 28 | `TestApiFlags_MatchGhSemantics` | `-F k=50` erzeugt `50` (Zahl), `-f k=50` erzeugt `"50"` (String) |
 | 29 | `TestPaginate_JiraOffsetBean_ProjectSearch` | `isLast:false` + `startAt/maxResults/total` → mehrere Seiten, **nicht** Ende nach Seite 1 |
-| 30 | `TestPaginate_JiraOffset_NoIsLast_UsesTotal` | `PageOfComments`-Shape: Ende bei `startAt + len >= total` |
+| 30 | `TestPaginate_JiraOffset_NoIsLast_UsesShortPage` | `PageOfComments`-Shape: Ende an der unvollen Seite, **nicht** über `total`. Fixture deckt zusätzlich die exakt volle letzte Seite ab (dann ein Extra-Request auf die leere Seite) |
 | 31 | `TestPaginate_UnknownShape_FailsLoud` | Antwort ohne Cursor- und Offset-Feld → Exit 1, keine stille Seite-1-Ernte |
 | 32 | `TestPaginate_ItemFieldPerShape` | `issues` / `values` / `comments` / `results` — je ein Golden File; fehlendes Feld = Fehler |
 | 33 | `TestErrors_TokenEndpoint_InvalidGrant_IsExit4` | Getrennt für Atlassian (403) und Bitbucket (400) |
@@ -1008,10 +1041,12 @@ Regeln:
 | 68 | `TestPaginate_OffsetWithoutNextPage_ContinuesUntilShortPage` | `PageOfComments` mit 250 Treffern liefert alle 250, nicht 50 |
 | 68b | `TestPaginate_OffsetTotalIsPerPage_StillHarvestsAll` | `total` = Seitenlänge (Worklog-Lesart) → der Lauf endet trotzdem erst an der unvollen Seite |
 | 68c | `TestPaginate_OffsetEmptyPageBeforeTotalReached_ExitIs0` | `total: 250`, aber leere Seite bei `startAt: 100` → Exit 0 ohne Kürzungshinweis |
-| 68d | `TestPaginate_OffsetExceedsTotal_WarnsButContinues` | Mehr Elemente als `total` → stderr-Warnung, kein Abbruch |
+| 68d | `TestPaginate_OffsetExceedsTotal_WarnsOnlyWithIsLast` | `PageBean` mit `isLast` und mehr Elementen als `total` → stderr-Warnung, kein Abbruch. `PageOfWorklogs` ohne `isLast` und `total` = Seitenlänge → **keine** Warnung über mehrere Seiten |
+| 68e | `TestPaginate_OffsetServerCapsMaxResults` | Request `maxResults=500`, Antwort `maxResults=100` mit 100 Items → Lauf geht weiter, `startAt` wächst um **100** |
+| 68f | `TestPaginate_OffsetFullLastPage_AtLimit_WithAndWithoutIsLast` | Mit `isLast: true` → Exit 0 ohne Hinweis; ohne `isLast` → Folgeseite angenommen |
 | 69 | `TestPaginate_BareArray_UsesStartAtUntilShortPage` | Nacktes Array + `startAt`; Ende bei unvoller Seite |
 | 69b | `TestPaginate_BareArray_EmptyFirstPage_ExitIs0` | Leeres Suchergebnis ohne `maxResults` im Request → Exit 0, **kein** Loop-Guard |
-| 70 | `TestPaginate_OffsetStartAtNotAdvancing_LoopGuard` | `maxResults: 0` in der Antwort → Loop-Guard statt 100 identischer Requests |
+| 70 | `TestPaginate_OffsetStartAtNotAdvancing_LoopGuard` | `maxResults: 0` **bei nicht-leerer Items-Liste** → Loop-Guard statt 100 identischer Requests. Das Fixture ist bewusst synthetisch: Jira klemmt `maxResults=0` live auf 1 hoch. Bei leerer Liste greift stattdessen die Leere-Seite-Regel mit Exit 0 |
 | 71 | `TestApiFlags_SlurpWithoutPaginate_IsUsageError` | Exit 1 |
 | 72 | `TestPaginate_BufferedBranch_MidStreamError_EmitsFilteredPartial` | Mit `--jq` wird die geerntete Menge gefiltert ausgegeben |
 | 73 | `TestErrors_SiteHost404NonJson_MeansUnknownSite` | Von `401` (Auth) unterscheidbare Meldung |
@@ -1068,6 +1103,7 @@ CI-Assertions verifiziert, nicht über Tests.
 | V-5 | Bleibt unter `/ex/confluence/{cloudId}` das `/wiki`-Präfix erforderlich? Der frühere „Beleg" war eine 404-Antwort des Gateways, die nur den Anfragepfad zurückspiegelt und nichts beweist. | **blockierend für §5** | Ein authentifizierter Aufruf mit echter cloudId |
 | V-6 | Unterstützt Atlassian 3LO inzwischen PKCE? Quelle stammt von 05/2024. Falls ja, entfällt die Bring-Your-Own-App-Pflicht für den interaktiven Flow. | nicht blockierend | Vor dem OAuth-Task einmal prüfen |
 | V-7 | Liefert `/rest/api/3/search/jql` ohne `fields`-Angabe nur IDs? | nicht blockierend | Beim ersten authentifizierten Suchaufruf |
+| V-10 | Liefert ein Jira-Offset-Endpoint mitten im Lauf eine kurze Seite, weil die Berechtigungsfilterung nach dem Zählen Elemente entfernt? Dann endet der Lauf zu früh (§5, Restrisiko). Prüfung: Issue mit rollenbeschränkten Kommentaren, `total` gegen `len(comments)` je Seite | nicht blockierend, aber **vor dem Schließen** des Pagination-Tasks zu prüfen | Erster authentifizierter Integrationslauf |
 | V-9 | Bedeutung von `total` bei `PageOfWorklogs`/`PageOfChangelogs` — Seiten- oder Gesamtzahl? Die Swagger widerspricht sich (§5). **Nicht blockierend**, weil die Terminierung bewusst nicht mehr von `total` abhängt; die Antwort verbessert nur die Warnung aus §5 | nicht blockierend | Beim ersten authentifizierten Worklog-Aufruf |
 | V-8 | Verhalten von `{site}/_edge/tenant_info` jenseits des einen verifizierten Hosts: Custom Domain, Site mit erzwungenem SSO, Site mit IP-Allowlist. Belegt ist bisher nur `ecosystem.atlassian.net` → 200; Nachbarhosts liefern 404 bzw. 302 auf `id.atlassian.com`. | **blockierend für §4.2** | Vor dem Login-Task, gegen eine echte Custom-Domain-Site |
 
