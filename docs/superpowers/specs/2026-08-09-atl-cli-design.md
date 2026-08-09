@@ -421,7 +421,7 @@ contexts:
 | `cloud_id` | gecacht, siehe unten |
 | `bitbucket_workspace` | eigenes Feld, weil `accessible-resources` keine Bitbucket-Workspaces liefert (§2.1) und Bitbucket kein cloudId-Konzept hat |
 | `email` | Basic-Auth-Benutzer für API-Token (§4.3) |
-| `products.{jira,confluence,bitbucket}.credential_kind` | Credential-**Art** je Produkt: `api-token`, `atlassian-oauth`, `bitbucket-oauth` oder `exec`. Ein Kontext darf Jira per 3LO und Bitbucket per API-Token bedienen |
+| `products.{jira,confluence,bitbucket}.credential_kind` | Credential-**Art** je Produkt: `api-token`, `atlassian-oauth` oder `bitbucket-oauth`. Ein Kontext darf Jira per 3LO und Bitbucket per API-Token bedienen. **`exec` ist kein Wert dieses Feldes** — siehe unten |
 | `products.*.token_base` | **Nur bei `api-token`:** Ergebnis des Probes aus §4.3 — `site` oder `gateway`. Zwei verschiedene Achsen: `credential_kind` sagt, *womit* authentifiziert wird, `token_base`, *wogegen*. Frühere Fassungen vermischten beides, indem sie `classic-token`/`scoped-token` als Credential-Art führten |
 | `products.*.oauth.client_id`, `products.*.oauth.scopes` | für `--renew` und den Refresh-Pfad |
 | `products.*.access_token_expires_at` | Cache-Steuerung (§4.4) |
@@ -481,6 +481,15 @@ Vier Implementierungen: **APIToken** (Basic, `email:token`), **AtlassianOAuth**
 (eigener Consumer, eigene Endpoints, 2-h-Access-Token), **Exec** (führt ein
 konfiguriertes Kommando aus und liest den Token von dessen stdout — Anschlusspunkt für
 Vault, TPM oder einen späteren Broker).
+
+**`credential_exec` ist eine Quelle, keine Credential-Art.** Frühere Fassungen führten
+`exec` als vierten Wert von `credential_kind` — ein Widerspruch in sich, denn das
+Auth-Schema kommt laut der Regel unten aus genau diesem Feld, und „exec" beantwortet die
+Frage nach Basic oder Bearer nicht. Richtig ist: `credential_kind` bleibt `api-token` oder
+eine OAuth-Art und bestimmt das Schema; ein gesetztes `credential_exec` ersetzt nur den
+**Bezugsweg** des Tokens — statt aus dem Store kommt er aus dem Kommando. Ein
+Vault-gestützter API-Token ist damit `credential_kind: api-token` **plus**
+`credential_exec` und wird als Basic mit der E-Mail des Kontexts gesendet.
 
 **Exec-Vertrag, vollständig festgelegt** — sonst erfindet ihn jede Task neu und jede
 spätere Korrektur ist ein Bruch:
