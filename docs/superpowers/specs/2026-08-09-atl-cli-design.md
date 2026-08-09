@@ -200,8 +200,8 @@ wird):
 | `--oauth` | `atl login` | Startet den 3LO-Browser-Flow statt nach einem API-Token zu fragen |
 | `--client-id` | `atl login --oauth` | Client-ID der eigenen 3LO-App. Kein Geheimnis |
 | `--client-secret-stdin`, `--client-secret-file` | `atl login --oauth` | Client-Secret ausschließlich über stdin oder Datei — **nie** als Flag-Wert (§4.7) |
-| `--scopes` | `atl login --oauth` | Scope-Liste; Default siehe V-11 |
-| `--redirect-port` | `atl login --oauth` | Fester Loopback-Port, falls die App eine feste Callback-URL registriert hat |
+| `--scope` | `atl login --oauth` | Scope, wiederholbar; Default siehe V-11 |
+| `--redirect-uri` | `atl login --oauth` | Vollständige Callback-URL, nicht nur ein Port: Atlassian verlangt sie **verbatim** so registriert, inklusive Pfad. Nur `http` auf einen Loopback-Host |
 | `--no-browser` | `atl login --oauth` | Gibt die Autorisierungs-URL aus, statt einen Browser zu starten — für Remote-Sessions |
 | `--store` | global, nicht nur `atl login` | Die Store-Wahl wird im Kontext gespeichert (§4.2, Feld `store`); dieses Flag und `ATL_STORE` überschreiben sie für einen Aufruf |
 | `--purge` | `atl logout` | Entfernt zusätzlich die Kontextzeile aus der Config |
@@ -552,6 +552,25 @@ Im Keyring liegen **drei getrennte Einträge pro Kontext und Produkt**:
 | `atl:{context}:{product}:refresh` | Refresh-Token bzw. API-Token, nackt | bis zur Rotation |
 | `atl:{context}:{product}:access` | Access-Token, nackt | bis `access_token_expires_at` |
 | `atl:{context}:{product}:client-secret` | OAuth-Client-Secret (3LO bzw. Bitbucket-Consumer), nackt | bis zum Widerruf |
+
+**Ausnahme für OAuth: der Schlüssel ist grant-bezogen, nicht produktbezogen.**
+Ein 3LO-Grant gilt für den Nutzer und die App, nicht für ein Produkt — die Scopes eines
+Grants spannen Jira und Confluence gemeinsam. Läge dasselbe Refresh-Token unter zwei
+Produktschlüsseln, würde die Rotation nur einen davon aktualisieren, und der nächste
+Aufruf über das andere Produkt löste ein bereits deaktiviertes Token ein. Außerhalb des
+10-Minuten-Leeway wertet Atlassian das als Kompromittierung und **entzieht den gesamten
+Grant** (§4.6). OAuth-Credentials liegen deshalb unter
+
+```
+atl:{context}:oauth:{client-id-fingerprint}:{refresh|access|client-secret}
+```
+
+Der Fingerprint trennt zwei verschiedene Apps im selben Kontext; Produkte, die sich einen
+Grant teilen, teilen sich damit automatisch **einen** Schlüssel. API-Token bleiben
+produktbezogen wie oben — dort ist ein Credential pro Produkt die Realität.
+
+*Belegt statt vermutet:* Der Fehler wurde am echten Rotationspfad reproduziert — nach der
+ersten Jira-Rotation lieferte Confluence `invalid_grant: Unknown or invalid refresh token`.
 
 Der dritte Eintrag ist nicht optional: Der Token-Exchange verlangt `client_secret`
 zwingend (§2.1), also braucht **jeder** Refresh nach Ablauf des Access-Tokens Zugriff
