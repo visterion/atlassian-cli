@@ -1,0 +1,126 @@
+package auth
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/ufelmann/atlassian-cli/internal/product"
+)
+
+func TestProbeBothBasesFailIsAuthErrorNotClassification(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	_, err := probeAgainst(context.Background(), srv.Client(), product.Jira,
+		[]candidate{{product.KindClassicToken, srv.URL}, {product.KindScopedToken, srv.URL}},
+		NewAPIToken("a@b.c", "tok"))
+	if err == nil {
+		t.Fatal("both bases failing must be an auth error, never a classification")
+	}
+	if exitcode.From(err) != exitcode.Auth {
+		t.Fatalf("exit code = %d, want 4", exitcode.From(err))
+	}
+}
+
+func TestProbe403IsAuthWithDistinctMessage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	_, err := probeAgainst(context.Background(), srv.Client(), product.Jira,
+		[]candidate{{product.KindClassicToken, srv.URL}}, NewAPIToken("a@b.c", "tok"))
+	if exitcode.From(err) != exitcode.Auth {
+		t.Fatalf("exit code = %d, want 4", exitcode.From(err))
+	}
+	if !contains(err.Error(), "scope") {
+		t.Fatalf("a 403 must mention scopes, not just say invalid: %v", err)
+	}
+}
+
+func TestProbeFirst2xxWins(t *testing.T) {
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer bad.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer good.Close()
+
+	kind, err := probeAgainst(context.Background(), good.Client(), product.Jira,
+		[]candidate{{product.KindClassicToken, bad.URL}, {product.KindScopedToken, good.URL}},
+		NewAPIToken("a@b.c", "tok"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kind != product.KindScopedToken {
+		t.Fatalf("kind = %q, want scoped-token", kind)
+	}
+}
+
+func TestProbeRejectsBitbucket(t *testing.T) {
+	// Bitbucket has a single base URL regardless of token kind (see
+	// product.BaseURL), so there is nothing to classify; a caller that lands
+	// here for Bitbucket has a bug, not an ambiguous credential. The guard
+	// must reject before ever attempting a network call, so it reports a
+	// plain usage error (exitcode.Error), distinct from the auth error
+	// (exitcode.Auth) that probeAgainst reports on a failed network probe --
+	// that distinction is what makes this test fail if the guard is removed,
+	// since Bitbucket's fixed real base URL is unreachable in this sandbox
+	// and a removed guard would surface as an Auth error instead.
+	_, err := Probe(context.Background(), http.DefaultClient, product.Bitbucket, "acme.atlassian.net", "cid", NewAPIToken("a@b.c", "tok"))
+	if err == nil {
+		t.Fatal("probing bitbucket must be rejected, not silently attempted")
+	}
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit code = %d, want %d (plain usage error, not an auth failure)", exitcode.From(err), exitcode.Error)
+	}
+}
+
+func TestProbeRejectsNonAPITokenAuthenticator(t *testing.T) {
+	// The probe exists only to disambiguate the two api-token shapes; an
+	// OAuth authenticator already knows its own kind and must not be probed.
+	// The candidate server answers 200 to every request: if the guard were
+	// removed, probeAgainst would happily classify against it and return a
+	// nil error, so this test would fail without the guard rather than
+	// merely getting a differently-shaped error.
+	// BaseURL always prepends "https://", so the fake server must speak TLS
+	// with a certificate srv.Client() trusts.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "https://")
+
+	_, err := Probe(context.Background(), srv.Client(), product.Jira, host, "cid", oauthStub{})
+	if err == nil {
+		t.Fatal("probing a non-api-token authenticator must be rejected")
+	}
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit code = %d, want %d (plain usage error, not an auth failure)", exitcode.From(err), exitcode.Error)
+	}
+}
+
+type oauthStub struct{}
+
+func (oauthStub) Apply(*http.Request) error { return nil }
+func (oauthStub) Kind() string              { return "atlassian-oauth" }
+
+func contains(s, sub string) bool {
+	return len(s) >= len(sub) && (len(sub) == 0 || indexOf(s, sub) >= 0)
+}
+func indexOf(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
