@@ -105,8 +105,9 @@ Endpoints still auf eine Seite.
 | Shape | Vorkommen | Mechanik | Belegter Fallstrick |
 |---|---|---|---|
 | **Jira-Cursor** | `/rest/api/3/search/jql`, als GET **und** POST | `nextPageToken` plus **`isLast`**. `GET/POST /rest/api/3/search` ist **entfernt** (`410 Gone`). Kein `total`; Zählung über `POST /rest/api/3/search/approximate-count`. Items im Feld **`issues`**. Belegt: `SearchAndReconcileResults → ['isLast','issues','names','nextPageToken','schema','warnings']` | Beim **POST**-Suchpfad steht der Cursor im **Request-Body**, nicht in der URL. `nextPageToken` kann sich wiederholen → **Endlosschleife**: <https://community.atlassian.com/forums/Jira-questions/JIRA-Search-pagination-with-nextPageToken-doesn-t-updated-on-2nd/qaq-p/3101873> |
-| **Jira-Offset (`PageBean`)** | `/rest/api/3/project/search`, `/rest/api/3/users/search` u. v. m. | `startAt` / `maxResults` / `total` / `isLast` / `nextPage`. Items im Feld **`values`** | Belegt aus <https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json>: `PageBeanProject → ['isLast','maxResults','nextPage','self','startAt','total','values']`, **nicht** deprecated |
-| **Jira-Offset ohne `isLast`** | `/rest/api/3/issue/{key}/comment` | `startAt` / `maxResults` / `total`, **kein** Cursor, **kein** `isLast`. Items im Feld **`comments`** | Belegt: `PageOfComments → ['comments','maxResults','startAt','total']`. Ende erst über `startAt + len(items) >= total` erkennbar |
+| **Jira-Offset (`PageBean`)** | `/rest/api/3/project/search`, `/rest/api/3/field/search`, `/rest/api/3/issue/{key}/changelog` | `startAt` / `maxResults` / `total` / `isLast` / `nextPage`. Items im Feld **`values`** | Belegt aus <https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json>: `PageBeanProject → ['isLast','maxResults','nextPage','self','startAt','total','values']`, **nicht** deprecated |
+| **Jira-Offset ohne `isLast`** | `/rest/api/3/issue/{key}/comment`, `/issue/{id}/worklog`, `/dashboard`, `/issue/{id}/changelog/list` | `startAt` / `maxResults` / `total`, **kein** Cursor, **kein** `isLast`. Das Items-Feld **wechselt pro Endpoint** | Belegt: `PageOfComments → ['comments',…]`, `PageOfWorklogs → ['worklogs',…]`, `PageOfChangelogs → ['histories',…]`, `PageOfDashboards → ['dashboards',…]`. Ende erst über `startAt + len(items) >= total` erkennbar |
+| **Jira-Bare-Array** | `/rest/api/3/users/search`, `/user/search`, `/users` und fünf weitere User-Endpoints | Antwort ist ein **nacktes JSON-Array**, kein Umschlag; Paginierung nur über die Query-Parameter `startAt`/`maxResults` | Belegt: `/rest/api/3/users/search` liefert laut Swagger `{"type":"array","items":{"$ref":"…/User"}}` — kein `$ref` auf einen PageBean. Ohne `total` ist das Ende nur an einer unvollen Seite erkennbar |
 | **Confluence v2** | alle v2-Endpoints | Cursor im **`Link`-Header** (`rel="next"`) **und** im Body unter `_links.next`. Beide **wurzelabsolut** wie `/wiki/api/v2/pages?limit=5&cursor=…`. Items im Feld **`results`** | Muss per Konkatenation an die Base gehängt werden, **nicht** per RFC-3986-Auflösung (§2.2). Wörtlich: „This relative URL will also be available under the `_links.next` property of paginated responses." <https://developer.atlassian.com/cloud/confluence/rest/v2/intro/> |
 | **Bitbucket** | alle 2.0-Endpoints | `next` (**absolute** URL), `page`, `pagelen`, `size`. Items im Feld **`values`** | `next` ist eine vollständige URL → Host muss gegen die Allowlist geprüft werden |
 
@@ -222,6 +223,7 @@ Komma-String wäre der falsche Typ.
 | `--paginate --slurp` | Array der **vollständigen Seitenobjekte** — für Fälle, in denen Metadaten wie `total` gebraucht werden |
 | `--paginate --jq` / `--template` | Der Filter läuft auf dem **fertigen** Array. Streaming entfällt für diese Kombination, weil `jq` eine geschlossene Eingabe braucht; bei mehr als `--max-pages` Seiten greift ohnehin das Limit |
 | `--paginate -i` | **Usage-Fehler, Exit 1.** Header-Blöcke zwischen Array-Elementen wären kein gültiges JSON und würden die Parsbarkeits-Garantie aus §5 brechen |
+| `--slurp` **ohne** `--paginate` | **Usage-Fehler, Exit 1** — wie bei `gh`. Ohne Paginierung gibt es nur eine Seite, ein Array darum wäre bedeutungslos |
 
 Der Pfad ist immer der vollständige API-Pfad:
 
@@ -723,10 +725,22 @@ Die Erkennung wird **in dieser Reihenfolge** geprüft; die erste passende Regel 
 
 | # | Adapter | Erkennung am Umschlag | Nächste Seite | Items aus |
 |---|---|---|---|---|
-| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true` bzw. — wenn `isLast` fehlt — bei `startAt + len(items) >= total` | `values`, sonst `comments`; fehlen beide → Fehler |
+| 0 | Jira-Bare-Array | Antwortkörper ist ein **JSON-Array** statt eines Objekts | `startAt += Seitengröße` als Query-Parameter. Seitengröße = `maxResults` aus dem Request, ersatzweise `len(items)` der ersten Seite. Ende, sobald eine Seite **weniger** als die Seitengröße liefert | der Array selbst |
+| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true` bzw. — wenn `isLast` fehlt — bei `startAt + len(items) >= total` | **das einzige Array-Feld** im Umschlag (siehe unten) |
 | 2 | Jira-Cursor | `issues` vorhanden **und** (`nextPageToken` **oder** `isLast`) | bei **POST** `/search/jql` Cursor in den **Body**, Methode und URL bleiben gleich; bei **GET** als Query-Parameter `nextPageToken` | `issues` |
 | 3 | Confluence | `results` vorhanden | `Link`-Header `rel="next"`, sonst `_links.next`: wurzelabsoluter Verweis, **per Konkatenation** `base + ref` — ausdrücklich **nicht** `url.URL.ResolveReference`, das unter `…/ex/confluence/{cloudId}` das Präfix verschlucken würde (§2.2) | `results` |
 | 4 | Bitbucket | `values` vorhanden **und** eines von `page`, `pagelen`, `size` | `next` (absolute URL) direkt, Host gegen Allowlist | `values` |
+
+**Das Items-Feld des Offset-Adapters wird bestimmt, nicht aufgezählt:** Es ist das einzige
+Feld vom Typ Array im Umschlag, unter Ausschluss der bekannten Metafelder `startAt`,
+`maxResults`, `total`, `isLast`, `nextPage`, `prev`, `next`, `self`. Eine feste Liste wäre
+falsch — belegt sind mindestens `values`, `comments`, `worklogs`, `histories` und
+`dashboards`, und jeder neue Jira-Endpoint kann einen weiteren Namen einführen.
+
+*Ausnahme:* Enthält ein Umschlag **mehr als ein** Array-Feld — belegt für
+`PageOfCreateMetaIssueTypeWithField` mit `fields` **und** `results` —, ist das Feld nicht
+eindeutig bestimmbar. Dann bricht `--paginate` mit Exit 1 und einer Meldung ab, die beide
+Kandidaten nennt und `--jq` als Ausweg empfiehlt. Raten wäre hier schlimmer als abbrechen.
 
 **Warum die Reihenfolge nötig ist:** `PageBeanProject` trägt `isLast` **und** `values`
 (§2.3) — es erfüllt damit sowohl die Offset- als auch, bei naiver Prüfung, die
@@ -751,6 +765,11 @@ Daraus folgt die Regel:
 - **Auf jeder Seite, auch der ersten:** Ein fehlendes Cursor- bzw. `next`-Feld des
   gewählten Adapters ist das **reguläre Ende** — Exit 0. Das gilt ausdrücklich auch, wenn
   die erste Seite zugleich die letzte ist, und für ein leeres Ergebnis.
+  **Diese Regel gilt nur für die cursorbasierten Adapter 2, 3 und 4.** Für die
+  Offset-Adapter 0 und 1 gilt ausschließlich die Terminierungsbedingung aus ihrer
+  Tabellenzeile; insbesondere wird `nextPage` **nicht** ausgewertet. Sonst würde
+  `/rest/api/3/issue/{key}/comment --paginate` — `PageOfComments` hat nie ein `nextPage` —
+  nach Seite 1 mit Exit 0 enden und von 250 Kommentaren 50 liefern, kommentarlos.
 
 Ohne diese Unterscheidung würde jeder vollständige Lauf mit Exit 1 enden — der
 mehrseitige auf der letzten Seite, der einseitige sofort.
@@ -772,14 +791,25 @@ Die Allowlist-Prüfung erfolgt **nach** der Auflösung, auf der fertigen absolut
 | Leere Seite **ohne** Folge-Cursor | Sauberes Ende, **Exit 0** |
 | Leere Seite **mit** bereits gesehenem Folge-Cursor | Loop-Guard |
 | Cursor identisch zu einem bereits gesehenen | Loop-Guard (dokumentierter Jira-Bug) |
-| Seitenlimit erreicht, Limit **explizit** gesetzt | Ende mit **Exit 0** plus stderr-Hinweis, dass gekürzt wurde — der Nutzer hat es so gewollt |
-| Seitenlimit erreicht, **Default** (100) | Abbruch mit **Exit 1** und klarer Meldung — eine stille Kürzung bei einem Limit, das der Nutzer nie gewählt hat, wäre irreführend |
+| Seitenlimit erreicht **und es existiert noch eine Folgeseite**, Limit **explizit** gesetzt | Ende mit **Exit 0** plus stderr-Hinweis, dass gekürzt wurde — der Nutzer hat es so gewollt |
+| Seitenlimit erreicht **und es existiert noch eine Folgeseite**, **Default** (100) | Abbruch mit **Exit 1** und klarer Meldung — eine stille Kürzung bei einem Limit, das der Nutzer nie gewählt hat, wäre irreführend |
+| Offset-Adapter: `startAt` wächst nicht streng monoton | Loop-Guard |
 | Kein passender Umschlag auf Seite 1 (Items-Feld fehlt) | Abbruch mit Exit 1 (siehe oben) |
 | Fehlendes Cursor-Feld auf **irgendeiner** Seite, auch der ersten | Reguläres Ende, **Exit 0** |
 | `isLast == true` | Reguläres Ende, **Exit 0**, vor jeder Loop-Guard-Prüfung |
 
+**Die Limitprüfung greift erst, wenn nach der abgerufenen Seite noch eine Folgeseite
+existiert.** Ein Lauf, der auf genau der Limitseite regulär endet, ist vollständig →
+Exit 0, **ohne** Kürzungshinweis. Andernfalls meldete ein Ergebnis mit exakt 100 Seiten
+eine Kürzung, die nicht stattgefunden hat — beim Default sogar mit Exit 1.
+
 Ein Treffer mit 0 Ergebnissen und eine Ergebnismenge, die ein exaktes Vielfaches der
 Seitengröße ist, sind **normale Fälle** und dürfen nie als Endlosschleife gemeldet werden.
+
+**Auch der gepufferte Zweig verwirft nichts.** Läuft `--paginate` mit `--jq` oder
+`--template` und bricht die Paginierung ab, wird die bis dahin geerntete Menge gefiltert
+ausgegeben; der Fehler geht auf stderr und in den Exit-Code. Dieselbe Zusage wie beim
+Streaming-Zweig, nur an anderer Stelle.
 
 **Loop-Guard verwirft keine Daten.** Greift er nach 40 erfolgreichen Seiten, werden diese
 40 Seiten als **gültiges, geschlossenes JSON-Array** ausgegeben, die Ursache geht auf
@@ -814,6 +844,11 @@ Regeln:
 
 - **Der Statuscode entscheidet zuerst.** 401/403 → Exit 4, unabhängig davon, ob ein Body
   existiert oder parsbar ist.
+- **Site existiert nicht:** `404` mit Nicht-JSON-Body **auf dem Site-Host** bedeutet, dass
+  die Site nicht existiert oder falsch geschrieben ist — nicht, dass die Ressource fehlt.
+  Am Status unterscheidbar, live geprüft 2026-08-09: `zzz-no-such-site-atl.atlassian.net`
+  → `404 text/html`, während `ecosystem.atlassian.net` bei fehlender Auth `401 text/html`
+  liefert. Die Meldung nennt den konfigurierten Host und `atl context show`.
 - **Jira-Feldfehler** (§2.4 Form 1): `errorMessages` wandert nach `Messages`, die Map
   `errors` nach `Fields` — bei einem abgelehnten `issue create` ist genau diese Zuordnung
   von Feldname zu Fehlertext die nützliche Information.
@@ -921,6 +956,15 @@ Regeln:
 | 62 | `TestEnvSiteContradictsContext_ExitIs1` | `ATL_SITE` widerspricht der Kontext-Site → Exit 1 |
 | 63 | `TestLogout_KeepsContextLine` / `_PurgeRemovesIt` | Ohne `--purge` bleibt die Zeile, damit `--renew` weiter funktioniert |
 | 64 | `TestPaginate_MaxPagesReached_StdoutIsValidArray` | Auch beim Limit steht ein geschlossenes, parsbares Array auf stdout |
+| 65 | `TestPaginate_ExactlyMaxPages_Complete_ExitIs0_NoTruncationWarning` | Lauf endet auf genau der Limitseite regulär → vollständig, kein Kürzungshinweis |
+| 66 | `TestPaginate_OffsetItemField_Discovered` | `worklogs`, `histories`, `dashboards`, `comments`, `values` — je ein Golden File; das Array-Feld wird bestimmt, nicht aus einer Liste geraten |
+| 67 | `TestPaginate_OffsetTwoArrayFields_FailsWithBothNames` | `PageOfCreateMetaIssueTypeWithField` → Exit 1, Meldung nennt `fields` und `results` |
+| 68 | `TestPaginate_OffsetWithoutNextPage_ContinuesUntilTotal` | `PageOfComments` mit 250 Treffern liefert alle 250, nicht 50 |
+| 69 | `TestPaginate_BareArray_UsesStartAtUntilShortPage` | Nacktes Array + `startAt`; Ende bei unvoller Seite |
+| 70 | `TestPaginate_OffsetStartAtNotAdvancing_LoopGuard` | `maxResults: 0` in der Antwort → Loop-Guard statt 100 identischer Requests |
+| 71 | `TestApiFlags_SlurpWithoutPaginate_IsUsageError` | Exit 1 |
+| 72 | `TestPaginate_BufferedBranch_MidStreamError_EmitsFilteredPartial` | Mit `--jq` wird die geerntete Menge gefiltert ausgegeben |
+| 73 | `TestErrors_SiteHost404NonJson_MeansUnknownSite` | Von `401` (Auth) unterscheidbare Meldung |
 
 ### P2
 
