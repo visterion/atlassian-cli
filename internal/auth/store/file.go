@@ -85,9 +85,11 @@ func openFile(path string, passphrase []byte) (Store, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	// Locked so that opening never races a concurrent process's first-ever
-	// write: reloadLocked picks up whatever salt actually made it to disk.
-	if err := withFileLock(f.path, f.reloadLocked); err != nil {
+	// Read-locked so that opening never races a concurrent process's
+	// first-ever write: reloadLocked picks up whatever salt actually made it
+	// to disk. This is a read (nothing is persisted here), so it uses the
+	// shared lock and doesn't serialise against other readers.
+	if err := withFileRLock(f.path, f.reloadLocked); err != nil {
 		return nil, err
 	}
 	return f, nil
@@ -100,7 +102,7 @@ func deriveKey(passphrase, salt []byte) []byte {
 func (f *fileStore) Get(k string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := withFileLock(f.path, f.reloadLocked); err != nil {
+	if err := withFileRLock(f.path, f.reloadLocked); err != nil {
 		return "", err
 	}
 	v, ok := f.data[k]
@@ -140,7 +142,7 @@ func (f *fileStore) Delete(k string) error {
 func (f *fileStore) List(prefix string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := withFileLock(f.path, f.reloadLocked); err != nil {
+	if err := withFileRLock(f.path, f.reloadLocked); err != nil {
 		return nil, err
 	}
 	var out []string
@@ -267,9 +269,20 @@ func atomicWriteOwnerOnly(path string, data []byte) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	// os.CreateTemp already creates the file at 0600 on POSIX, but that's an
-	// stdlib-internal default this package doesn't control; set it
-	// explicitly so the permission is genuinely this code's doing.
+	// Don't rely on os.CreateTemp's own default mode (0600 on Unix) to make
+	// this file owner-only: that default is stdlib-internal behaviour, not
+	// something this package controls or a test can pin. Widen to 0644 first
+	// and then narrow back to 0600 so the permission is genuinely set by
+	// this code — a test asserting 0600 must fail if the narrowing Chmod
+	// below is ever deleted. (A prior "cleanup" collapsed this to a single
+	// Chmod(0o600), reasoning that CreateTemp never produces anything wider
+	// anyway; that made the permission assertion pass even with the chmod
+	// call removed entirely, since it was then only pinning CreateTemp's
+	// default. Do not repeat that "simplification".)
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
 		return err

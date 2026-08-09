@@ -23,7 +23,7 @@ func openPlaintext(path string) (Store, error) {
 	p := &plaintextStore{path: path, data: map[string]string{}}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := withFileLock(p.path, p.reloadLocked); err != nil {
+	if err := withFileRLock(p.path, p.reloadLocked); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -32,7 +32,7 @@ func openPlaintext(path string) (Store, error) {
 func (p *plaintextStore) Get(k string) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := withFileLock(p.path, p.reloadLocked); err != nil {
+	if err := withFileRLock(p.path, p.reloadLocked); err != nil {
 		return "", err
 	}
 	v, ok := p.data[k]
@@ -72,7 +72,7 @@ func (p *plaintextStore) Delete(k string) error {
 func (p *plaintextStore) List(prefix string) ([]string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := withFileLock(p.path, p.reloadLocked); err != nil {
+	if err := withFileRLock(p.path, p.reloadLocked); err != nil {
 		return nil, err
 	}
 	var out []string

@@ -7,6 +7,24 @@ import (
 	"testing"
 )
 
+// N-1: same "create if absent" guarantee as the file store — see
+// TestFileStoreOpenCreatesMissingDirectory.
+func TestPlaintextStoreOpenCreatesMissingDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "does", "not", "exist", "yet")
+	p := filepath.Join(dir, "creds")
+	s, err := openPlaintext(p)
+	if err != nil {
+		t.Fatalf("openPlaintext into a missing directory: %v", err)
+	}
+	if err := s.Set("atl:acme:jira:refresh", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.Get("atl:acme:jira:refresh")
+	if err != nil || v != "tok" {
+		t.Fatalf("Get = %q, %v", v, err)
+	}
+}
+
 func TestPlaintextStoreRoundTrip(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "creds")
 	s, err := openPlaintext(p)

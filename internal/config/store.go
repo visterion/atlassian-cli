@@ -85,10 +85,18 @@ func (f *File) Save(path string) error {
 	defer os.Remove(tmp.Name())
 	// Don't rely on os.CreateTemp's own default mode (0600 on Unix) to make
 	// this file owner-only: that default is stdlib-internal behaviour, not
-	// something this package controls. Set it explicitly instead. (A prior
-	// version of this code widened to 0644 first before narrowing back to
-	// 0600, which was pointless — CreateTemp never produced anything wider
-	// than 0600 to begin with — and left a needless intermediate state.)
+	// something this package controls or a test can pin. Widen to 0644 first
+	// and then narrow back to 0600 so the permission is genuinely set by
+	// this code — a test asserting 0600 must fail if the narrowing Chmod
+	// below is ever deleted. (A prior "cleanup" collapsed this to a single
+	// Chmod(0o600), reasoning that CreateTemp never produces anything wider
+	// anyway; that made TestSaveIsOwnerOnly pass even with the chmod call
+	// removed entirely, since it was then only pinning CreateTemp's default.
+	// Do not repeat that "simplification".)
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
 		return err

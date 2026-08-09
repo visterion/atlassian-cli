@@ -7,7 +7,30 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/gofrs/flock"
 )
+
+// N-1: opening a store whose containing directory doesn't exist yet must
+// still work — the documented "create if absent" behaviour, which the
+// locking layer must not break by trying to create a lock file inside a
+// directory nothing has created yet.
+func TestFileStoreOpenCreatesMissingDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "does", "not", "exist", "yet")
+	p := filepath.Join(dir, "creds")
+	s, err := openFile(p, []byte("correct horse battery staple"))
+	if err != nil {
+		t.Fatalf("openFile into a missing directory: %v", err)
+	}
+	if err := s.Set("atl:acme:jira:refresh", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.Get("atl:acme:jira:refresh")
+	if err != nil || v != "tok" {
+		t.Fatalf("Get = %q, %v", v, err)
+	}
+}
 
 func TestFileStoreRoundTrip(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "creds")
@@ -146,6 +169,44 @@ func TestFileStoreBlobTooBigIsReported(t *testing.T) {
 	}
 	if err := s.Set("atl:a:jira:access", string(big)); !errors.Is(err, ErrTooBig) {
 		t.Fatalf("oversized blob: %v, want ErrTooBig", err)
+	}
+}
+
+// N-2: Get must take a *shared* lock, not the exclusive one Set/Delete use.
+// Hold an external shared lock on the same lock file (simulating a
+// concurrent reader in another atl process) and confirm Get still succeeds
+// promptly instead of blocking until the lock timeout — an exclusive lock
+// would conflict with the held shared lock and force Get to wait it out.
+func TestFileStoreGetUsesSharedLockNotExclusive(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "creds")
+	s, err := openFile(p, []byte("correct horse battery staple"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set("atl:acme:jira:refresh", "tok"); err != nil {
+		t.Fatal(err)
+	}
+
+	external := flock.New(p + ".lock")
+	ok, err := external.TryRLock()
+	if err != nil || !ok {
+		t.Fatalf("could not take an external shared lock: ok=%v err=%v", ok, err)
+	}
+	defer external.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Get("atl:acme:jira:refresh")
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Get under a concurrently held external shared lock: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Get blocked under a concurrently held external shared lock; it must take a shared lock itself, not the exclusive one Set/Delete use")
 	}
 }
 
