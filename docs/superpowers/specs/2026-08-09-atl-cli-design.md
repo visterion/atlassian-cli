@@ -96,7 +96,7 @@ Custom Domain (§4.5). Die Pfade lauten immer vollständig: `/rest/api/3/…` (J
 tatsächlich erhalten bleiben muss, ist **nicht** bewiesen — der frühere „Beleg" war eine
 404-Antwort des Gateways, die den Anfragepfad lediglich zurückspiegelt. Siehe V-5.
 
-### 2.3 Pagination — drei unterschiedliche Schemata
+### 2.3 Pagination — sechs unterschiedliche Schemata
 
 **Die Paginierung hängt am Response-Shape, nicht am Produkt.** Jira allein benutzt drei
 verschiedene Formen — wer nur `nextPageToken` implementiert, kürzt bei den übrigen
@@ -220,7 +220,7 @@ Komma-String wäre der falsche Typ.
 | Kombination | Verhalten |
 |---|---|
 | `--paginate` allein | Ein zusammengeführtes JSON-Array der **Items** (§5). `gh` gibt stattdessen die Seiten-Dokumente aus; unsere Antworten sind aber durchweg Objekte mit einem Items-Feld, ein reines Aneinanderreihen wäre unbrauchbar |
-| `--paginate --slurp` | Array der **vollständigen Seitenobjekte** — für Fälle, in denen Metadaten wie `total` gebraucht werden |
+| `--paginate --slurp` | Array der **vollständigen Seitenobjekte** — für Fälle, in denen Metadaten wie `total` gebraucht werden. Bei Adapter 0 ist das Seitenobjekt der Array selbst, das Ergebnis also ein Array von Arrays ohne Metadaten |
 | `--paginate --jq` / `--template` | Der Filter läuft auf dem **fertigen** Array. Streaming entfällt für diese Kombination, weil `jq` eine geschlossene Eingabe braucht; bei mehr als `--max-pages` Seiten greift ohnehin das Limit |
 | `--paginate -i` | **Usage-Fehler, Exit 1.** Header-Blöcke zwischen Array-Elementen wären kein gültiges JSON und würden die Parsbarkeits-Garantie aus §5 brechen |
 | `--slurp` **ohne** `--paginate` | **Usage-Fehler, Exit 1** — wie bei `gh`. Ohne Paginierung gibt es nur eine Seite, ein Array darum wäre bedeutungslos |
@@ -713,7 +713,7 @@ type Paginator interface {
 }
 ```
 
-**Vier Adapter, ausgewählt am Response-Shape** (§2.3), nicht am Produkt:
+**Fünf Adapter, ausgewählt am Response-Shape** (§2.3), nicht am Produkt:
 
 **Erkannt wird am Seiten-Umschlag, nicht am Cursor.** Das ist der entscheidende Punkt: Ein
 Cursor-Feld fehlt auch dann, wenn die erste Seite zugleich die letzte ist — live geprüft
@@ -725,22 +725,37 @@ Die Erkennung wird **in dieser Reihenfolge** geprüft; die erste passende Regel 
 
 | # | Adapter | Erkennung am Umschlag | Nächste Seite | Items aus |
 |---|---|---|---|---|
-| 0 | Jira-Bare-Array | Antwortkörper ist ein **JSON-Array** statt eines Objekts | `startAt += Seitengröße` als Query-Parameter. Seitengröße = `maxResults` aus dem Request, ersatzweise `len(items)` der ersten Seite. Ende, sobald eine Seite **weniger** als die Seitengröße liefert | der Array selbst |
+| 0 | Jira-Bare-Array | Antwortkörper ist ein **JSON-Array** statt eines Objekts | `startAt += Seitengröße` als Query-Parameter. Seitengröße = `maxResults` aus dem Request, ersatzweise `len(items)` der ersten Seite. Ende bei einer Seite mit **0 Elementen** oder mit **weniger** Elementen als die Seitengröße | der Array selbst |
 | 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true` bzw. — wenn `isLast` fehlt — bei `startAt + len(items) >= total` | **das einzige Array-Feld** im Umschlag (siehe unten) |
 | 2 | Jira-Cursor | `issues` vorhanden **und** (`nextPageToken` **oder** `isLast`) | bei **POST** `/search/jql` Cursor in den **Body**, Methode und URL bleiben gleich; bei **GET** als Query-Parameter `nextPageToken` | `issues` |
 | 3 | Confluence | `results` vorhanden | `Link`-Header `rel="next"`, sonst `_links.next`: wurzelabsoluter Verweis, **per Konkatenation** `base + ref` — ausdrücklich **nicht** `url.URL.ResolveReference`, das unter `…/ex/confluence/{cloudId}` das Präfix verschlucken würde (§2.2) | `results` |
 | 4 | Bitbucket | `values` vorhanden **und** eines von `page`, `pagelen`, `size` | `next` (absolute URL) direkt, Host gegen Allowlist | `values` |
 
-**Das Items-Feld des Offset-Adapters wird bestimmt, nicht aufgezählt:** Es ist das einzige
-Feld vom Typ Array im Umschlag, unter Ausschluss der bekannten Metafelder `startAt`,
-`maxResults`, `total`, `isLast`, `nextPage`, `prev`, `next`, `self`. Eine feste Liste wäre
-falsch — belegt sind mindestens `values`, `comments`, `worklogs`, `histories` und
-`dashboards`, und jeder neue Jira-Endpoint kann einen weiteren Namen einführen.
+**Das Items-Feld des Offset-Adapters wird in drei Stufen bestimmt.** Eine reine Aufzählung
+wäre falsch (jeder neue Endpoint kann einen neuen Namen einführen), reine Discovery
+ebenfalls (mehrere Umschläge tragen belegt zwei Array-Felder):
 
-*Ausnahme:* Enthält ein Umschlag **mehr als ein** Array-Feld — belegt für
-`PageOfCreateMetaIssueTypeWithField` mit `fields` **und** `results` —, ist das Feld nicht
-eindeutig bestimmbar. Dann bricht `--paginate` mit Exit 1 und einer Meldung ab, die beide
-Kandidaten nennt und `--jq` als Ausweg empfiehlt. Raten wäre hier schlimmer als abbrechen.
+1. **Kandidaten sammeln:** alle Felder vom Typ Array, unter Ausschluss der Metafelder
+   `startAt`, `maxResults`, `total`, `isLast`, `nextPage`, `prev`, `next`, `self`.
+2. **Genau ein Kandidat** → das ist das Items-Feld.
+3. **Mehrere Kandidaten** → Tie-Break über die Vorzugsliste
+   `values`, `results`, `issues`, `comments`, `worklogs`, `histories`, `dashboards`,
+   `issueTypes`; der erste Treffer in dieser Reihenfolge gewinnt.
+4. **Kein Kandidat, oder mehrere Kandidaten ohne Treffer in der Vorzugsliste** →
+   `--paginate` bricht mit **Exit 1** ab, nennt die gefundenen Kandidaten und empfiehlt
+   `--jq`. Raten wäre hier schlimmer als abbrechen.
+
+Belegte Fälle, an denen sich die Stufen entscheiden (alle aus der Jira-Swagger-Spec, alle
+**nicht** deprecated):
+
+| Umschlag | Array-Felder | Ergebnis |
+|---|---|---|
+| `PageBeanProject` | `values` | Stufe 2 → `values` |
+| `PageOfComments` / `PageOfWorklogs` / `PageOfChangelogs` / `PageOfDashboards` | `comments` / `worklogs` / `histories` / `dashboards` | Stufe 2 |
+| `WorkflowSearchResponse` | `statuses`, **`values`** | Stufe 3 → `values`; `statuses` ist eine Nachschlagetabelle, kein Ergebnis |
+| `PageOfCreateMetaIssueTypes` | `createMetaIssueType`, **`issueTypes`** | Stufe 3 → `issueTypes` |
+| `PageOfCreateMetaIssueTypeWithField` | `fields`, **`results`** | Stufe 3 → `results` |
+| `ExpandPrioritySchemePage` | keine | Stufe 4 → Exit 1 |
 
 **Warum die Reihenfolge nötig ist:** `PageBeanProject` trägt `isLast` **und** `values`
 (§2.3) — es erfüllt damit sowohl die Offset- als auch, bei naiver Prüfung, die
@@ -759,7 +774,7 @@ related URLs, the `Link` header will not be present in the response and neither 
 
 Daraus folgt die Regel:
 
-- **Auf Seite 1:** Passt keiner der vier Umschläge — also fehlt schon das Items-Feld —,
+- **Auf Seite 1:** Passt keiner der fünf Umschläge — also fehlt schon das Items-Feld —,
   bricht `--paginate` mit Exit 1 ab. Eine stille Kürzung sähe sonst wie ein vollständiges
   Ergebnis aus.
 - **Auf jeder Seite, auch der ersten:** Ein fehlendes Cursor- bzw. `next`-Feld des
@@ -795,12 +810,19 @@ Die Allowlist-Prüfung erfolgt **nach** der Auflösung, auf der fertigen absolut
 | Seitenlimit erreicht **und es existiert noch eine Folgeseite**, **Default** (100) | Abbruch mit **Exit 1** und klarer Meldung — eine stille Kürzung bei einem Limit, das der Nutzer nie gewählt hat, wäre irreführend |
 | Offset-Adapter: `startAt` wächst nicht streng monoton | Loop-Guard |
 | Kein passender Umschlag auf Seite 1 (Items-Feld fehlt) | Abbruch mit Exit 1 (siehe oben) |
-| Fehlendes Cursor-Feld auf **irgendeiner** Seite, auch der ersten | Reguläres Ende, **Exit 0** |
+| **Adapter 2–4:** fehlendes Cursor-Feld auf **irgendeiner** Seite, auch der ersten | Reguläres Ende, **Exit 0** |
+| **Adapter 0 und 1:** ausschließlich die Terminierungsbedingung ihrer Tabellenzeile — `isLast`, `startAt + len >= total` bzw. unvolle Seite. `nextPage` wird **nicht** ausgewertet | Reguläres Ende, **Exit 0** |
+| **Adapter 0:** Seite mit **0 Elementen** | Sofortiges reguläres Ende, **Exit 0** — vor jeder Seitengrößen- oder Loop-Guard-Prüfung |
 | `isLast == true` | Reguläres Ende, **Exit 0**, vor jeder Loop-Guard-Prüfung |
 
 **Die Limitprüfung greift erst, wenn nach der abgerufenen Seite noch eine Folgeseite
 existiert.** Ein Lauf, der auf genau der Limitseite regulär endet, ist vollständig →
-Exit 0, **ohne** Kürzungshinweis. Andernfalls meldete ein Ergebnis mit exakt 100 Seiten
+Exit 0, **ohne** Kürzungshinweis. Bei den Adaptern 1–4 ist das an der Seite selbst
+ablesbar (`total`, `isLast`, Cursor, `next`). **Bei Adapter 0 gibt es kein solches
+Signal** — dort gilt: Ist die Terminierungsbedingung nicht eingetreten, wird eine
+Folgeseite angenommen und der Kürzungshinweis erscheint. Eine volle letzte Seite genau am
+Limit wird dort also als gekürzt gemeldet; das ist die einzige verbleibende Unschärfe und
+sie liegt auf der sicheren Seite. Andernfalls meldete ein Ergebnis mit exakt 100 Seiten
 eine Kürzung, die nicht stattgefunden hat — beim Default sogar mit Exit 1.
 
 Ein Treffer mit 0 Ergebnissen und eine Ergebnismenge, die ein exaktes Vielfaches der
@@ -941,7 +963,7 @@ Regeln:
 | 47 | `TestPaginate_GetSearchJql_CursorAsQueryParam` | GET-Variante nutzt Query-Parameter statt Body |
 | 48 | `TestProbe_ConfluenceOnlyContext_UsesConfluenceEndpoint` | Kein `/rest/api/3/myself`, kein Exit 4 bei reinem Confluence-Scope |
 | 49 | `TestPaginate_WithJq` / `_WithTemplate` / `_WithIncludeIsUsageError` | Filter puffern; `-i` + `--paginate` → Exit 1 |
-| 50 | `TestPaginate_Slurp_ReturnsPageObjects` | `--slurp` liefert Seitenobjekte statt Items |
+| 50 | `TestPaginate_Slurp_ReturnsPageObjects` | **Je Adapter.** `--slurp` liefert Seitenobjekte statt Items; bei Adapter 0 ein Array von Arrays |
 | 51 | `TestLogin_Headless_StoreFile_WithPassphraseEnv` | Token über stdin **und** Passphrase über ENV → Credential liegt verschlüsselt vor; der dokumentierte Ausweg funktioniert wirklich |
 | 52 | `TestExec_SchemeFromCredentialKind` | Basic bei `api-token`, Bearer bei OAuth — aus der Config, nicht aus der Ausgabe |
 | 53 | `TestExec_StderrIsRedacted` | Token im stderr des Kindprozesses erscheint maskiert |
@@ -958,9 +980,11 @@ Regeln:
 | 64 | `TestPaginate_MaxPagesReached_StdoutIsValidArray` | Auch beim Limit steht ein geschlossenes, parsbares Array auf stdout |
 | 65 | `TestPaginate_ExactlyMaxPages_Complete_ExitIs0_NoTruncationWarning` | Lauf endet auf genau der Limitseite regulär → vollständig, kein Kürzungshinweis |
 | 66 | `TestPaginate_OffsetItemField_Discovered` | `worklogs`, `histories`, `dashboards`, `comments`, `values` — je ein Golden File; das Array-Feld wird bestimmt, nicht aus einer Liste geraten |
-| 67 | `TestPaginate_OffsetTwoArrayFields_FailsWithBothNames` | `PageOfCreateMetaIssueTypeWithField` → Exit 1, Meldung nennt `fields` und `results` |
+| 67 | `TestPaginate_OffsetItemField_TieBreak` | `WorkflowSearchResponse` (`statuses`+`values`) → `values`; `PageOfCreateMetaIssueTypes` → `issueTypes`; `PageOfCreateMetaIssueTypeWithField` → `results`. **Keiner davon darf abbrechen** |
+| 67b | `TestPaginate_OffsetNoOrUnknownArrayField_FailsWithCandidates` | `ExpandPrioritySchemePage` (kein Array) und ein Umschlag mit zwei unbekannten Array-Namen → Exit 1, Meldung nennt die Kandidaten |
 | 68 | `TestPaginate_OffsetWithoutNextPage_ContinuesUntilTotal` | `PageOfComments` mit 250 Treffern liefert alle 250, nicht 50 |
 | 69 | `TestPaginate_BareArray_UsesStartAtUntilShortPage` | Nacktes Array + `startAt`; Ende bei unvoller Seite |
+| 69b | `TestPaginate_BareArray_EmptyFirstPage_ExitIs0` | Leeres Suchergebnis ohne `maxResults` im Request → Exit 0, **kein** Loop-Guard |
 | 70 | `TestPaginate_OffsetStartAtNotAdvancing_LoopGuard` | `maxResults: 0` in der Antwort → Loop-Guard statt 100 identischer Requests |
 | 71 | `TestApiFlags_SlurpWithoutPaginate_IsUsageError` | Exit 1 |
 | 72 | `TestPaginate_BufferedBranch_MidStreamError_EmitsFilteredPartial` | Mit `--jq` wird die geerntete Menge gefiltert ausgegeben |
