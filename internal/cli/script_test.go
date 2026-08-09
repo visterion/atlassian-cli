@@ -1,11 +1,13 @@
 package cli_test
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"os"
 	"os/exec"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,14 +44,16 @@ var scriptCmds = map[string]func(ts *testscript.TestScript, neg bool, args []str
 	// spec §3.4 warns about) would still satisfy (review round 1, I-1).
 	"status": cmdStatus,
 
-	// blockandsignal starts a real "atl" subprocess running the hidden
-	// __block-until-canceled command, sends it a real SIGINT after it has
-	// had time to install its signal handler, waits for it to exit, and
-	// writes the resulting exit code and captured stderr to files. This
-	// exercises cli.Execute's actual signal-to-exit-code plumbing
-	// end-to-end (spec §3.4) — not just mapError in isolation — proving
-	// review round 1's C-3 fix (a first SIGINT must produce exit 2, not
-	// hang forever).
+	// blockandsignal starts a real "atl" subprocess running the named
+	// hidden hook command (see internal/cli/testhooks.go), waits for its
+	// readiness marker on stderr, sends it numSignals real SIGINTs, waits
+	// for it to exit, and writes the resulting exit code and captured
+	// stderr to files. This exercises cli.Execute's actual
+	// signal-to-exit-code plumbing end-to-end (spec §3.4) — not just
+	// mapError in isolation — for both the first-signal path
+	// (__block-until-canceled, review round 1's C-3) and the
+	// second-signal escalation path (__ignore-cancel, review round 2's
+	// N-1, which had no covering test before this).
 	"blockandsignal": cmdBlockAndSignal,
 }
 
@@ -71,34 +75,82 @@ func cmdBlockAndSignal(ts *testscript.TestScript, neg bool, args []string) {
 	if neg {
 		ts.Fatalf("unsupported: ! blockandsignal")
 	}
-	if len(args) != 2 {
-		ts.Fatalf("usage: blockandsignal exitcode-file stderr-file")
+	if len(args) != 4 {
+		ts.Fatalf("usage: blockandsignal hook-command num-signals exitcode-file stderr-file")
 	}
-	exitFile, stderrFile := args[0], args[1]
+	hookCmd, numSignalsStr, exitFile, stderrFile := args[0], args[1], args[2], args[3]
+	numSignals, err := strconv.Atoi(numSignalsStr)
+	if err != nil || numSignals < 1 {
+		ts.Fatalf("blockandsignal: invalid num-signals %q", numSignalsStr)
+	}
 
 	// PATH already has the copy of this test binary registered as "atl"
 	// (testscript.Main sets that up process-wide before m.Run), so a
 	// plain LookPath finds it without reimplementing that resolution.
-	path, err := exec.LookPath("atl")
-	ts.Check(err)
+	path, lookErr := exec.LookPath("atl")
+	ts.Check(lookErr)
 
-	cmd := exec.Command(path, "__block-until-canceled")
+	cmd := exec.Command(path, hookCmd)
 	cmd.Env = append(os.Environ(), "ATL_TEST_HOOKS=1")
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+
+	stderrPipe, pipeErr := cmd.StderrPipe()
+	ts.Check(pipeErr)
+
+	var (
+		mu        sync.Mutex
+		stderrBuf bytes.Buffer
+		ready     = make(chan struct{})
+		readyOnce sync.Once
+	)
+	go func() {
+		scanner := bufio.NewScanner(stderrPipe)
+		for scanner.Scan() {
+			line := scanner.Text()
+			mu.Lock()
+			stderrBuf.WriteString(line)
+			stderrBuf.WriteByte('\n')
+			mu.Unlock()
+			if line == "ready" {
+				readyOnce.Do(func() { close(ready) })
+			}
+		}
+	}()
+
 	ts.Check(cmd.Start())
 
-	// Give the child a moment to install its signal handler and reach the
-	// blocking RunE before delivering the interrupt. cli.Execute installs
-	// signal.NotifyContext before cobra dispatches to any command, so
-	// this margin is generous, not a tight race.
-	time.Sleep(200 * time.Millisecond)
-	ts.Check(cmd.Process.Signal(os.Interrupt))
+	// Wait for the hook's readiness marker instead of a fixed sleep
+	// (review round 2, N-3): under a loaded or parallel run, a fixed
+	// sleep can fire before the child has installed its signal channel,
+	// in which case the signal hits Go's default disposition and the
+	// exit code is wrong for reasons unrelated to what this test checks.
+	select {
+	case <-ready:
+	case <-time.After(10 * time.Second):
+		ts.Fatalf("blockandsignal: %s never printed its readiness marker", hookCmd)
+	}
+
+	for i := 0; i < numSignals; i++ {
+		ts.Check(cmd.Process.Signal(os.Interrupt))
+		if i < numSignals-1 {
+			// A short gap between successive signals: POSIX standard
+			// signals are not queued, only pending, so two SIGINTs sent
+			// back-to-back with no gap risk being coalesced into one
+			// delivery. This margin is far larger than the time Execute's
+			// signal-handling goroutine needs to have already processed
+			// the first one.
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
 
 	waitErr := cmd.Wait()
 	code := exitCodeOf(ts, waitErr)
+
+	mu.Lock()
+	stderrContent := stderrBuf.String()
+	mu.Unlock()
+
 	ts.Check(os.WriteFile(ts.MkAbs(exitFile), []byte(strconv.Itoa(code)+"\n"), 0o644))
-	ts.Check(os.WriteFile(ts.MkAbs(stderrFile), stderrBuf.Bytes(), 0o644))
+	ts.Check(os.WriteFile(ts.MkAbs(stderrFile), []byte(stderrContent), 0o644))
 }
 
 // exitCodeOf extracts the numeric process exit code from err, which is

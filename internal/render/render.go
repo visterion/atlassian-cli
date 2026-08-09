@@ -45,16 +45,46 @@ type Options struct {
 // against: stdout's and stderr's TTY-ness are queried independently via
 // term.IsTerminal (spec §3.3), and NoColor honours NO_COLOR
 // (https://no-color.org) regardless of TTY-ness. json, jq and tmpl carry
-// straight through from the parsed --json/--jq/--template flags.
+// straight through from the parsed --json/--jq/--template flags. Either
+// file may be nil (see AsFile), in which case that stream is treated as
+// not a terminal — the correct answer for a writer that was never a
+// terminal to begin with, e.g. a bytes.Buffer a test substituted for
+// cobra's output.
 func DetectOptions(stdout, stderr *os.File, json bool, jq, tmpl string) Options {
 	return Options{
 		JSON:        json,
 		JQ:          jq,
 		Template:    tmpl,
-		StdoutIsTTY: term.IsTerminal(int(stdout.Fd())),
-		StderrIsTTY: term.IsTerminal(int(stderr.Fd())),
+		StdoutIsTTY: isTerminalFile(stdout),
+		StderrIsTTY: isTerminalFile(stderr),
 		NoColor:     noColorEnabled(),
 	}
+}
+
+// isTerminalFile reports whether f is a terminal, treating a nil f (see
+// AsFile) as "not a terminal" rather than dereferencing it.
+func isTerminalFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	return term.IsTerminal(int(f.Fd()))
+}
+
+// AsFile returns w as an *os.File when it is one, or nil otherwise. It is
+// the bridge between a cobra command's OutOrStdout()/ErrOrStderr() —
+// which is normally os.Stdout/os.Stderr, but may be any io.Writer a
+// caller substituted, e.g. in a test — and DetectOptions, which needs a
+// real file descriptor to query TTY-ness. A command must detect TTY-ness
+// from the stream it is actually about to write to, not from the process's
+// real os.Stdout/os.Stderr by name: those can differ whenever cobra's
+// output has been redirected, and detecting from the wrong stream would
+// key the output contract off a stream nothing is reading (review round
+// 2, cheap fold-in).
+func AsFile(w io.Writer) *os.File {
+	if f, ok := w.(*os.File); ok {
+		return f
+	}
+	return nil
 }
 
 // noColorEnabled reports whether the NO_COLOR convention

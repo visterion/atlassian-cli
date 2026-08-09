@@ -1,17 +1,32 @@
 package cli
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
 )
 
-// testHooksEnabled reports whether ATL_TEST_HOOKS is set, gating
-// newBlockUntilCanceledCommand's registration in NewRoot. Nobody sets this
-// by accident, so the hidden command is unreachable in a normal build or a
-// normal invocation of the shipped binary.
+// testHooksEnabled reports whether ATL_TEST_HOOKS is set, gating the
+// hidden commands below from registration in NewRoot. Nobody sets this by
+// accident, so they are unreachable in a normal build or a normal
+// invocation of the shipped binary.
 func testHooksEnabled() bool {
 	return os.Getenv("ATL_TEST_HOOKS") != ""
+}
+
+// announceReady writes a fixed marker line to stderr the instant a hook
+// command starts running, so the test harness (script_test.go) can wait
+// for it instead of sleeping a fixed duration before sending a signal —
+// under a loaded or parallel test run, a fixed sleep can fire before the
+// child has actually installed its signal channel, in which case the
+// signal would hit Go's default disposition and the child would die with
+// the wrong exit code rather than the one being tested for (review round
+// 2, N-3). By the time this line is observed, Execute has already called
+// signal.Notify (it does so before cobra ever dispatches to a RunE), so
+// there is no corresponding readiness gap on the signal-handling side.
+func announceReady() {
+	fmt.Fprintln(os.Stderr, "ready")
 }
 
 // newBlockUntilCanceledCommand builds a hidden command that blocks until
@@ -19,15 +34,39 @@ func testHooksEnabled() bool {
 // the CLI-level test harness (script_test.go's blockandsignal) can send a
 // real SIGINT to a real subprocess and assert the resulting exit code,
 // proving Execute's signal-to-exit-code plumbing (spec §3.4) end to end
-// rather than only at the mapError unit-test level.
+// rather than only at the mapError unit-test level. This is the
+// cooperative case: the command does consult ctx.Done() and unwinds on
+// the first signal.
 func newBlockUntilCanceledCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:    "__block-until-canceled",
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			announceReady()
 			<-cmd.Context().Done()
 			return cmd.Context().Err()
+		},
+	}
+}
+
+// newIgnoreCancelCommand builds a hidden command that deliberately never
+// consults its context at all. It exists to prove the *second*-signal
+// escalation in Execute (escalateOnSignal) actually fires and force-exits
+// with exitcode.Cancel — without it, a command like this one would be
+// completely unkillable, which was the exact, verified failure mode
+// review round 1's C-3 fix addressed, and review round 2's N-1 pointed out
+// had no covering test of its own: deleting escalateOnSignal's second-
+// signal branch left the suite green because __block-until-canceled alone
+// can only ever exercise the first-signal path.
+func newIgnoreCancelCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:    "__ignore-cancel",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			announceReady()
+			select {} // deliberately never returns on its own
 		},
 	}
 }

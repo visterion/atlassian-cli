@@ -6,7 +6,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/spf13/cobra"
 	"github.com/ufelmann/atlassian-cli/internal/render"
@@ -43,7 +42,8 @@ func NewVersionCommand() *cobra.Command {
 				// be a wiring bug in this build, not a user-facing condition.
 				return fmt.Errorf("reading --json flag: %w", err)
 			}
-			opts := render.DetectOptions(os.Stdout, os.Stderr, jsonFlag, "", "")
+			out := cmd.OutOrStdout()
+			opts := render.DetectOptions(render.AsFile(out), render.AsFile(cmd.ErrOrStderr()), jsonFlag, "", "")
 
 			if Version == "dev" {
 				// A real diagnostic, not a test fixture: any build that was
@@ -56,7 +56,6 @@ func NewVersionCommand() *cobra.Command {
 				render.Warn("atl: this build was not stamped with -ldflags -X; reporting version %q", Version)
 			}
 
-			out := cmd.OutOrStdout()
 			if opts.UseJSON() {
 				return render.JSON(out, map[string]string{
 					"version": Version,

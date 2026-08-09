@@ -44,59 +44,73 @@ func NewRoot() *cobra.Command {
 
 	if testHooksEnabled() {
 		root.AddCommand(newBlockUntilCanceledCommand())
+		root.AddCommand(newIgnoreCancelCommand())
 	}
 
 	return root
 }
 
-// Execute runs root under a context that is cancelled on SIGINT/SIGTERM,
-// so a command that checks ctx.Err() (or an HTTP call made with it) sees
-// the cancellation, and maps the result onto atl's exit codes: a
-// cancellation becomes exitcode.Cancel (2, spec §3.4), matching gh's
-// Ctrl-C behaviour; everything else is returned unchanged for
-// exitcode.From's own classification (including Task 5's
+// Execute runs root under a context that is cancelled by the first
+// SIGINT/SIGTERM it receives, so a command that checks ctx.Done() (or an
+// HTTP call made with it) sees the cancellation, and maps the result onto
+// atl's exit codes: a cancellation becomes exitcode.Cancel (2, spec §3.4),
+// matching gh's Ctrl-C behaviour; everything else is returned unchanged
+// for exitcode.From's own classification (including Task 5's
 // api.APIError.ExitCode, reached via errors.As).
 //
-// signal.NotifyContext only cancels ctx on the *first* signal it sees;
-// after that it keeps absorbing further SIGINT/SIGTERM into its internal
-// channel forever rather than letting Go's default terminate-on-SIGINT
-// behaviour resume. A command that never consults ctx.Done() (or one
-// stuck somewhere that doesn't check it promptly) would then be
-// unkillable — Ctrl-C twice would do nothing. The goroutine below re-arms
-// a plain signal.Notify for exactly that follow-up signal, once the first
-// one has already cancelled ctx, and force-exits with exitcode.Cancel —
-// the same second-Ctrl-C escape hatch most CLIs (including gh, via
-// Go's runtime default before any handler is installed) provide.
+// Deliberately not signal.NotifyContext (used in an earlier revision):
+// NotifyContext hands back only a context, with its own internal signal
+// channel this package cannot observe. A second signal.Notify registered
+// afterwards, once ctx.Done() has already fired, to catch a follow-up
+// signal has an unavoidable window between the cancellation becoming
+// observable and that second registration completing, during which a
+// signal is delivered only to NotifyContext's own channel and is silently
+// dropped (review round 2, N-2) — leaving the user needing a third Ctrl-C
+// rather than a second. Here there is exactly one channel, registered
+// before anything else runs, and this function itself — not two separate,
+// separately-registered listeners — decides what the first signal means
+// (cancel ctx) versus every signal after that (force-quit): no second
+// registration, so no window.
 func Execute(root *cobra.Command) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	sig := make(chan os.Signal, 4)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	done := make(chan struct{})
 	defer close(done)
-	go escalateOnSecondSignal(ctx, done)
+	go escalateOnSignal(sig, cancel, done)
 
 	return mapError(root.ExecuteContext(ctx))
 }
 
-// escalateOnSecondSignal waits for ctx (already wired to the first
-// SIGINT/SIGTERM by Execute) to be cancelled, then listens for one more
-// signal until either it arrives (force-exit) or done closes because
-// Execute's command has already returned on its own.
-func escalateOnSecondSignal(ctx context.Context, done <-chan struct{}) {
-	select {
-	case <-ctx.Done():
-	case <-done:
-		return
-	}
-
-	second := make(chan os.Signal, 1)
-	signal.Notify(second, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(second)
-
-	select {
-	case <-second:
-		fmt.Fprintln(os.Stderr, "atl: second interrupt, exiting immediately")
-		os.Exit(int(exitcode.Cancel))
-	case <-done:
+// escalateOnSignal cancels ctx (via cancel) on the first signal it
+// receives from sig, so a command consulting ctx.Done() unwinds promptly
+// (mapError then turns that into exitcode.Cancel). Every signal after the
+// first is treated as the user having given up waiting for a graceful
+// exit — most CLIs' "hit Ctrl-C twice to force quit" escape hatch — and
+// force-exits immediately with exitcode.Cancel, which matters for a
+// command that never consults ctx.Done() at all (or is stuck somewhere
+// that doesn't check it promptly): without this, such a command would be
+// completely unkillable, which was the actual, verified bug this whole
+// mechanism exists to fix (review round 1, C-3). Returns once done closes,
+// i.e. once Execute's command has already finished on its own.
+func escalateOnSignal(sig <-chan os.Signal, cancel context.CancelFunc, done <-chan struct{}) {
+	first := true
+	for {
+		select {
+		case <-sig:
+			if first {
+				first = false
+				cancel()
+				continue
+			}
+			fmt.Fprintln(os.Stderr, "atl: second interrupt, exiting immediately")
+			os.Exit(int(exitcode.Cancel))
+		case <-done:
+			return
+		}
 	}
 }

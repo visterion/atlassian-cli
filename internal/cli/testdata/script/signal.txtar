@@ -1,16 +1,30 @@
 [!unix] skip 'signal delivery test requires unix process semantics'
 
-# Sends a real SIGINT to a real "atl __block-until-canceled" subprocess
-# (registered only under ATL_TEST_HOOKS=1, see internal/cli/testhooks.go)
-# blocked on ctx.Done(), and asserts the resulting exit code is exactly 2
-# (exitcode.Cancel) — proving Execute's signal handling actually stops a
-# blocked command rather than absorbing the signal forever (review round
-# 1, C-3: before the fix, signal.NotifyContext cancelled ctx but nothing
-# in Execute made that observable in the exit code path, and no shipped
-# command consulted ctx, so Ctrl-C did nothing at all).
-blockandsignal exitcode.txt stderr.txt
+# One real SIGINT to a real "atl __block-until-canceled" subprocess
+# (registered only under ATL_TEST_HOOKS=1, see internal/cli/testhooks.go),
+# a command that does consult ctx.Done() and unwinds on the first signal.
+# Asserts the resulting exit code is exactly 2 (exitcode.Cancel) — proving
+# Execute's signal handling actually stops a blocked command rather than
+# absorbing the signal forever (review round 1, C-3: before the fix,
+# signal.NotifyContext cancelled ctx but nothing in Execute made that
+# observable in the exit code path, and no shipped command consulted ctx,
+# so Ctrl-C did nothing at all).
+blockandsignal __block-until-canceled 1 exitcode.txt stderr.txt
 cmp exitcode.txt want-exitcode.txt
 grep 'context canceled' stderr.txt
+
+# Two real SIGINTs to a real "atl __ignore-cancel" subprocess, which
+# deliberately never consults its context at all. The first signal cancels
+# ctx (invisibly to this command, since it never checks), so only the
+# second-signal escalation in Execute (escalateOnSignal) can terminate it.
+# This is the case review round 2's N-1 pointed out was unverified:
+# deleting escalateOnSignal's second-signal branch left the round-1 suite
+# green, because __block-until-canceled alone can only ever exercise the
+# first-signal path. Asserts exit 2 again, plus the exact escalation
+# message on stderr.
+blockandsignal __ignore-cancel 2 exitcode2.txt stderr2.txt
+cmp exitcode2.txt want-exitcode.txt
+grep 'second interrupt, exiting immediately' stderr2.txt
 
 -- want-exitcode.txt --
 2

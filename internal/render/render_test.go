@@ -235,3 +235,30 @@ func TestDetectOptionsStdoutNotATerminal(t *testing.T) {
 		t.Fatal("StderrIsTTY = true for a regular file")
 	}
 }
+
+// TestDetectOptionsNilFile confirms DetectOptions treats a nil *os.File —
+// what AsFile returns for a writer that was never a real file, e.g. a
+// bytes.Buffer substituted for cobra's output in a test — as "not a
+// terminal" rather than panicking on a nil Fd() dereference (review round
+// 2, cheap fold-in).
+func TestDetectOptionsNilFile(t *testing.T) {
+	opts := DetectOptions(nil, nil, false, "", "")
+	if opts.StdoutIsTTY {
+		t.Fatal("StdoutIsTTY = true for a nil file")
+	}
+	if opts.StderrIsTTY {
+		t.Fatal("StderrIsTTY = true for a nil file")
+	}
+}
+
+// TestAsFile confirms AsFile recognises a real *os.File and rejects
+// anything else, without panicking.
+func TestAsFile(t *testing.T) {
+	if got := AsFile(os.Stdout); got != os.Stdout {
+		t.Fatalf("AsFile(os.Stdout) = %v, want os.Stdout", got)
+	}
+	var buf bytes.Buffer
+	if got := AsFile(&buf); got != nil {
+		t.Fatalf("AsFile(non-file writer) = %v, want nil", got)
+	}
+}
