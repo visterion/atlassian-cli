@@ -64,9 +64,24 @@ func Probe(ctx context.Context, c *http.Client, p product.Product, site, cloudID
 // (spec §4.3). A 403 gets its own message naming scopes, distinguishable
 // from an outright invalid credential.
 func probeAgainst(ctx context.Context, c *http.Client, p product.Product, candidates []candidate, a Authenticator) (product.CredentialKind, error) {
+	if len(candidates) == 0 {
+		// Guards against formatting a nil lastErr below (M-3); also protects
+		// probeAgainst if it is ever called directly (it is unexported, but
+		// its only caller today is Probe, which already guarantees a
+		// non-empty list).
+		return "", exitcode.NewError(fmt.Errorf("%s: no candidate base to probe", p))
+	}
+
 	path := product.ProbePath(p)
 
 	sawForbidden := false
+	// responded tracks whether ANY candidate returned an HTTP response at
+	// all. c.Do failing (DNS failure, connection refused, TLS error, context
+	// timeout) means nothing was learned about the credential -- that is a
+	// connectivity problem, not an authentication failure, and must not be
+	// reported as exit 4 (C-1). Only a received HTTP response that rejects
+	// the credential can justify exitcode.Auth.
+	responded := false
 	var lastErr error
 
 	for _, cand := range candidates {
@@ -82,6 +97,7 @@ func probeAgainst(ctx context.Context, c *http.Client, p product.Product, candid
 			lastErr = err
 			continue
 		}
+		responded = true
 		resp.Body.Close()
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -95,6 +111,12 @@ func probeAgainst(ctx context.Context, c *http.Client, p product.Product, candid
 
 	if sawForbidden {
 		return "", exitcode.NewAuth(fmt.Errorf("%s: credential accepted but rejected with 403 on %s -- check the API token's scopes", p, path))
+	}
+	if !responded {
+		// No candidate ever produced an HTTP response: this is a
+		// connectivity problem (typo'd site host, proxy, DNS, network down),
+		// never an authentication verdict (C-1).
+		return "", exitcode.NewError(fmt.Errorf("%s: could not reach any candidate base to probe the credential: %w", p, lastErr))
 	}
 	return "", exitcode.NewAuth(fmt.Errorf("%s: credential rejected against every candidate base: %w", p, lastErr))
 }

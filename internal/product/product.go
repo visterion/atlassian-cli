@@ -2,7 +2,10 @@
 // id lookup for Jira, Confluence and Bitbucket Cloud.
 package product
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 type Product string
 
@@ -43,6 +46,9 @@ func BaseURL(p Product, kind CredentialKind, site, cloudID string) (string, erro
 		if site == "" {
 			return "", fmt.Errorf("%s with a classic API token needs a site host", p)
 		}
+		if err := validateSite(site); err != nil {
+			return "", err
+		}
 		return "https://" + site, nil
 	case KindScopedToken, KindAtlassianOAuth:
 		// V-0: it is unverified whether a scoped API token also works against
@@ -53,9 +59,38 @@ func BaseURL(p Product, kind CredentialKind, site, cloudID string) (string, erro
 		if cloudID == "" {
 			return "", fmt.Errorf("%s with %s needs a cloud id; run atl context refresh-cloudid", p, kind)
 		}
+		if err := validateCloudID(cloudID); err != nil {
+			return "", err
+		}
 		return "https://api.atlassian.com/ex/" + string(p) + "/" + cloudID, nil
 	}
 	return "", fmt.Errorf("unsupported credential kind %q for %s", kind, p)
+}
+
+// validateSite rejects anything that is not a bare host. site is
+// concatenated directly onto "https://" (see BaseURL's doc comment), so a
+// caller-supplied scheme would double up ("https://https://acme...") and a
+// path or trailing slash would silently become part of every request's
+// origin instead of being rejected up front.
+func validateSite(site string) error {
+	if strings.Contains(site, "://") {
+		return fmt.Errorf("site %q must be a bare host, not a URL: drop the scheme", site)
+	}
+	if strings.ContainsRune(site, '/') {
+		return fmt.Errorf("site %q must be a bare host without a path or trailing slash", site)
+	}
+	return nil
+}
+
+// validateCloudID rejects a cloud id containing a path separator. cloudID is
+// concatenated directly into the gateway URL (see BaseURL's doc comment), so
+// an unvalidated "/" would silently inject extra path segments into every
+// request built from the resulting base.
+func validateCloudID(cloudID string) error {
+	if strings.ContainsRune(cloudID, '/') {
+		return fmt.Errorf("cloud id %q must not contain a path separator", cloudID)
+	}
+	return nil
 }
 
 // ProbePath is the endpoint used to classify a credential. Each product is

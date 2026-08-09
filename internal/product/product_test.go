@@ -36,6 +36,31 @@ func TestBitbucketRejectsAtlassianOAuth(t *testing.T) {
 	}
 }
 
+func TestBaseURLRejectsSchemePrefixedSite(t *testing.T) {
+	// A site of "https://acme.atlassian.net" would otherwise silently
+	// produce "https://https://acme.atlassian.net" (M-1).
+	if _, err := BaseURL(Jira, KindClassicToken, "https://acme.atlassian.net", ""); err == nil {
+		t.Fatal("a scheme-prefixed site must be rejected, not doubled onto https://")
+	}
+}
+
+func TestBaseURLRejectsSiteWithTrailingSlashOrPath(t *testing.T) {
+	if _, err := BaseURL(Jira, KindClassicToken, "acme.atlassian.net/", ""); err == nil {
+		t.Fatal("a site with a trailing slash must be rejected")
+	}
+	if _, err := BaseURL(Jira, KindClassicToken, "acme.atlassian.net/wiki", ""); err == nil {
+		t.Fatal("a site with a path must be rejected")
+	}
+}
+
+func TestBaseURLRejectsCloudIDWithSlash(t *testing.T) {
+	// An unvalidated cloud id containing "/" would silently inject extra
+	// path segments into the gateway URL (M-1).
+	if _, err := BaseURL(Jira, KindScopedToken, "acme.atlassian.net", "abc/def"); err == nil {
+		t.Fatal("a cloud id containing a path separator must be rejected")
+	}
+}
+
 func TestFinalURLHasNoDuplicatedSegment(t *testing.T) {
 	base, _ := BaseURL(Jira, KindClassicToken, "acme.atlassian.net", "")
 	final := base + "/rest/api/3/myself"

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,8 +40,31 @@ func TestProbe403IsAuthWithDistinctMessage(t *testing.T) {
 	if exitcode.From(err) != exitcode.Auth {
 		t.Fatalf("exit code = %d, want 4", exitcode.From(err))
 	}
-	if !contains(err.Error(), "scope") {
+	if !strings.Contains(err.Error(), "scope") {
 		t.Fatalf("a 403 must mention scopes, not just say invalid: %v", err)
+	}
+}
+
+// TestProbeConnectivityFailureIsNotAuthError guards C-1: c.Do failing before
+// any HTTP response is received (here: connection refused on a closed port)
+// must never be reported as exitcode.Auth. Nothing was learned about the
+// credential -- a typo'd site host or a proxy outage must not tell the user
+// their credential is invalid.
+func TestProbeConnectivityFailureIsNotAuthError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // nothing listens on addr now: connections are refused
+
+	_, err = probeAgainst(context.Background(), http.DefaultClient, product.Jira,
+		[]candidate{{product.KindClassicToken, "http://" + addr}}, NewAPIToken("a@b.c", "tok"))
+	if err == nil {
+		t.Fatal("expected an error dialing a closed port")
+	}
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit code = %d, want %d (connectivity failure, not an authentication verdict)", exitcode.From(err), exitcode.Error)
 	}
 }
 
@@ -112,15 +136,3 @@ type oauthStub struct{}
 
 func (oauthStub) Apply(*http.Request) error { return nil }
 func (oauthStub) Kind() string              { return "atlassian-oauth" }
-
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && (len(sub) == 0 || indexOf(s, sub) >= 0)
-}
-func indexOf(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
-}
