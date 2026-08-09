@@ -259,33 +259,35 @@ func newContextDeleteCommand() *cobra.Command {
 }
 
 func runDeleteContext(cmd *cobra.Command, name string) error {
-	cfg, _, err := loadConfig()
-	if err != nil {
-		return err
-	}
-	cc := cfg.Contexts[name]
-	if cc == nil {
-		return exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", name))
-	}
-	st, err := openStoreForContext(cmd, cc)
-	if err != nil {
-		return err
-	}
-	keys := contextKeys(st, name, cc)
-	if err := deleteKeys(st, keys); err != nil {
-		return exitcode.NewError(err)
-	}
-	err = withConfig(func(cfg *config.File, _ string) error {
+	deleted := 0
+	err := withConfigCommit(func(cfg *config.File, _ string) (configCommit, error) {
+		cc := cfg.Contexts[name]
+		if cc == nil {
+			return configCommit{}, exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", name))
+		}
+		st, err := openStoreForContext(cmd, cc)
+		if err != nil {
+			return configCommit{}, err
+		}
+		keys := contextKeys(st, name, cc)
+		deleted = len(keys)
+
 		delete(cfg.Contexts, name)
 		if cfg.CurrentContext == name {
 			cfg.CurrentContext = ""
 		}
-		return nil
+
+		// The credentials go once the config that names them is gone, not
+		// before: deleting first meant a lock timeout or a failed save
+		// left a context in the config with no credentials — the same
+		// ordering bug as the rename in review round 2 (N-2), here in
+		// pre-existing code (review round 3, N-6).
+		return configCommit{Commit: func() error { return deleteKeys(st, keys) }}, nil
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Deleted context %q and %d stored credential entries.\n", name, len(keys))
+	fmt.Fprintf(cmd.OutOrStdout(), "Deleted context %q and %d stored credential entries.\n", name, deleted)
 	return nil
 }
 
@@ -293,6 +295,13 @@ func runDeleteOrphans(cmd *cobra.Command) error {
 	cfg, _, err := loadConfig()
 	if err != nil {
 		return err
+	}
+	// A malformed --store or an unreadable --passphrase-file is a usage
+	// error, not a store to skip: the silent sweep below would otherwise
+	// swallow it and report "0 orphans" for a command that never looked
+	// anywhere (round 3, deferred item).
+	if _, err := storeSelection(cmd, ""); err != nil {
+		return exitcode.NewError(err)
 	}
 	// The sweep covers every store the config names *plus* the one the
 	// flags and environment select, because an orphan lives by definition
@@ -399,7 +408,12 @@ func runContextRename(cmd *cobra.Command, oldName, newName string) error {
 		return configCommit{
 			Commit: func() error {
 				if err := deleteKeys(st, stale); err != nil {
-					return exitcode.NewError(fmt.Errorf("%w\nThe rename itself succeeded; the leftovers under %q show up in `atl auth status` and can be removed with `atl context delete --orphans`", err, oldName))
+					// Not an error exit: the rename itself is done and the
+					// credentials are reachable under the new name. A
+					// script must not see failure for an operation that
+					// worked; the leftovers are orphans, which
+					// `atl auth status` already reports.
+					fmt.Fprintf(cmd.ErrOrStderr(), "atl: the rename succeeded, but the old entries could not be removed: %v\nThey show up in `atl auth status` and can be removed with `atl context delete --orphans`\n", err)
 				}
 				return nil
 			},

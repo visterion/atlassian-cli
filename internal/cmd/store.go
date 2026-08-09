@@ -171,17 +171,58 @@ func contextStoreMode(cc *config.Context) string {
 	return cc.Store
 }
 
-// storeScan is the result of opening a set of credential stores: the ones
-// that opened, and the labels of those that did and did not. Callers need
-// the failure list, not just the successes: "found nothing" and "could not
-// look" are different answers, and reporting the second as the first is
-// how a degraded keyring turns into a false "you are not logged in"
-// (review round 2, N-3).
-type storeScan struct {
-	Stores      []store.Store
-	Scanned     []string
-	Unavailable []string
+// storeStatus is one store's outcome, reported in `atl auth status --json`.
+// A program has to be able to tell "this credential is missing" from "this
+// store could not be read" without parsing English prose off stderr
+// (review round 3, N-5).
+type storeStatus struct {
+	Store    string `json:"store"`
+	Readable bool   `json:"readable"`
+	Error    string `json:"error,omitempty"`
 }
+
+// storeScan is the result of opening a set of credential stores: the ones
+// that opened, and the outcome for each. Callers need the failure list,
+// not just the successes: "found nothing" and "could not look" are
+// different answers, and reporting the second as the first is how a
+// degraded keyring turns into a false "you are not logged in" (review
+// round 2, N-3).
+type storeScan struct {
+	Stores []store.Store
+	Status []storeStatus
+	// byMode answers "was the store this context names readable?", keyed
+	// by the mode string the caller asked with (the context's `store`
+	// field, or "" for the flag/environment default).
+	byMode map[string]bool
+}
+
+// modeReadable reports whether the store a context names could be opened.
+// A mode that was never scanned counts as unreadable rather than readable:
+// nothing was learned about it, and the caller's question is "may I trust
+// an absent credential here?".
+func (s storeScan) modeReadable(mode string) bool { return s.byMode[mode] }
+
+func (s storeScan) scannedLabels() []string {
+	var out []string
+	for _, st := range s.Status {
+		if st.Readable {
+			out = appendUnique(out, st.Store)
+		}
+	}
+	return out
+}
+
+func (s storeScan) unavailableLabels() []string {
+	var out []string
+	for _, st := range s.Status {
+		if !st.Readable {
+			out = appendUnique(out, st.Store)
+		}
+	}
+	return out
+}
+
+func (s storeScan) anyUnavailable() bool { return len(s.unavailableLabels()) > 0 }
 
 // configuredStoreModes lists the store modes the config itself names, one
 // per context. It is what `atl auth status` scans: status reports on
@@ -209,32 +250,37 @@ func allStoreModes(cfg *config.File) []string {
 // job is looking in places nothing refers to, and names what it swept in
 // its summary line instead.
 func scanStores(cmd *cobra.Command, modes []string, warn io.Writer) storeScan {
-	var scan storeScan
-	seen := map[string]bool{}
+	scan := storeScan{byMode: map[string]bool{}}
+	seen := map[string]store.Store{}
 	for _, mode := range modes {
 		sel, err := storeSelection(cmd, mode)
 		if err != nil {
 			if warn != nil {
 				fmt.Fprintf(warn, "atl: cannot work out which credential store to read: %v\n", err)
 			}
-			scan.Unavailable = appendUnique(scan.Unavailable, storeLabel(mode))
+			scan.byMode[mode] = false
+			scan.Status = append(scan.Status, storeStatus{Store: storeLabel(mode), Error: err.Error()})
 			continue
 		}
 		key := sel.Mode + "\x00" + sel.Path
-		if seen[key] {
+		if st, done := seen[key]; done {
+			scan.byMode[mode] = st != nil
 			continue
 		}
-		seen[key] = true
 		st, err := openStore(sel)
 		if err != nil {
 			if warn != nil {
 				fmt.Fprintf(warn, "atl: cannot read the %s credential store, so stored-credential and orphan information from it is missing: %v\n", storeLabel(sel.Mode), err)
 			}
-			scan.Unavailable = appendUnique(scan.Unavailable, storeLabel(sel.Mode))
+			seen[key] = nil
+			scan.byMode[mode] = false
+			scan.Status = append(scan.Status, storeStatus{Store: storeLabel(sel.Mode), Error: err.Error()})
 			continue
 		}
+		seen[key] = st
+		scan.byMode[mode] = true
 		scan.Stores = append(scan.Stores, st)
-		scan.Scanned = appendUnique(scan.Scanned, storeLabel(sel.Mode))
+		scan.Status = append(scan.Status, storeStatus{Store: storeLabel(sel.Mode), Readable: true})
 	}
 	return scan
 }
@@ -243,13 +289,13 @@ func scanStores(cmd *cobra.Command, modes []string, warn io.Writer) storeScan {
 // line is never mistaken for an all-clear when a store could not be opened.
 func (s storeScan) Summary() string {
 	parts := []string{}
-	if len(s.Scanned) > 0 {
-		parts = append(parts, "scanned "+strings.Join(s.Scanned, ", "))
+	if scanned := s.scannedLabels(); len(scanned) > 0 {
+		parts = append(parts, "scanned "+strings.Join(scanned, ", "))
 	} else {
 		parts = append(parts, "scanned nothing")
 	}
-	if len(s.Unavailable) > 0 {
-		parts = append(parts, strings.Join(s.Unavailable, ", ")+" unavailable")
+	if unavailable := s.unavailableLabels(); len(unavailable) > 0 {
+		parts = append(parts, strings.Join(unavailable, ", ")+" unavailable")
 	}
 	return strings.Join(parts, "; ")
 }

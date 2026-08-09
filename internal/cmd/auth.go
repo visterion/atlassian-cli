@@ -288,9 +288,28 @@ type storeUndo struct {
 	entries []undoEntry
 }
 
+// priorState is what a key looked like before this run touched it.
+type priorState int
+
+const (
+	// priorMissing: the store answered ErrNotFound, so the key genuinely
+	// did not exist and undoing the write means deleting it again.
+	priorMissing priorState = iota
+	// priorPresent: the store returned a value, which the rollback puts
+	// back.
+	priorPresent
+	// priorUnknown: the read failed for a reason other than "not found" —
+	// a file store that cannot decrypt, a keyring erroring transiently.
+	// The key may well hold a working credential, so the rollback leaves
+	// it alone. Deleting it would be the N-1 harm re-entered through the
+	// read path (review round 3, N-4), and silently, since the read error
+	// is otherwise discarded.
+	priorUnknown
+)
+
 type undoEntry struct {
 	key      string
-	existed  bool
+	prior    priorState
 	previous string
 }
 
@@ -303,7 +322,14 @@ func (u *storeUndo) record(st store.Store, key string) {
 		}
 	}
 	prev, err := st.Get(key)
-	u.entries = append(u.entries, undoEntry{key: key, existed: err == nil, previous: prev})
+	switch {
+	case err == nil:
+		u.entries = append(u.entries, undoEntry{key: key, prior: priorPresent, previous: prev})
+	case errors.Is(err, store.ErrNotFound):
+		u.entries = append(u.entries, undoEntry{key: key, prior: priorMissing})
+	default:
+		u.entries = append(u.entries, undoEntry{key: key, prior: priorUnknown})
+	}
 }
 
 func (u *storeUndo) set(st store.Store, key, value string) error {
@@ -317,17 +343,21 @@ func (u *storeUndo) delete(st store.Store, key string) {
 }
 
 // rollback restores every recorded key to the value it had before,
-// deleting only those that did not exist. Errors are discarded: this runs
-// on an already-failing path and the caller's own error is the one worth
-// reporting.
+// deleting only those the store said were absent and leaving alone those
+// it could not read. Errors are discarded: this runs on an already-failing
+// path and the caller's own error is the one worth reporting.
 func (u *storeUndo) rollback(st store.Store) {
 	for i := len(u.entries) - 1; i >= 0; i-- {
 		e := u.entries[i]
-		if e.existed {
+		switch e.prior {
+		case priorPresent:
 			_ = st.Set(e.key, e.previous)
-			continue
+		case priorMissing:
+			_ = st.Delete(e.key)
+		case priorUnknown:
+			// Deliberately nothing: better a possible leftover than a
+			// deleted credential we were never able to see.
 		}
-		_ = st.Delete(e.key)
 	}
 }
 
@@ -684,7 +714,14 @@ type productStatus struct {
 	TokenBase      string `json:"token_base,omitempty"`
 	TokenExpiresAt string `json:"token_expires_at,omitempty"`
 	LastRotationAt string `json:"last_rotation_at,omitempty"`
-	Stored         bool   `json:"credential_stored"`
+	// Stored is tri-state on purpose: true, false, or absent when the
+	// store this context names could not be read. Emitting false there
+	// would make a degraded keyring indistinguishable from a genuine
+	// logout in the one output a program actually consumes (review round
+	// 3, N-5). StoreReadable carries the same fact positively, so a
+	// consumer does not have to reason about a missing key.
+	Stored        *bool `json:"credential_stored,omitempty"`
+	StoreReadable bool  `json:"store_readable"`
 }
 
 type contextStatus struct {
@@ -698,6 +735,10 @@ type contextStatus struct {
 type authStatus struct {
 	Contexts []contextStatus `json:"contexts"`
 	Orphans  []string        `json:"orphan_credentials"`
+	// Stores is every credential store this run tried to open and whether
+	// it could be read, so `--json` alone answers "is this an absent
+	// credential or an unreadable store?" (review round 3, N-5).
+	Stores []storeStatus `json:"stores"`
 }
 
 func runAuthStatus(cmd *cobra.Command) error {
@@ -717,7 +758,10 @@ func runAuthStatus(cmd *cobra.Command) error {
 	// absence.
 	scan := scanStores(cmd, configuredStoreModes(cfg), cmd.ErrOrStderr())
 
-	status := authStatus{Contexts: []contextStatus{}, Orphans: []string{}}
+	status := authStatus{Contexts: []contextStatus{}, Orphans: []string{}, Stores: scan.Status}
+	if status.Stores == nil {
+		status.Stores = []storeStatus{}
+	}
 	for _, name := range sortedContextNames(cfg) {
 		cc := cfg.Contexts[name]
 		cs := contextStatus{
@@ -740,8 +784,10 @@ func runAuthStatus(cmd *cobra.Command) error {
 			if pc.LastRotationAt != nil {
 				ps.LastRotationAt = pc.LastRotationAt.Format(time.RFC3339)
 			}
-			if anyStoreHas(scan.Stores, store.Key(name, string(p), store.KindRefresh)) {
-				ps.Stored = true
+			if scan.modeReadable(cc.Store) {
+				stored := anyStoreHas(scan.Stores, store.Key(name, string(p), store.KindRefresh))
+				ps.Stored = &stored
+				ps.StoreReadable = true
 			}
 			cs.Products = append(cs.Products, ps)
 			warnTokenExpiry(cmd.ErrOrStderr(), name, p, pc, timeNow())
@@ -787,9 +833,12 @@ func runAuthStatus(cmd *cobra.Command) error {
 			fmt.Fprintf(out, "    email: %s\n", cs.Email)
 		}
 		for _, ps := range cs.Products {
-			stored := "no credential stored"
-			if ps.Stored {
-				stored = "credential stored"
+			stored := "credential store unreadable"
+			if ps.Stored != nil {
+				stored = "no credential stored"
+				if *ps.Stored {
+					stored = "credential stored"
+				}
 			}
 			fmt.Fprintf(out, "    %-11s %s", ps.Product, ps.CredentialKind)
 			if ps.TokenBase != "" {
@@ -831,13 +880,13 @@ func runAuthStatus(cmd *cobra.Command) error {
 func loggedInVerdict(status authStatus, scan storeScan) error {
 	for _, cs := range status.Contexts {
 		for _, ps := range cs.Products {
-			if ps.Stored {
+			if ps.Stored != nil && *ps.Stored {
 				return nil
 			}
 		}
 	}
-	if len(scan.Unavailable) > 0 {
-		return exitcode.NewError(fmt.Errorf("could not read the %s credential store, so whether you are logged in is unknown; this is not a missing credential", strings.Join(scan.Unavailable, ", ")))
+	if scan.anyUnavailable() {
+		return exitcode.NewError(fmt.Errorf("could not read the %s credential store, so whether you are logged in is unknown; this is not a missing credential", strings.Join(scan.unavailableLabels(), ", ")))
 	}
 	return exitcode.NewError(errors.New("no context has a stored credential: run atl login"))
 }

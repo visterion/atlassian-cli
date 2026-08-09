@@ -330,6 +330,24 @@ func TestDeleteOrphansSweepsStoresNoContextPointsAt(t *testing.T) {
 	}
 }
 
+// TestDeleteOrphansReportsABadStoreFlag: the sweep is deliberately silent
+// about stores it cannot open, which would otherwise swallow a typo in
+// --store and report "0 orphans" for a run that looked nowhere.
+func TestDeleteOrphansReportsABadStoreFlag(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	useFakeStore(t)
+
+	root := testRoot(t, NewContextCommand())
+	_, _, err := runCommand(t, root, "", "context", "delete", "--orphans", "--store", "keyrig")
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1: %v", exitcode.From(err), err)
+	}
+	if !strings.Contains(err.Error(), "keyrig") {
+		t.Fatalf("the message must name the bad value: %v", err)
+	}
+}
+
 // TestContextDeleteRemovesKeyringEntries is §7 P1 #36: deleting a context
 // must never be the thing that creates an orphan.
 func TestContextDeleteRemovesKeyringEntries(t *testing.T) {
@@ -353,6 +371,65 @@ func TestContextDeleteRemovesKeyringEntries(t *testing.T) {
 		t.Fatal("delete must remove the config line")
 	}
 }
+
+// TestContextDeleteSaveFailureKeepsTheCredentials is review round 3's N-6:
+// the delete used to run before the config was saved, so a lock timeout
+// left a context in the config with no credentials — the same ordering bug
+// as the rename, in pre-existing code.
+func TestContextDeleteSaveFailureKeepsTheCredentials(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	fake := useFakeStore(t)
+	seed(t, fake, "acme", "jira")
+
+	prevSave := saveConfigFile
+	saveConfigFile = func(*config.File, string) error { return errors.New("another atl holds the lock") }
+	t.Cleanup(func() { saveConfigFile = prevSave })
+
+	root := testRoot(t, NewContextCommand())
+	if _, _, err := runCommand(t, root, "", "context", "delete", "acme"); err == nil {
+		t.Fatal("the failed save must be reported")
+	}
+	if left, _ := fake.List("atl:acme:"); len(left) != 3 {
+		t.Fatalf("a failed delete stripped the credentials of a context still in the config: %v", left)
+	}
+	if _, ok := loadWrittenConfig(t).Contexts["acme"]; !ok {
+		t.Fatal("the context must still be in the config")
+	}
+}
+
+// TestContextRenameSucceedsEvenIfTheOldEntriesLinger: the rename is done
+// and the credentials are reachable under the new name, so a script must
+// not see a failure. The leftovers are orphans, which auth status reports.
+func TestContextRenameSucceedsEvenIfTheOldEntriesLinger(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	inner := store.NewFake()
+	seed(t, inner, "acme", "jira")
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return &undeletableStore{Store: inner}, nil }
+	t.Cleanup(func() { openStore = prev })
+
+	root := testRoot(t, NewContextCommand())
+	_, errOut, err := runCommand(t, root, "", "context", "rename", "acme", "prod")
+	if err != nil {
+		t.Fatalf("the rename worked; it must not exit non-zero: %v", err)
+	}
+	if !strings.Contains(errOut, "could not be removed") {
+		t.Fatalf("the leftovers must be reported on stderr: %q", errOut)
+	}
+	if _, err := inner.Get(store.Key("prod", "jira", store.KindRefresh)); err != nil {
+		t.Fatalf("the credential must be reachable under the new name: %v", err)
+	}
+	if _, ok := loadWrittenConfig(t).Contexts["prod"]; !ok {
+		t.Fatal("the config must name the new context")
+	}
+}
+
+// undeletableStore accepts everything except Delete.
+type undeletableStore struct{ store.Store }
+
+func (undeletableStore) Delete(string) error { return errors.New("backend refused the delete") }
 
 // TestContextDeleteOrphansRemovesOnlyOrphans: --orphans is a cleanup, not
 // a logout. An entry whose context still exists must survive it.

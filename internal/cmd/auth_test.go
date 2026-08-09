@@ -323,6 +323,140 @@ func TestLoginSetFailureMidLoopRestoresWhatWasThere(t *testing.T) {
 	}
 }
 
+// unreadableGetStore answers every Get with an error that is *not*
+// ErrNotFound — a file store that cannot decrypt, or a keyring erroring
+// transiently. Writes succeed. It is the shape review round 3's N-4 is
+// about: treating that read failure as "the key was absent" makes the
+// rollback delete a credential that did exist, and silently, since the
+// read error is discarded.
+type unreadableGetStore struct{ store.Store }
+
+func (unreadableGetStore) Get(string) (string, error) {
+	return "", errors.New("cannot decrypt the credential file")
+}
+
+func TestFailedLoginLeavesAnUnreadableKeyAlone(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	inner := store.NewFake()
+	key := store.Key("bb", "bitbucket", store.KindRefresh)
+	if err := inner.Set(key, "still-valid"); err != nil {
+		t.Fatal(err)
+	}
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return unreadableGetStore{inner}, nil }
+	t.Cleanup(func() { openStore = prev })
+	stubProbe(t, product.KindClassicToken, nil)
+
+	prevSave := saveConfigFile
+	saveConfigFile = func(*config.File, string) error { return errors.New("another atl holds the lock") }
+	t.Cleanup(func() { saveConfigFile = prevSave })
+
+	root := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, root, "new-token\n",
+		"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com", "--token-stdin"); err == nil {
+		t.Fatal("the failed save must be reported")
+	}
+
+	// The rollback could not know what was there, so it must not delete.
+	if _, err := inner.Get(key); err != nil {
+		t.Fatalf("a credential the store could not be read back from was deleted by the rollback: %v", err)
+	}
+}
+
+// TestAuthStatusJSONDistinguishesUnreadableFromAbsent is review round 3's
+// N-5: on a degraded store the JSON used to say `"credential_stored":
+// false` for every product, which is exactly what a genuine logout looks
+// like, leaving English prose on stderr as the only signal. A program must
+// be able to tell them apart from --json alone.
+func TestAuthStatusJSONDistinguishesUnreadableFromAbsent(t *testing.T) {
+	decode := func(t *testing.T, out string) authStatus {
+		t.Helper()
+		var got authStatus
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("not JSON: %v\n%s", err, out)
+		}
+		return got
+	}
+
+	// Case 1: the store is readable and genuinely holds nothing.
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	useFakeStore(t)
+	root := testRoot(t, newAuthStatusCommand())
+	out, _, err := runCommand(t, root, "", "status", "--json")
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1", exitcode.From(err))
+	}
+	absent := decode(t, out)
+	ps := absent.Contexts[0].Products[0]
+	if ps.Stored == nil || *ps.Stored {
+		t.Fatalf("a readable store with nothing in it must report credential_stored false, got %v", ps.Stored)
+	}
+	if !ps.StoreReadable {
+		t.Fatal("store_readable must be true when the store opened")
+	}
+	if len(absent.Stores) != 1 || !absent.Stores[0].Readable {
+		t.Fatalf("stores = %+v", absent.Stores)
+	}
+
+	// Case 2: the store could not be opened at all.
+	writeConfig(t, twoContexts)
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return nil, store.ErrUnavailable }
+	t.Cleanup(func() { openStore = prev })
+	root = testRoot(t, newAuthStatusCommand())
+	out, _, err = runCommand(t, root, "", "status", "--json")
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1", exitcode.From(err))
+	}
+	unknown := decode(t, out)
+	ps = unknown.Contexts[0].Products[0]
+	if ps.Stored != nil {
+		t.Fatalf("credential_stored must be absent when the store could not be read, got %v", *ps.Stored)
+	}
+	// Asserted on the raw JSON too, because a decoded nil pointer cannot
+	// tell an omitted key from an explicit null — both are honest answers
+	// ("unknown"), and both differ from the one answer that would be a
+	// lie. What must never appear is a definite value.
+	if strings.Contains(out, `"credential_stored":false`) || strings.Contains(out, `"credential_stored":true`) {
+		t.Fatalf("an unreadable store must not report a definite credential_stored: %s", out)
+	}
+	if ps.StoreReadable {
+		t.Fatal("store_readable must be false when the store did not open")
+	}
+	if len(unknown.Stores) != 1 || unknown.Stores[0].Readable || unknown.Stores[0].Error == "" {
+		t.Fatalf("stores = %+v; the failure and its reason must be reported", unknown.Stores)
+	}
+	if !strings.Contains(out, `"stores"`) {
+		t.Fatalf("the stores array must be present in the JSON: %s", out)
+	}
+}
+
+// TestAuthStatusJSONNeverClaimsAKnownAnswerForAnUnreadableStore asserts on
+// the raw output only, with no reference to the Go type. Its sibling above
+// checks the decoded shape, but a decoded value cannot survive a change
+// back to a plain bool — the test would stop compiling rather than fail,
+// and a mutation that does not compile is not a mutation that was caught.
+// This one keeps failing for the right reason under that change.
+func TestAuthStatusJSONNeverClaimsAKnownAnswerForAnUnreadableStore(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return nil, store.ErrUnavailable }
+	t.Cleanup(func() { openStore = prev })
+
+	root := testRoot(t, newAuthStatusCommand())
+	out, _, _ := runCommand(t, root, "", "status", "--json")
+	if strings.Contains(out, `"credential_stored":false`) || strings.Contains(out, `"credential_stored":true`) {
+		t.Fatalf("a store that could not be opened must not produce a definite credential_stored: %s", out)
+	}
+	if !strings.Contains(out, `"store_readable":false`) {
+		t.Fatalf("the JSON must say the store was unreadable: %s", out)
+	}
+}
+
 // TestLoginBitbucketOnlyContextIsNeverProbed is spec §4.3/§7 #39: with no
 // site host there is nothing to classify and no tenant to look up, so a
 // Bitbucket-only login must work with no network at all.
