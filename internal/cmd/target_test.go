@@ -1,0 +1,194 @@
+package cmd
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/ufelmann/atlassian-cli/internal/product"
+)
+
+// writeConfig points os.UserConfigDir at a temporary directory and writes
+// the given config file into it. No t.Parallel in this package (see
+// api_test.go).
+func writeConfig(t *testing.T, yaml string) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	// os.UserConfigDir consults APPDATA on Windows; keep both aligned so the
+	// test is not silently Linux-only.
+	t.Setenv("APPDATA", dir)
+	if err := os.MkdirAll(filepath.Join(dir, "atl"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if yaml == "" {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(dir, "atl", "config.yml"), []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func flagCmd(t *testing.T, contextFlag string) *cobra.Command {
+	t.Helper()
+	c := &cobra.Command{Use: "api"}
+	c.Flags().String("context", "", "")
+	if contextFlag != "" {
+		if err := c.Flags().Set("context", contextFlag); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c
+}
+
+const twoContexts = `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: classic-token
+      confluence:
+        credential_kind: scoped-token
+  other:
+    site: other.atlassian.net
+    email: me@example.com
+`
+
+func TestResolveTargetNoConfigIsAuthErrorNamingLogin(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if exitcode.From(err) != exitcode.Auth {
+		t.Fatalf("exit %d, want 4: %v", exitcode.From(err), err)
+	}
+	if !strings.Contains(err.Error(), "atl login") {
+		t.Fatalf("error must name the way out: %v", err)
+	}
+}
+
+func TestResolveTargetContextPrecedenceIsFlagThenEnvThenCurrent(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_TOKEN", "tok")
+
+	t.Setenv("ATL_CONTEXT", "")
+	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.ContextName != "acme" {
+		t.Fatalf("current-context should win when nothing else is set, got %q", target.ContextName)
+	}
+
+	t.Setenv("ATL_CONTEXT", "other")
+	target, err = resolveTarget(flagCmd(t, ""), product.Jira)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.ContextName != "other" {
+		t.Fatalf("ATL_CONTEXT should beat current-context, got %q", target.ContextName)
+	}
+
+	target, err = resolveTarget(flagCmd(t, "acme"), product.Jira)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.ContextName != "acme" {
+		t.Fatalf("--context should beat ATL_CONTEXT, got %q", target.ContextName)
+	}
+}
+
+func TestResolveTargetPerProductCredentialKindPicksTheBase(t *testing.T) {
+	// One context, two products, two credential kinds — the case §4.2
+	// exists for. Jira uses a classic token against the site, Confluence a
+	// scoped token against the gateway; a per-context decision would give
+	// both the same base.
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+
+	jira, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jira.BaseURL != "https://acme.atlassian.net" {
+		t.Fatalf("jira base = %q", jira.BaseURL)
+	}
+	conf, err := resolveTarget(flagCmd(t, ""), product.Confluence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conf.BaseURL != "https://api.atlassian.com/ex/confluence/cid-1" {
+		t.Fatalf("confluence base = %q", conf.BaseURL)
+	}
+}
+
+func TestResolveTargetEnvSiteContradictingContextIsExit1(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_SITE", "somewhere-else.atlassian.net")
+	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1: %v", exitcode.From(err), err)
+	}
+	if !strings.Contains(err.Error(), "somewhere-else.atlassian.net") {
+		t.Fatalf("the error must name both sites: %v", err)
+	}
+}
+
+func TestResolveTargetUnknownContextIsExit1NotExit4(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	_, err := resolveTarget(flagCmd(t, "typo"), product.Jira)
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1: a typo'd context name is a usage mistake, not a missing credential", exitcode.From(err))
+	}
+}
+
+func TestResolveTargetProductSpecificTokenBeatsTheGenericOne(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "generic")
+	t.Setenv("ATL_JIRA_TOKEN", "jira-specific")
+	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := newTestRequest(t)
+	if err := target.Auth.Apply(req); err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeBasic(t, req.Header.Get("Authorization")); got != "me@example.com:jira-specific" {
+		t.Fatalf("credential = %q, want the product-specific token", got)
+	}
+}
+
+func TestResolveTargetOAuthKindIsRejectedForNow(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err == nil {
+		t.Fatal("an OAuth context must not be silently treated as an API token: that would send Basic auth with a bearer token")
+	}
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1", exitcode.From(err))
+	}
+}

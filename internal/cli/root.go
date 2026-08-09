@@ -18,8 +18,8 @@ import (
 )
 
 // NewRoot builds the `atl` root command with its global flags and the
-// subcommands this task owns (version, completion). Later tasks add auth,
-// api, config, context, jira, confluence and bitbucket via root.AddCommand.
+// subcommands that exist so far (api, version, completion). Later tasks add
+// auth, config, context, jira, confluence and bitbucket via root.AddCommand.
 func NewRoot() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "atl",
@@ -39,6 +39,7 @@ func NewRoot() *cobra.Command {
 	root.PersistentFlags().String("context", "", "context to use (defaults to the current context)")
 	root.PersistentFlags().Bool("json", false, "force JSON output even at a terminal")
 
+	root.AddCommand(cmd.NewAPICommand())
 	root.AddCommand(cmd.NewVersionCommand())
 	root.AddCommand(cmd.NewCompletionCommand())
 

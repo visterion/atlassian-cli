@@ -1,0 +1,56 @@
+# atl api at the CLI level: the flag-combination rules from spec §3.2 and
+# the first-run behaviour, asserted against the real binary through
+# cli.Main — exit code, stdout and stderr together.
+#
+# XDG_CONFIG_HOME points at an empty directory, so os.UserConfigDir()
+# resolves to a config file that does not exist. That is deliberate: it is
+# the first-run state, and it makes the ordering assertion below meaningful
+# — a usage error must be reported as a usage error even when nobody is
+# logged in.
+env XDG_CONFIG_HOME=$WORK/config
+mkdir $WORK/config
+
+# --slurp without --paginate is a usage error (exit 1), not an auth error:
+# the flag check runs before context resolution.
+! exec atl api jira /rest/api/3/myself --slurp
+stderr '--slurp only makes sense with --paginate'
+status slurp-code.txt atl api jira /rest/api/3/myself --slurp
+cmp slurp-code.txt want-usage-code.txt
+
+# --paginate with -i would put header blocks between array elements, which
+# is not valid JSON and would break the parsability guarantee of §5.
+! exec atl api jira /rest/api/3/myself --paginate -i
+stderr 'paginate cannot be combined with -i'
+status include-code.txt atl api jira /rest/api/3/myself --paginate -i
+cmp include-code.txt want-usage-code.txt
+
+# An unknown product is a usage error too, not a request to nowhere.
+! exec atl api gitlab /x
+stderr 'unknown product "gitlab"'
+
+# --max-pages must be a real limit.
+! exec atl api jira /x --paginate --max-pages 0
+stderr 'max-pages must be at least 1'
+
+# With the flags in order, the missing context surfaces as exit 4 (spec
+# §3.4: exit 4 is authentication, and only authentication) and names the
+# way out.
+! exec atl api jira /rest/api/3/myself
+stderr 'no context is configured yet: run atl login'
+status auth-code.txt atl api jira /rest/api/3/myself
+cmp auth-code.txt want-auth-code.txt
+
+# Nothing above may write to stdout: a script parsing atl api output must
+# see either JSON or nothing at all.
+! stdout .
+
+# The help text documents gh's flag semantics, which are the whole point of
+# mirroring them.
+exec atl api --help
+stdout 'typed parameter'
+stdout 'string parameter'
+
+-- want-usage-code.txt --
+1
+-- want-auth-code.txt --
+4
