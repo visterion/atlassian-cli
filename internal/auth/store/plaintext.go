@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -19,23 +20,21 @@ type plaintextStore struct {
 }
 
 func openPlaintext(path string) (Store, error) {
-	raw, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return &plaintextStore{path: path, data: map[string]string{}}, nil
-	}
-	if err != nil {
+	p := &plaintextStore{path: path, data: map[string]string{}}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := withFileLock(p.path, p.reloadLocked); err != nil {
 		return nil, err
 	}
-	var data map[string]string
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return nil, err
-	}
-	return &plaintextStore{path: path, data: data}, nil
+	return p, nil
 }
 
 func (p *plaintextStore) Get(k string) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := withFileLock(p.path, p.reloadLocked); err != nil {
+		return "", err
+	}
 	v, ok := p.data[k]
 	if !ok {
 		return "", ErrNotFound
@@ -49,20 +48,33 @@ func (p *plaintextStore) Set(k, v string) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.data[k] = v
-	return p.persistLocked()
+	return withFileLock(p.path, func() error {
+		if err := p.reloadLocked(); err != nil {
+			return err
+		}
+		p.data[k] = v
+		return p.persistLocked()
+	})
 }
 
 func (p *plaintextStore) Delete(k string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.data, k)
-	return p.persistLocked()
+	return withFileLock(p.path, func() error {
+		if err := p.reloadLocked(); err != nil {
+			return err
+		}
+		delete(p.data, k)
+		return p.persistLocked()
+	})
 }
 
 func (p *plaintextStore) List(prefix string) ([]string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := withFileLock(p.path, p.reloadLocked); err != nil {
+		return nil, err
+	}
 	var out []string
 	for k := range p.data {
 		if strings.HasPrefix(k, prefix) {
@@ -71,6 +83,26 @@ func (p *plaintextStore) List(prefix string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// reloadLocked re-reads the file from disk into p.data, called with p.mu
+// and the cross-process file lock both held. See fileStore.reloadLocked for
+// why this matters: without it, a concurrent writer's change is silently
+// discarded by the next Set/Delete's wholesale rewrite.
+func (p *plaintextStore) reloadLocked() error {
+	raw, err := os.ReadFile(p.path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", p.path, err)
+	}
+	var data map[string]string
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return fmt.Errorf("parsing %s: %w", p.path, err)
+	}
+	p.data = data
+	return nil
 }
 
 func (p *plaintextStore) persistLocked() error {

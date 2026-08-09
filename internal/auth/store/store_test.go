@@ -56,3 +56,17 @@ func TestOpenFileWithoutPassphraseFails(t *testing.T) {
 		t.Fatal("file store without a passphrase would be obfuscation, not encryption")
 	}
 }
+
+func TestOpenFileWithEmptyPathFails(t *testing.T) {
+	_, err := Open(Selection{Mode: "file", Path: "", Passphrase: []byte("some passphrase")})
+	if err == nil {
+		t.Fatal("file store with an empty path must fail at Open, not later at os.Rename")
+	}
+}
+
+func TestOpenInsecureWithEmptyPathFails(t *testing.T) {
+	_, err := Open(Selection{Mode: "insecure", Path: ""})
+	if err == nil {
+		t.Fatal("insecure store with an empty path must fail at Open, not later at os.Rename")
+	}
+}

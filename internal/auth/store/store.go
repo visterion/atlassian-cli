@@ -58,11 +58,17 @@ func Open(sel Selection) (Store, error) {
 		}
 		return s, nil
 	case "file":
+		if sel.Path == "" {
+			return nil, errors.New("--store file needs a file path")
+		}
 		if len(sel.Passphrase) == 0 {
 			return nil, errors.New("--store file needs a passphrase: set ATL_STORE_PASSPHRASE or pass --passphrase-file")
 		}
 		return openFile(sel.Path, sel.Passphrase)
 	case "insecure":
+		if sel.Path == "" {
+			return nil, errors.New("--store insecure needs a file path")
+		}
 		return openPlaintext(sel.Path)
 	default:
 		return nil, fmt.Errorf("unknown store mode %q", sel.Mode)

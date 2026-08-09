@@ -28,9 +28,13 @@ const (
 	saltSize = 16
 )
 
-// DecryptError reports that a file store could not be decrypted, most likely
-// because of a wrong passphrase. It is a distinct type so the CLI can print
-// guidance ("check ATL_STORE_PASSPHRASE") instead of a raw crypto error.
+// DecryptError reports that a file store could not be authenticated, most
+// likely because of a wrong passphrase: AES-GCM's tag check failed, which
+// for a well-formed file only happens when the derived key is wrong. It is
+// a distinct type so the CLI can print guidance ("check
+// ATL_STORE_PASSPHRASE") instead of a raw crypto error. It is deliberately
+// never returned for a structurally broken file (too short, or valid
+// decryption producing non-JSON) — see CorruptFileError for that.
 type DecryptError struct {
 	Path string
 	Err  error
@@ -41,12 +45,29 @@ func (e *DecryptError) Error() string {
 }
 func (e *DecryptError) Unwrap() error { return e.Err }
 
+// CorruptFileError reports that a credential file is structurally broken —
+// truncated below the salt or nonce it must contain, or (in principle,
+// since AES-GCM authenticates the ciphertext) a successful decrypt that
+// didn't yield valid JSON. Kept distinct from DecryptError so a truncated
+// or damaged file doesn't send the user hunting for a passphrase problem
+// that isn't the cause.
+type CorruptFileError struct {
+	Path string
+	Err  error
+}
+
+func (e *CorruptFileError) Error() string {
+	return fmt.Sprintf("credential file %s is corrupt: %v", e.Path, e.Err)
+}
+func (e *CorruptFileError) Unwrap() error { return e.Err }
+
 type fileStore struct {
-	mu   sync.Mutex
-	path string
-	salt []byte
-	key  []byte
-	data map[string]string
+	mu         sync.Mutex
+	path       string
+	passphrase []byte
+	salt       []byte
+	key        []byte
+	data       map[string]string
 }
 
 // openFile opens (creating if absent) a passphrase-protected credential
@@ -57,51 +78,19 @@ func openFile(path string, passphrase []byte) (Store, error) {
 		return nil, errors.New("file store requires a non-empty passphrase")
 	}
 
-	raw, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		salt := make([]byte, saltSize)
-		if _, err := rand.Read(salt); err != nil {
-			return nil, err
-		}
-		key := deriveKey(passphrase, salt)
-		return &fileStore{path: path, salt: salt, key: key, data: map[string]string{}}, nil
+	f := &fileStore{
+		path:       path,
+		passphrase: append([]byte(nil), passphrase...),
+		data:       map[string]string{},
 	}
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", path, err)
-	}
-
-	if len(raw) < saltSize {
-		return nil, &DecryptError{Path: path, Err: errors.New("file too short to contain a salt")}
-	}
-	salt := append([]byte(nil), raw[:saltSize]...)
-	rest := raw[saltSize:]
-	key := deriveKey(passphrase, salt)
-
-	block, err := aes.NewCipher(key)
-	if err != nil {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	// Locked so that opening never races a concurrent process's first-ever
+	// write: reloadLocked picks up whatever salt actually made it to disk.
+	if err := withFileLock(f.path, f.reloadLocked); err != nil {
 		return nil, err
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	if len(rest) < gcm.NonceSize() {
-		return nil, &DecryptError{Path: path, Err: errors.New("file too short to contain a nonce")}
-	}
-	nonce := rest[:gcm.NonceSize()]
-	ciphertext := rest[gcm.NonceSize():]
-
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return nil, &DecryptError{Path: path, Err: err}
-	}
-
-	var data map[string]string
-	if err := json.Unmarshal(plaintext, &data); err != nil {
-		return nil, &DecryptError{Path: path, Err: err}
-	}
-
-	return &fileStore{path: path, salt: salt, key: key, data: data}, nil
+	return f, nil
 }
 
 func deriveKey(passphrase, salt []byte) []byte {
@@ -111,6 +100,9 @@ func deriveKey(passphrase, salt []byte) []byte {
 func (f *fileStore) Get(k string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := withFileLock(f.path, f.reloadLocked); err != nil {
+		return "", err
+	}
 	v, ok := f.data[k]
 	if !ok {
 		return "", ErrNotFound
@@ -124,20 +116,33 @@ func (f *fileStore) Set(k, v string) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.data[k] = v
-	return f.persistLocked()
+	return withFileLock(f.path, func() error {
+		if err := f.reloadLocked(); err != nil {
+			return err
+		}
+		f.data[k] = v
+		return f.persistLocked()
+	})
 }
 
 func (f *fileStore) Delete(k string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.data, k)
-	return f.persistLocked()
+	return withFileLock(f.path, func() error {
+		if err := f.reloadLocked(); err != nil {
+			return err
+		}
+		delete(f.data, k)
+		return f.persistLocked()
+	})
 }
 
 func (f *fileStore) List(prefix string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := withFileLock(f.path, f.reloadLocked); err != nil {
+		return nil, err
+	}
 	var out []string
 	for k := range f.data {
 		if strings.HasPrefix(k, prefix) {
@@ -148,9 +153,74 @@ func (f *fileStore) List(prefix string) ([]string, error) {
 	return out, nil
 }
 
+// reloadLocked re-reads and decrypts the file from disk into f.data, called
+// with f.mu and the cross-process file lock both held. If the file doesn't
+// exist yet, it leaves the in-memory state (empty on first open) alone.
+// Re-deriving the key from whatever salt is actually on disk — rather than
+// trusting f.salt from a previous read — is what lets two stores opened
+// against the same not-yet-existing path converge on one salt instead of
+// permanently disagreeing about the key.
+func (f *fileStore) reloadLocked() error {
+	raw, err := os.ReadFile(f.path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", f.path, err)
+	}
+
+	if len(raw) < saltSize {
+		return &CorruptFileError{Path: f.path, Err: errors.New("file too short to contain a salt")}
+	}
+	salt := append([]byte(nil), raw[:saltSize]...)
+	rest := raw[saltSize:]
+	key := deriveKey(f.passphrase, salt)
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	if len(rest) < gcm.NonceSize() {
+		return &CorruptFileError{Path: f.path, Err: errors.New("file too short to contain a nonce")}
+	}
+	nonce := rest[:gcm.NonceSize()]
+	ciphertext := rest[gcm.NonceSize():]
+
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
+	if err != nil {
+		return &DecryptError{Path: f.path, Err: err}
+	}
+
+	var data map[string]string
+	if err := json.Unmarshal(plaintext, &data); err != nil {
+		return &CorruptFileError{Path: f.path, Err: err}
+	}
+
+	f.salt = salt
+	f.key = key
+	f.data = data
+	return nil
+}
+
 // persistLocked encrypts the whole in-memory map and atomically rewrites the
-// file. Called with f.mu held.
+// file. Called with f.mu and the cross-process file lock both held, after
+// reloadLocked.
 func (f *fileStore) persistLocked() error {
+	if len(f.salt) == 0 {
+		// First-ever persist for this path: reloadLocked found nothing on
+		// disk, so this store is the one that gets to pick the salt.
+		salt := make([]byte, saltSize)
+		if _, err := rand.Read(salt); err != nil {
+			return err
+		}
+		f.salt = salt
+		f.key = deriveKey(f.passphrase, salt)
+	}
+
 	plaintext, err := json.Marshal(f.data)
 	if err != nil {
 		return err
@@ -197,10 +267,9 @@ func atomicWriteOwnerOnly(path string, data []byte) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
-		return err
-	}
+	// os.CreateTemp already creates the file at 0600 on POSIX, but that's an
+	// stdlib-internal default this package doesn't control; set it
+	// explicitly so the permission is genuinely this code's doing.
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
 		return err
