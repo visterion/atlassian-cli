@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/ufelmann/atlassian-cli/internal/cli"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
 	"github.com/ufelmann/atlassian-cli/internal/transport"
 )
@@ -18,7 +19,5 @@ func main() {
 }
 
 func run() error {
-	// Replaced by the cobra root command in Task 6.
-	fmt.Println("atl")
-	return nil
+	return cli.Execute(cli.NewRoot())
 }

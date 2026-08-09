@@ -1,0 +1,166 @@
+// Package render implements the output contract from spec §3.3: format
+// keys on stdout's TTY-ness, decoration (colour, the pager, progress) keys
+// on stderr's. A script piping stdout still sees warnings on stderr as
+// long as stderr itself is a terminal — that is the case the whole package
+// exists to get right.
+package render
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+)
+
+// Options carries the presentation decisions a command needs to render its
+// result. StdoutIsTTY and StderrIsTTY are queried independently because
+// format and decoration key on different streams (spec §3.3): a command
+// piped into another program (stdout is not a TTY) still shows warnings on
+// stderr when a human is watching it (stderr is a TTY).
+type Options struct {
+	// JSON forces JSON output even when stdout is a TTY (the --json flag).
+	JSON bool
+	// JQ is a jq expression applied to the JSON representation before it is
+	// written out (the --jq flag).
+	JQ string
+	// Template is a go-template expression applied instead of JQ (the
+	// --template flag). Only one of JQ/Template is expected to be set;
+	// callers are responsible for enforcing that.
+	Template string
+
+	StdoutIsTTY bool
+	StderrIsTTY bool
+
+	// NoColor disables ANSI colour in table output, honouring NO_COLOR
+	// (https://no-color.org) regardless of TTY-ness.
+	NoColor bool
+}
+
+// UseJSON reports whether v should be rendered as JSON rather than as a
+// table: either the caller forced it (--json, --jq, --template) or stdout
+// is not a terminal (spec §3.3).
+func (o Options) UseJSON() bool {
+	return o.JSON || o.JQ != "" || o.Template != "" || !o.StdoutIsTTY
+}
+
+// PagerEnabled reports whether output should be routed through a pager.
+// The pager never changes the process exit code (spec §3.3) and is
+// disabled outright when stdout is not a TTY or when JSON/JQ/Template was
+// requested — piping through `less` would corrupt machine-readable output
+// and there is no terminal to page on in the first place.
+func (o Options) PagerEnabled() bool {
+	if !o.StdoutIsTTY {
+		return false
+	}
+	if o.JSON || o.JQ != "" || o.Template != "" {
+		return false
+	}
+	return true
+}
+
+// JSON writes v to w as JSON: indented when stdout is a TTY (so a human
+// reading it directly can parse it visually), compact when stdout is a
+// pipe (so downstream tools get one value per call without extra
+// whitespace to strip). Indentation keys on opts.StdoutIsTTY, not on
+// whether w happens to be os.Stdout, so callers can render into a buffer
+// (e.g. before piping through --jq) and still get the TTY-appropriate
+// shape.
+func JSON(w io.Writer, v any, opts Options) error {
+	var b []byte
+	var err error
+	if opts.StdoutIsTTY {
+		b, err = json.MarshalIndent(v, "", "  ")
+	} else {
+		b, err = json.Marshal(v)
+	}
+	if err != nil {
+		return fmt.Errorf("rendering JSON: %w", err)
+	}
+	_, err = fmt.Fprintln(w, string(b))
+	return err
+}
+
+// Table writes headers and rows as a simple padded table. It is used only
+// by the convenience commands (spec §3.1); atl api always emits JSON
+// because its response shapes have no fixed column schema (spec §3.3).
+func Table(w io.Writer, headers []string, rows [][]string, opts Options) error {
+	widths := make([]int, len(headers))
+	for i, h := range headers {
+		widths[i] = len(h)
+	}
+	for _, row := range rows {
+		for i, cell := range row {
+			if i < len(widths) && len(cell) > widths[i] {
+				widths[i] = len(cell)
+			}
+		}
+	}
+
+	var b strings.Builder
+	writeRow := func(cells []string) {
+		for i, cell := range cells {
+			if i > 0 {
+				b.WriteString("  ")
+			}
+			b.WriteString(cell)
+			if i < len(widths)-1 {
+				b.WriteString(strings.Repeat(" ", widths[i]-len(cell)))
+			}
+		}
+		b.WriteString("\n")
+	}
+	writeRow(headers)
+	for _, row := range rows {
+		writeRow(row)
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+// Warn writes a warning or diagnostic line to stderr. It always writes to
+// stderr, regardless of any Options — warnings must never end up on
+// stdout, which is the one output path a script may be parsing (spec
+// §3.3).
+func Warn(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+}
+
+// Pager runs cmdline (typically from $PAGER, falling back to "less") and
+// returns a WriteCloser that feeds it. The pager's own exit status is
+// never surfaced: atl's exit code always reflects the command that
+// produced the output, never the pager that happened to display it (spec
+// §3.3). If the pager cannot be started, out is returned unchanged so
+// output still reaches the terminal.
+func Pager(out io.Writer, cmdline string) (io.WriteCloser, func()) {
+	if cmdline == "" {
+		cmdline = os.Getenv("PAGER")
+	}
+	if cmdline == "" {
+		cmdline = "less"
+	}
+
+	cmd := exec.Command("sh", "-c", cmdline)
+	cmd.Stdout = out
+	cmd.Stderr = os.Stderr
+	pipe, err := cmd.StdinPipe()
+	if err != nil {
+		return nopWriteCloser{out}, func() {}
+	}
+	if err := cmd.Start(); err != nil {
+		return nopWriteCloser{out}, func() {}
+	}
+
+	wait := func() {
+		pipe.Close()
+		// Discarded deliberately: the pager's exit status must never leak
+		// into atl's own exit code (spec §3.3).
+		_ = cmd.Wait()
+	}
+	return pipe, wait
+}
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }

@@ -1,0 +1,8 @@
+exec atl version
+stdout 'atl '
+
+exec atl --help
+stdout 'Usage'
+
+! exec atl nonexistent-command
+stderr 'unknown command'
