@@ -197,6 +197,12 @@ wird):
 | `--email` | `atl login` | Basic-Auth-Benutzer ohne Rückfrage, gleicher Grund |
 | `--product` | `atl login` | Produkt, für das das Credential gilt. Nötig, weil der Keyring-Schlüssel produktbezogen ist (§4.4) und der Probe nur für konfigurierte Produkte läuft |
 | `--bitbucket-workspace` | `atl login`, `atl context create` | Bitbucket-Workspace ohne Rückfrage — eigenes Feld, weil `accessible-resources` keine Workspaces liefert (§2.1) |
+| `--oauth` | `atl login` | Startet den 3LO-Browser-Flow statt nach einem API-Token zu fragen |
+| `--client-id` | `atl login --oauth` | Client-ID der eigenen 3LO-App. Kein Geheimnis |
+| `--client-secret-stdin`, `--client-secret-file` | `atl login --oauth` | Client-Secret ausschließlich über stdin oder Datei — **nie** als Flag-Wert (§4.7) |
+| `--scopes` | `atl login --oauth` | Scope-Liste; Default siehe V-11 |
+| `--redirect-port` | `atl login --oauth` | Fester Loopback-Port, falls die App eine feste Callback-URL registriert hat |
+| `--no-browser` | `atl login --oauth` | Gibt die Autorisierungs-URL aus, statt einen Browser zu starten — für Remote-Sessions |
 | `--store` | global, nicht nur `atl login` | Die Store-Wahl wird im Kontext gespeichert (§4.2, Feld `store`); dieses Flag und `ATL_STORE` überschreiben sie für einen Aufruf |
 | `--purge` | `atl logout` | Entfernt zusätzlich die Kontextzeile aus der Config |
 | `--max-pages N` | `atl api` | Seitenlimit für `--paginate`, Default 100 |
@@ -305,8 +311,13 @@ nach erfolgreichem Body-Parsing — sonst verschluckt die leere Bitbucket-401-An
 
 ### 3.5 Login-Erlebnis und Ablauf-Handling
 
-- Interaktiv wird **OAuth bevorzugt** (wenigstes Wiederanmelden durch Auto-Refresh);
-  API-Token ist der Weg für headless/CI und der empfohlene Default für Bitbucket.
+- **Der Modus wird explizit gewählt, nicht erfragt.** `atl login` nimmt einen API-Token;
+  `atl login --oauth` startet den Browser-Flow. Eine Rückfrage „OAuth oder Token?" wäre die
+  erste Zeile jedes interaktiven Logins und würde den bestehenden Prompt-Ablauf brechen —
+  ein Flag ist ehrlicher und testbar. Die Empfehlung, interaktiv OAuth zu nehmen (wegen
+  des Auto-Refresh und damit des seltensten Wiederanmeldens), steht im Hilfetext, nicht im
+  Verhalten. API-Token bleibt der Weg für headless/CI und der empfohlene Default für
+  Bitbucket.
 - **Zwei getrennte OAuth-Registrierungen**, weil es zwei Systeme sind (§2.1):
   Jira/Confluence über eine 3LO-App in der Developer Console; Bitbucket über einen
   OAuth-Consumer in den Workspace-Einstellungen. `atl auth login` führt durch den
@@ -1125,6 +1136,7 @@ CI-Assertions verifiziert, nicht über Tests.
 | V-5 | Bleibt unter `/ex/confluence/{cloudId}` das `/wiki`-Präfix erforderlich? Der frühere „Beleg" war eine 404-Antwort des Gateways, die nur den Anfragepfad zurückspiegelt und nichts beweist. | **blockierend für §5** | Ein authentifizierter Aufruf mit echter cloudId |
 | V-6 | Unterstützt Atlassian 3LO inzwischen PKCE? Quelle stammt von 05/2024. Falls ja, entfällt die Bring-Your-Own-App-Pflicht für den interaktiven Flow. | nicht blockierend | Vor dem OAuth-Task einmal prüfen |
 | V-7 | Liefert `/rest/api/3/search/jql` ohne `fields`-Angabe nur IDs? | nicht blockierend | Beim ersten authentifizierten Suchaufruf |
+| V-11 | Welche 3LO-Scopes braucht `atl` tatsächlich? Der aktuelle Default ist aus der Doku übernommen, **nicht** gegen eine echte App geprüft — ein zu enger Satz scheitert erst beim ersten Schreibzugriff, ein zu weiter fragt mehr Rechte ab als nötig. | nicht blockierend, aber vor dem ersten Release zu klären | Beim ersten echten 3LO-Login |
 | V-10 | Liefert ein Jira-Offset-Endpoint mitten im Lauf eine kurze Seite, weil die Berechtigungsfilterung nach dem Zählen Elemente entfernt? Dann endet der Lauf zu früh (§5, Restrisiko). Prüfung: Issue mit rollenbeschränkten Kommentaren, `total` gegen `len(comments)` je Seite | nicht blockierend, aber **vor dem Schließen** des Pagination-Tasks zu prüfen | Erster authentifizierter Integrationslauf |
 | V-9 | Bedeutung von `total` bei `PageOfWorklogs`/`PageOfChangelogs` — Seiten- oder Gesamtzahl? Die Swagger widerspricht sich (§5). **Nicht blockierend**, weil die Terminierung bewusst nicht mehr von `total` abhängt; die Antwort verbessert nur die Warnung aus §5 | nicht blockierend | Beim ersten authentifizierten Worklog-Aufruf |
 | V-8 | Verhalten von `{site}/_edge/tenant_info` jenseits des einen verifizierten Hosts: Custom Domain, Site mit erzwungenem SSO, Site mit IP-Allowlist. Belegt ist bisher nur `ecosystem.atlassian.net` → 200; Nachbarhosts liefern 404 bzw. 302 auf `id.atlassian.com`. | **blockierend für §4.2** | Vor dem Login-Task, gegen eine echte Custom-Domain-Site |
