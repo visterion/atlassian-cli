@@ -14,8 +14,8 @@ func TestRetryAfterParsing(t *testing.T) {
 	}{
 		{"5", 5 * time.Second, true},
 		{"0", 0, true},
-		{"-5", 0, true},                // negative delta-seconds clamp to 0, not an error
-		{"99999", maxRetryAfter, true}, // absurd values are capped
+		{"-5", 0, true},                              // negative delta-seconds clamp to 0, not an error
+		{"99999", maxRetryAfter, true},               // absurd values are capped
 		{"9223372036854775807", maxRetryAfter, true}, // overflow must not wrap to 0 (I-3)
 		{"", 0, false},
 		{"garbage", 0, false},
