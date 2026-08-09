@@ -125,14 +125,32 @@ func cmdBlockAndSignal(ts *testscript.TestScript, neg bool, args []string) {
 	}()
 
 	ts.Check(cmd.Start())
+	// Guards every path below, including the ts.Fatalf timeout paths a few
+	// lines down: without this, a genuine regression that leaves the hook
+	// process unkillable (exactly the failure mode this whole harness
+	// exists to catch) orphans it instead of failing cleanly — the
+	// reviewer hit this by hand (kill -9) during the N-1 mutation run, and
+	// on CI it would be a leaked process per failing run (review round 3,
+	// N-4). Killing an already-exited process is a harmless no-op error,
+	// discarded here on purpose.
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}()
 
 	// Wait for the hook's readiness marker instead of a fixed sleep
 	// (review round 2, N-3): under a loaded or parallel run, a fixed
 	// sleep can fire before the child has installed its signal channel,
 	// in which case the signal hits Go's default disposition and the
 	// exit code is wrong for reasons unrelated to what this test checks.
+	// Also race the marker against readDone (review round 3 fold-in): a
+	// child that dies before ever printing "ready" would otherwise burn
+	// the full 10s timeout before failing.
 	select {
 	case <-ready:
+	case <-readDone:
+		ts.Fatalf("blockandsignal: %s exited before printing its readiness marker", hookCmd)
 	case <-time.After(10 * time.Second):
 		ts.Fatalf("blockandsignal: %s never printed its readiness marker", hookCmd)
 	}

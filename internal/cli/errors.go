@@ -27,8 +27,9 @@ type explicitCoder interface {
 // the plain-error path is intentional rather than an oversight.
 //
 // A context cancellation is the one case that does need translation: Ctrl-C
-// (via signal.NotifyContext) or a command that returns ctx.Err() after a
-// declined prompt produces a context.Canceled error, which unwrapped would
+// (cancelled by Execute's own signal handling, internal/cli/root.go) or a
+// command that returns ctx.Err() after a declined prompt produces a
+// context.Canceled error, which unwrapped would
 // also fall into exitcode.From's default branch and read as exit 1 — a
 // plain usage error, indistinguishable from a typo'd flag. Spec §3.4
 // reserves exit 2 exclusively for user cancellation, matching gh's

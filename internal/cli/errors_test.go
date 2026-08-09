@@ -9,8 +9,8 @@ import (
 )
 
 // TestMapErrorContextCanceledIsExitCancel pins spec §3.4: a Ctrl-C (surfaced
-// as context.Canceled once signal.NotifyContext fires) must map to exit 2,
-// not the generic exit 1 a plain error would receive. Without mapError's
+// as context.Canceled once Execute's signal handling cancels ctx) must map
+// to exit 2, not the generic exit 1 a plain error would receive. Without mapError's
 // explicit errors.Is check, exitcode.From's default branch would return
 // exitcode.Error here — this test fails if that branch is removed.
 func TestMapErrorContextCanceledIsExitCancel(t *testing.T) {
