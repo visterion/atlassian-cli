@@ -27,3 +27,13 @@ func TestAllowlist(t *testing.T) {
 		}
 	}
 }
+
+// TestAllowlistRejectsHostsThatFailIDNANormalization guards M-2: a host
+// that cannot be normalised (e.g. an invalid label such as an underscore)
+// must be rejected outright, not matched against its raw, un-normalised form.
+func TestAllowlistRejectsHostsThatFailIDNANormalization(t *testing.T) {
+	al := Allowlist{}
+	if al.Allows("sub_domain.atlassian.net") {
+		t.Fatal("a host that fails IDNA normalisation must not be allowed")
+	}
+}

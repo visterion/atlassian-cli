@@ -17,14 +17,17 @@ func parseRetryAfter(h http.Header, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	if secs, err := strconv.Atoi(v); err == nil {
-		d := time.Duration(secs) * time.Second
-		if d > maxRetryAfter {
-			d = maxRetryAfter
+		// Clamp before multiplying by time.Second: for large secs the
+		// multiplication overflows int64 and wraps negative, which would
+		// slip past a post-multiplication cap check and clamp to 0 instead
+		// of maxRetryAfter -- the opposite of the intended safety margin.
+		if secs < 0 {
+			secs = 0
 		}
-		if d < 0 {
-			d = 0
+		if secs > int(maxRetryAfter/time.Second) {
+			return maxRetryAfter, true
 		}
-		return d, true
+		return time.Duration(secs) * time.Second, true
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		d := t.Sub(now)

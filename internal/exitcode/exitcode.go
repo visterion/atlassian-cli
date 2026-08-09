@@ -19,8 +19,22 @@ type Err struct {
 	Err  error
 }
 
-func (e *Err) Error() string { return e.Err.Error() }
+func (e *Err) Error() string {
+	if e.Err == nil {
+		return "unknown error"
+	}
+	return e.Err.Error()
+}
 func (e *Err) Unwrap() error { return e.Err }
+
+// NewError, NewCancel and NewAuth construct an *Err with an explicit,
+// non-zero code. Prefer these over building &Err{} literals: Code's zero
+// value is OK, so a literal that forgets to set Code silently becomes a
+// success exit, and callers across the codebase would inherit that mistake
+// one at a time. Auth is reserved exclusively for authentication failures.
+func NewError(err error) *Err  { return &Err{Code: Error, Err: err} }
+func NewCancel(err error) *Err { return &Err{Code: Cancel, Err: err} }
+func NewAuth(err error) *Err   { return &Err{Code: Auth, Err: err} }
 
 func From(err error) Code {
 	if err == nil {
@@ -28,6 +42,12 @@ func From(err error) Code {
 	}
 	var e *Err
 	if errors.As(err, &e) {
+		if e.Code == OK {
+			// A caller built an *Err without setting Code. OK must never be
+			// reachable except via a nil error: this is a bug in the caller,
+			// but it must not present as success (spec §3.4).
+			return Error
+		}
 		return e.Code
 	}
 	return Error

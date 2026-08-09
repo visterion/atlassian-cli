@@ -49,8 +49,13 @@ func normalizeHost(host string) string {
 	if i := strings.LastIndex(h, ":"); i > -1 && !strings.Contains(h[i:], "]") {
 		h = h[:i]
 	}
-	if a, err := idna.Lookup.ToASCII(h); err == nil {
-		return a
+	a, err := idna.Lookup.ToASCII(h)
+	if err != nil {
+		// A host that fails the IDNA Lookup profile (e.g. an invalid label
+		// such as an underscore) is rejected outright rather than matched in
+		// its raw form: this is a security decision, and falling back to an
+		// unnormalised comparison would silently bypass it (spec §4.5, M-2).
+		return ""
 	}
-	return h
+	return a
 }
