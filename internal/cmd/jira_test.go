@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -61,9 +62,11 @@ func TestJiraIssueListSendsExplicitFieldSet(t *testing.T) {
 // and the task instructions made explicit: `atl jira issue list` must
 // build exactly what `atl api jira -X POST /rest/api/3/search/jql …`
 // builds. Both commands are driven through the same buildRequest/
-// api.Fields seam, so this pins that the convenience command's body has
-// the same shape (typed maxResults, typed/array fields, string jql) `atl
-// api` produces for the equivalent call.
+// api.Fields seam, so this compares the *entire* captured request — method,
+// path, query, JSON-normalised body and every header — not just the body
+// (task 11 review, I-5: a body-only comparison would still pass a command
+// that hand-rolled its URL, dropped Accept: application/json, or skipped
+// Auth.Apply).
 func TestJiraIssueListBuildsSameRequestAsApi(t *testing.T) {
 	r := execAPI(t, jsonOK(`{}`), "jira", "/rest/api/3/search/jql",
 		"-F", "jql=order by updated DESC", "-F", "maxResults=50",
@@ -77,18 +80,7 @@ func TestJiraIssueListBuildsSameRequestAsApi(t *testing.T) {
 		t.Fatalf("exit %d: %v", c.exit, c.err)
 	}
 
-	var apiBody, convBody map[string]any
-	if err := json.Unmarshal([]byte(r.requests[0].Body), &apiBody); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal([]byte(c.requests[0].Body), &convBody); err != nil {
-		t.Fatal(err)
-	}
-	apiJSON, _ := json.Marshal(apiBody)
-	convJSON, _ := json.Marshal(convBody)
-	if string(apiJSON) != string(convJSON) {
-		t.Fatalf("bodies differ:\n  atl api:  %s\n  atl jira: %s", apiJSON, convJSON)
-	}
+	assertSameRequest(t, r.requests[0], c.requests[0])
 }
 
 // TestJiraIssueListPaginatesThroughApiPaginate proves the list command
@@ -122,6 +114,48 @@ func TestJiraIssueListPaginatesThroughApiPaginate(t *testing.T) {
 	}
 }
 
+// TestJiraIssueListDefaultPageLimitFlushesHarvestAndDoesNotMentionMissingFlag
+// guards I-3 (task 11 review): the default page-limit error from
+// internal/api.Paginate names --max-pages, a flag `atl jira issue list`
+// does not have, and runList used to drop the buffered harvest on any
+// paginate error rather than rendering it — making the error's own claim
+// that "the items fetched so far are on stdout" false for this command.
+// This drives api.DefaultMaxPages (100) pages of one issue each so the
+// limit is hit with a further page still pending.
+func TestJiraIssueListDefaultPageLimitFlushesHarvestAndDoesNotMentionMissingFlag(t *testing.T) {
+	page := 0
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		page++
+		w.Header().Set("Content-Type", "application/json")
+		// Every token must be distinct so the loop guard (a separate
+		// termination path, spec §5) never fires before the page limit
+		// does — this test is specifically about the limit path.
+		body := fmt.Sprintf(`{"issues":[{"key":"A-%d","fields":{}}],"isLast":false,"nextPageToken":"tok-%d"}`, page, page)
+		io.WriteString(w, body)
+	}
+	r := execConv(t, newJiraCommand, handler, "", "jira", "issue", "list")
+	if r.exit != exitcode.Error {
+		t.Fatalf("exit %d, want 1", r.exit)
+	}
+	// The old, generic api.Paginate message ("pass --max-pages to raise
+	// it") implies this command itself has that flag — it does not.
+	if strings.Contains(r.err.Error(), "pass --max-pages to raise it") {
+		t.Fatalf("error = %v, wants the generic message replaced (this command has no --max-pages flag)", r.err)
+	}
+	if !strings.Contains(r.err.Error(), "no --max-pages flag") {
+		t.Fatalf("error = %v, want it to say plainly that this command has no --max-pages flag", r.err)
+	}
+	if !strings.Contains(r.err.Error(), "atl api jira") {
+		t.Fatalf("error = %v, want it to point at the atl api escape hatch, which does take --max-pages", r.err)
+	}
+	// The claim that results are "shown above" must actually be true: with
+	// stdout piped (as it is in this harness), that means the merged JSON
+	// array of the harvested issues, not an empty buffer.
+	if !strings.Contains(r.stdout, `"A-`) {
+		t.Fatalf("stdout = %q, want the harvested issues actually flushed before the error", r.stdout)
+	}
+}
+
 func TestJiraIssueListEmptyResultIsExit0(t *testing.T) {
 	r := execConv(t, newJiraCommand, jsonOK(`{"issues":[],"isLast":true}`), "", "jira", "issue", "list")
 	if r.err != nil {
@@ -129,6 +163,22 @@ func TestJiraIssueListEmptyResultIsExit0(t *testing.T) {
 	}
 	if strings.TrimSpace(r.stdout) != "[]" {
 		t.Fatalf("stdout = %q, want an empty JSON array", r.stdout)
+	}
+}
+
+// TestJiraIssueListUnauthorizedIsExit4 pins spec §3.4's "401/403 decide
+// first" rule through a convenience command specifically (task 11 review,
+// minor): every other exit-4 check in this package exercises the
+// no-context-configured path (target resolution failing before any
+// request), not a 401 response from the server itself reaching
+// api.NormalizeError.
+func TestJiraIssueListUnauthorizedIsExit4(t *testing.T) {
+	handler := func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}
+	r := execConv(t, newJiraCommand, handler, "", "jira", "issue", "list")
+	if r.exit != exitcode.Auth {
+		t.Fatalf("exit %d, want %d (auth)", r.exit, exitcode.Auth)
 	}
 }
 

@@ -70,10 +70,19 @@ func runList(cmd *cobra.Command, resolve targetResolver, spec listSpec) error {
 		return err
 	}
 
+	// The effective method decides the warning, exactly as it does for
+	// `atl api` (spec §3.3): the same POST must print the same line
+	// whichever command issued it. `issue list` is a read-only search
+	// expressed as a POST because the query is too large for a query
+	// string — the spec ties this warning to the effective method with no
+	// carve-out for that, so none is made here either (task 11 review,
+	// I-2).
+	printTargetSiteIfMutating(cmd, target, spec.method)
+
 	opts := render.DetectOptions(render.AsFile(cmd.OutOrStdout()), render.AsFile(cmd.ErrOrStderr()), forceJSON(cmd), "", "")
 
 	var buf bytes.Buffer
-	err = api.Paginate(cmd.Context(), api.PaginateOptions{
+	paginateErr := api.Paginate(cmd.Context(), api.PaginateOptions{
 		Client:    target.Client,
 		Request:   req,
 		BaseURL:   target.BaseURL,
@@ -82,21 +91,52 @@ func runList(cmd *cobra.Command, resolve targetResolver, spec listSpec) error {
 		Auth:      target.Auth,
 		Out:       &buf,
 		Warnf:     func(format string, args ...any) { fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", args...) },
+		// These commands have no --max-pages flag of their own, so the
+		// default "pass --max-pages to raise it" message would send a user
+		// to a flag that does not exist here (task 11 review, I-3).
+		DefaultLimitError: func(limit, harvested int) error {
+			return exitcode.NewError(fmt.Errorf(
+				"reached the default page limit (%d pages, %d items) with more pages available; this command has no --max-pages flag — the %d items already fetched are shown above; for the full result run `atl api %s -X %s %s --paginate --max-pages N` with the same parameters",
+				limit, harvested, harvested, spec.product, spec.method, path))
+		},
 	})
-	if err != nil {
-		return err
-	}
 
 	out, done := openOutput(cmd, opts)
 	defer done()
 
+	// api.Paginate's emitter closes the array before returning any error
+	// (spec §5: "the harvest must survive ... a page limit or a mid-run
+	// HTTP error"), so whatever is in buf is the complete, valid partial
+	// result even when paginateErr != nil. Render it before ever
+	// returning, rather than discarding it on the error path (task 11
+	// review, I-3: this used to drop the harvest and then claim in the
+	// error text that it was "on stdout" — a claim only true if it is
+	// actually rendered first).
+	if renderErr := renderList(out, buf.Bytes(), spec, opts); renderErr != nil {
+		if paginateErr != nil {
+			return paginateErr
+		}
+		return renderErr
+	}
+	return paginateErr
+}
+
+// renderList turns the harvested JSON array (already collected by
+// api.Paginate) into the command's output: the merged array in JSON mode,
+// a table otherwise. Split out from runList (task 11 review, I-1) so a
+// test can drive it directly with render.Options{StdoutIsTTY: true} — the
+// table branch is unreachable through the cobra-level test harness, whose
+// captured output is a bytes.Buffer, never a real terminal.
+func renderList(out io.Writer, body []byte, spec listSpec, opts render.Options) error {
 	if opts.UseJSON() {
-		return writeJSON(out, buf.Bytes(), opts.StdoutIsTTY)
+		return writeJSON(out, body, opts.StdoutIsTTY)
 	}
 
 	var items []map[string]any
-	if err := json.Unmarshal(buf.Bytes(), &items); err != nil {
-		return exitcode.NewError(fmt.Errorf("parsing %s response: %w", spec.product, err))
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return exitcode.NewError(fmt.Errorf("parsing %s response: %w", spec.product, err))
+		}
 	}
 	rows := make([][]string, 0, len(items))
 	for _, item := range items {
@@ -140,6 +180,13 @@ func runView(cmd *cobra.Command, resolve targetResolver, spec viewSpec) error {
 		return err
 	}
 
+	// See runList's identical call: the warning keys on the effective
+	// method, not on which command issued the request (spec §3.3, task 11
+	// review I-2). Every view command today is a GET, so this is a no-op
+	// in practice, but it keeps the two code paths from silently diverging
+	// if a future view ever needs something other than GET.
+	printTargetSiteIfMutating(cmd, target, spec.method)
+
 	resp, err := target.Client.Do(req)
 	if err != nil {
 		return err
@@ -157,6 +204,13 @@ func runView(cmd *cobra.Command, resolve targetResolver, spec viewSpec) error {
 	out, done := openOutput(cmd, opts)
 	defer done()
 
+	return renderView(out, body, spec, opts)
+}
+
+// renderView is runView's rendering half, split out for the same reason as
+// renderList (task 11 review, I-1): a test can exercise the table branch
+// directly with render.Options{StdoutIsTTY: true}.
+func renderView(out io.Writer, body []byte, spec viewSpec, opts render.Options) error {
 	if opts.UseJSON() {
 		return writeJSON(out, body, opts.StdoutIsTTY)
 	}
@@ -171,6 +225,18 @@ func runView(cmd *cobra.Command, resolve targetResolver, spec viewSpec) error {
 		rows[i] = []string{p[0], p[1]}
 	}
 	return render.Table(out, []string{"FIELD", "VALUE"}, rows, opts)
+}
+
+// printTargetSiteIfMutating writes the spec §3.3 target-site line
+// ("→ context ... · site ...") to stderr when method is mutating, exactly
+// as runAPI (internal/cmd/api.go) does for `atl api`. Shared by both so
+// the same effective POST prints the same line regardless of which
+// command issued it (task 11 review, C-1/I-2 area): before this helper
+// existed, runList/runView had no such check at all.
+func printTargetSiteIfMutating(cmd *cobra.Command, target *apiTarget, method string) {
+	if isMutating(method) {
+		fmt.Fprintf(cmd.ErrOrStderr(), "→ context %q · site %s\n", target.ContextName, siteLabel(target))
+	}
 }
 
 // orEmptyFields returns fields unchanged, or a fresh empty *api.Fields when

@@ -63,6 +63,17 @@ type PaginateOptions struct {
 	// off for them (spec §3.2). The promise that nothing harvested is
 	// discarded holds here too.
 	Filter func(document []byte) ([]byte, error)
+
+	// DefaultLimitError, when set, replaces the default "pass --max-pages
+	// to raise it" message for the case where the *default* page limit
+	// (not an explicit one) is reached with a further page pending. The
+	// default message names a flag (--max-pages) that only `atl api`
+	// exposes; a caller with no such flag of its own (the convenience
+	// commands, internal/cmd/convenience.go) sets this to point at the
+	// escape hatch that actually exists for it instead of a dead end
+	// (task 11 review, I-3). Receives the limit and the item count
+	// harvested so far.
+	DefaultLimitError func(limit, harvested int) error
 }
 
 // Paginate runs a paginated request to completion and writes a single JSON
@@ -215,6 +226,9 @@ func paginateInto(ctx context.Context, opts PaginateOptions, out emitter) error 
 			if opts.MaxPagesExplicit {
 				opts.Warnf("atl: stopped after %d pages (--max-pages); the result is truncated", opts.MaxPages)
 				return nil
+			}
+			if opts.DefaultLimitError != nil {
+				return opts.DefaultLimitError(opts.MaxPages, harvested)
 			}
 			return exitcode.NewError(fmt.Errorf("stopped after %d pages, the default limit, and more pages are available: pass --max-pages to raise it (the %d items fetched so far are on stdout)", opts.MaxPages, harvested))
 		}

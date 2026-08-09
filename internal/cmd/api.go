@@ -108,9 +108,7 @@ func runAPI(cmd *cobra.Command, args []string, f *apiFlags, resolve targetResolv
 		return err
 	}
 
-	if isMutating(method) {
-		fmt.Fprintf(cmd.ErrOrStderr(), "→ context %q · site %s\n", target.ContextName, siteLabel(target))
-	}
+	printTargetSiteIfMutating(cmd, target, method)
 
 	opts := render.DetectOptions(render.AsFile(cmd.OutOrStdout()), render.AsFile(cmd.ErrOrStderr()), forceJSON(cmd), f.jq, f.template)
 	out, done := openOutput(cmd, opts)

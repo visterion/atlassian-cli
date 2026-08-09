@@ -29,6 +29,24 @@ func TestConfluencePageListSendsWikiPrefixedPath(t *testing.T) {
 	}
 }
 
+// TestConfluencePageListBuildsSameRequestAsApi is the GET counterpart of
+// TestJiraIssueListBuildsSameRequestAsApi (task 11 review, I-5): the spec
+// §4.1 invariant needs at least one GET-based command covered too, not
+// only Jira's POST. Compares the full captured request.
+func TestConfluencePageListBuildsSameRequestAsApi(t *testing.T) {
+	r := execAPI(t, jsonOK(`{"results":[]}`), "confluence", "/wiki/api/v2/pages", "-X", "GET", "-F", "limit=25")
+	if r.err != nil {
+		t.Fatalf("exit %d: %v", r.exit, r.err)
+	}
+
+	c := execConv(t, newConfluenceCommand, jsonOK(`{"results":[]}`), "", "confluence", "page", "list")
+	if c.err != nil {
+		t.Fatalf("exit %d: %v", c.exit, c.err)
+	}
+
+	assertSameRequest(t, r.requests[0], c.requests[0])
+}
+
 // TestConfluencePageListPaginatesViaLinkHeader proves the list command
 // goes through the real Confluence adapter (spec §5, adapter 3: results +
 // Link header rel="next"), not a first-page-only shortcut.

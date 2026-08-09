@@ -22,6 +22,37 @@ func TestBitbucketRepoListRequest(t *testing.T) {
 	}
 }
 
+// TestBitbucketRepoListResolvesTargetExactlyOnce and
+// TestBitbucketPRViewResolvesTargetExactlyOnce guard I-4 (task 11 review):
+// the Bitbucket commands need the workspace out of the resolved target,
+// and an earlier draft resolved twice (once to read the workspace, once
+// again inside runList/runView) — which would silently double the §4.3
+// probe and the §3.5 expiry warnings on every invocation. Verified this
+// guard is load-bearing: patching requireBitbucketWorkspace's caller in
+// bitbucket.go to route through a second resolve(cmd, product.Bitbucket)
+// call (the shape the double-resolve bug had) made
+// TestBitbucketRepoListResolvesTargetExactlyOnce fail with "resolved 2
+// times, want 1"; reverted after confirming that.
+func TestBitbucketRepoListResolvesTargetExactlyOnce(t *testing.T) {
+	r, calls := execConvCounting(t, newBitbucketCommand, jsonOK(`{"values":[],"page":1,"pagelen":50,"size":0}`), "acme-dev", "bitbucket", "repo", "list")
+	if r.err != nil {
+		t.Fatalf("exit %d: %v", r.exit, r.err)
+	}
+	if calls != 1 {
+		t.Fatalf("resolved %d times, want 1", calls)
+	}
+}
+
+func TestBitbucketPRViewResolvesTargetExactlyOnce(t *testing.T) {
+	r, calls := execConvCounting(t, newBitbucketCommand, jsonOK(`{"id":7,"title":"Add feature"}`), "acme-dev", "bitbucket", "pr", "view", "widgets", "7")
+	if r.err != nil {
+		t.Fatalf("exit %d: %v", r.exit, r.err)
+	}
+	if calls != 1 {
+		t.Fatalf("resolved %d times, want 1", calls)
+	}
+}
+
 // TestBitbucketRepoListNoWorkspaceIsError pins that these commands read the
 // workspace from the context (spec §4.2) rather than requiring a flag that
 // spec §3.1's flag table does not list for them, and that a context
@@ -70,9 +101,9 @@ func TestBitbucketRepoListPaginatesViaNextLink(t *testing.T) {
 }
 
 func TestBitbucketRepoRowMapping(t *testing.T) {
-	item := map[string]any{"full_name": "acme-dev/widgets", "slug": "widgets", "is_private": true, "updated_on": "2026-08-01"}
+	item := map[string]any{"name": "Widgets", "full_name": "acme-dev/widgets", "slug": "widgets", "is_private": true, "updated_on": "2026-08-01"}
 	row := bitbucketRepoRow(item)
-	want := []string{"acme-dev/widgets", "widgets", "true", "2026-08-01"}
+	want := []string{"Widgets", "widgets", "true", "2026-08-01"}
 	for i := range want {
 		if row[i] != want[i] {
 			t.Fatalf("row = %v, want %v", row, want)

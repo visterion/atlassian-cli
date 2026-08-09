@@ -1,0 +1,65 @@
+# Convenience commands (`atl jira`, `atl confluence`, `atl bitbucket`) go
+# through the real binary here, not just internal/cmd's own synthetic-root
+# test harness (task 11 review, C-1): deleting their registration in
+# internal/cli/root.go left `go test ./...` entirely green before this
+# script existed, because nothing exercised cli.NewRoot() itself.
+env XDG_CONFIG_HOME=$WORK/config
+env APPDATA=$WORK/config
+mkdir $WORK/config
+
+# No context configured yet: every convenience command that needs the
+# network exits 4 and names atl login, exactly like `atl api` does
+# (spec §4.4b, mirrored from testdata/script/firstrun.txtar).
+! exec atl jira issue list
+stderr 'run atl login'
+status jira-list-code.txt atl jira issue list
+cmp jira-list-code.txt want-auth-code.txt
+
+! exec atl jira issue view ABC-1
+stderr 'run atl login'
+
+! exec atl confluence page list
+stderr 'run atl login'
+
+! exec atl confluence page view 123
+stderr 'run atl login'
+
+! exec atl bitbucket repo list
+stderr 'run atl login'
+
+! exec atl bitbucket pr list widgets
+stderr 'run atl login'
+
+! exec atl bitbucket pr view widgets 1
+stderr 'run atl login'
+
+# Help text works without any config or network, and proves every
+# subcommand is actually wired into the tree: a missing AddCommand makes
+# cobra treat "issue"/"page"/"pr"/"list"/"view" as unknown-command errors
+# rather than printing usage — this is the check that catches the deleted
+# root.AddCommand(cmd.NewJiraCommand()) the review verified as invisible to
+# the rest of the suite.
+exec atl jira --help
+stdout 'issue'
+exec atl jira issue --help
+stdout 'list'
+stdout 'view'
+exec atl confluence --help
+stdout 'page'
+exec atl confluence page --help
+stdout 'list'
+stdout 'view'
+exec atl bitbucket --help
+stdout 'repo'
+stdout 'pr'
+exec atl bitbucket repo --help
+stdout 'list'
+exec atl bitbucket pr --help
+stdout 'list'
+stdout 'view'
+exec atl bitbucket pr view --help
+stdout 'repo-slug'
+stdout 'pr-id'
+
+-- want-auth-code.txt --
+4

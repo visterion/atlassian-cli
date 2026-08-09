@@ -40,6 +40,14 @@ func newConfluenceCommand(resolve targetResolver) *cobra.Command {
 // /wiki/api/v2/spaces …`) — so this is the same path convention already in
 // use, not a second, divergent one. See confluence_integration_test.go for
 // the settling test.
+//
+// The knob, if V-5 comes back the other way: this function is the single
+// place to change — drop the "/wiki" prefix here when the base is the
+// gateway (`strings.HasPrefix(base, "https://api.atlassian.com/ex/")`) and
+// keep it for the classic site base. listSpec.path/viewSpec.path already
+// take the resolved *apiTarget (which carries BaseURL), so conditioning on
+// base kind needs no signature change, just a body change here and in the
+// two call sites in this file.
 func confluencePath(suffix string) string {
 	return "/wiki/api/v2" + suffix
 }

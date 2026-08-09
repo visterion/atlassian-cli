@@ -118,9 +118,14 @@ func newBitbucketPRViewCommand(resolve targetResolver) *cobra.Command {
 
 // bitbucketRepoRow, bitbucketPRRow and bitbucketPRPairs are named so a
 // test can drive them directly with a hand-built decoded JSON object.
+//
+// NAME uses "name" (the repository's display name), not "full_name"
+// ("{workspace}/{slug}"): next to a SLUG column the latter mostly just
+// repeats the workspace and slug already shown elsewhere in the row
+// (task 11 review, minor).
 func bitbucketRepoRow(item map[string]any) []string {
 	return []string{
-		str(item, "full_name", ""),
+		str(item, "name", ""),
 		str(item, "slug", ""),
 		str(item, "is_private", ""),
 		str(item, "updated_on", ""),

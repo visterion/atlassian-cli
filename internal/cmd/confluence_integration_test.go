@@ -5,6 +5,7 @@ package cmd
 import (
 	"context"
 	"encoding/base64"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -47,7 +48,21 @@ func TestV5ConfluenceGatewayWikiPrefix(t *testing.T) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	base := "https://api.atlassian.com/ex/confluence/" + cloudID
 
-	probe := func(path string) (status int, contentType string) {
+	// bodySnippet caps what gets logged: enough to tell a genuine JSON
+	// answer (a scope/permission error body, e.g. Confluence's
+	// {"errors":[...]}) apart from the original ambiguity V-5 exists to
+	// kill — a 404 whose body merely echoes the request path back
+	// (task 11 review, minor: the first version of this test discarded
+	// the body entirely, so "neither returned 200" could not distinguish
+	// those two cases).
+	const maxBodySnippet = 300
+	bodySnippet := func(body io.Reader) string {
+		buf := make([]byte, maxBodySnippet)
+		n, _ := io.ReadFull(body, buf)
+		return string(buf[:n])
+	}
+
+	probe := func(path string) (status int, contentType, snippet string) {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, base+path, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -59,17 +74,17 @@ func TestV5ConfluenceGatewayWikiPrefix(t *testing.T) {
 			t.Fatalf("V-5: request to %s failed: %v", path, err)
 		}
 		defer resp.Body.Close()
-		return resp.StatusCode, resp.Header.Get("Content-Type")
+		return resp.StatusCode, resp.Header.Get("Content-Type"), bodySnippet(resp.Body)
 	}
 
 	withWiki := "/wiki/api/v2/spaces?limit=1"
 	withoutWiki := "/api/v2/spaces?limit=1"
 
-	statusWith, ctWith := probe(withWiki)
-	t.Logf("V-5 OBSERVATION: %s%s -> status=%d content-type=%q", base, withWiki, statusWith, ctWith)
+	statusWith, ctWith, bodyWith := probe(withWiki)
+	t.Logf("V-5 OBSERVATION: %s%s -> status=%d content-type=%q body(first %d bytes)=%q", base, withWiki, statusWith, ctWith, maxBodySnippet, bodyWith)
 
-	statusWithout, ctWithout := probe(withoutWiki)
-	t.Logf("V-5 OBSERVATION: %s%s -> status=%d content-type=%q", base, withoutWiki, statusWithout, ctWithout)
+	statusWithout, ctWithout, bodyWithout := probe(withoutWiki)
+	t.Logf("V-5 OBSERVATION: %s%s -> status=%d content-type=%q body(first %d bytes)=%q", base, withoutWiki, statusWithout, ctWithout, maxBodySnippet, bodyWithout)
 
 	switch {
 	case statusWith == http.StatusOK && statusWithout != http.StatusOK:
@@ -79,7 +94,7 @@ func TestV5ConfluenceGatewayWikiPrefix(t *testing.T) {
 	case statusWith == http.StatusOK && statusWithout == http.StatusOK:
 		t.Log("V-5 OBSERVATION: both paths succeed under the gateway base — the gateway is tolerant of the /wiki prefix either way.")
 	default:
-		t.Logf("V-5 OBSERVATION: neither path returned 200 (with=%d, without=%d) — check the response bodies/content-types above for a scope or auth issue before concluding anything about the prefix.", statusWith, statusWithout)
+		t.Logf("V-5 OBSERVATION: neither path returned 200 (with=%d, without=%d) — read the logged body snippets above: a real scope/permission error body (e.g. Confluence's {\"errors\":[...]} shape, spec §2.4 form 2) means the path routed correctly and this is an auth/scope problem unrelated to /wiki; a body that just echoes the request path back is the original inconclusive case V-5 exists to kill.", statusWith, statusWithout)
 	}
 	if strings.Contains(ctWith, "json") {
 		t.Log("V-5 OBSERVATION: the /wiki path's response is JSON, not an HTML echo, so this is a real routing answer rather than the earlier inconclusive 404.")
