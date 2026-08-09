@@ -1,7 +1,8 @@
 # `atl` — Unified CLI für Atlassian Cloud (Jira, Confluence, Bitbucket)
 
 **Datum:** 2026-08-09
-**Status:** Design / Spec, Runde 6 (nach fünf adversarischen Review-Runden)
+**Status:** Design / Spec, Runde 9 — freigegeben nach acht adversarischen Review-Runden
+(Runde 8: keine Critical-, keine Major-Findings)
 **Sprache:** Code und Kommentare Englisch; dieses Dokument Deutsch
 
 ---
@@ -726,12 +727,12 @@ Die Erkennung wird **in dieser Reihenfolge** geprüft; die erste passende Regel 
 | # | Adapter | Erkennung am Umschlag | Nächste Seite | Items aus |
 |---|---|---|---|---|
 | 0 | Jira-Bare-Array | Antwortkörper ist ein **JSON-Array** statt eines Objekts | `startAt += Seitengröße` als Query-Parameter. Seitengröße = `maxResults` aus dem Request, ersatzweise `len(items)` der ersten Seite. Ende bei einer Seite mit **0 Elementen** oder mit **weniger** Elementen als die Seitengröße | der Array selbst |
-| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true` bzw. — wenn `isLast` fehlt — bei `startAt + len(items) >= total` | **das einzige Array-Feld** im Umschlag (siehe unten) |
+| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true`, sonst bei einer **unvollen oder leeren Seite** (`len(items) < maxResults`). `total` dient **nur** als Sicherheitsschranke, nie als alleiniges Abbruchkriterium — Begründung unten | das Items-Feld nach der **Vier-Stufen-Regel** unten |
 | 2 | Jira-Cursor | `issues` vorhanden **und** (`nextPageToken` **oder** `isLast`) | bei **POST** `/search/jql` Cursor in den **Body**, Methode und URL bleiben gleich; bei **GET** als Query-Parameter `nextPageToken` | `issues` |
 | 3 | Confluence | `results` vorhanden | `Link`-Header `rel="next"`, sonst `_links.next`: wurzelabsoluter Verweis, **per Konkatenation** `base + ref` — ausdrücklich **nicht** `url.URL.ResolveReference`, das unter `…/ex/confluence/{cloudId}` das Präfix verschlucken würde (§2.2) | `results` |
 | 4 | Bitbucket | `values` vorhanden **und** eines von `page`, `pagelen`, `size` | `next` (absolute URL) direkt, Host gegen Allowlist | `values` |
 
-**Das Items-Feld des Offset-Adapters wird in drei Stufen bestimmt.** Eine reine Aufzählung
+**Das Items-Feld des Offset-Adapters wird in vier Stufen bestimmt.** Eine reine Aufzählung
 wäre falsch (jeder neue Endpoint kann einen neuen Namen einführen), reine Discovery
 ebenfalls (mehrere Umschläge tragen belegt zwei Array-Felder):
 
@@ -756,6 +757,27 @@ Belegte Fälle, an denen sich die Stufen entscheiden (alle aus der Jira-Swagger-
 | `PageOfCreateMetaIssueTypes` | `createMetaIssueType`, **`issueTypes`** | Stufe 3 → `issueTypes` |
 | `PageOfCreateMetaIssueTypeWithField` | `fields`, **`results`** | Stufe 3 → `results` |
 | `ExpandPrioritySchemePage` | keine | Stufe 4 → Exit 1 |
+
+**Warum `total` nicht terminieren darf.** Die Jira-Swagger beschreibt `total` in drei
+verschiedenen Bedeutungen — geprüft am 2026-08-09 gegen
+`swagger-v3.v3.json`:
+
+| Schema | `total.description` |
+|---|---|
+| `PageOfWorklogs`, `PageOfChangelogs` | „The number of results **on the page**." |
+| `PageOfComments`, `PageBeanProject` | „The number of items returned." |
+| `PageOfCreateMetaIssueTypes` | „The total number of items **in all pages**." |
+
+Nähme man `total` als Gesamtzahl, bräche `/rest/api/3/issue/{id}/worklog --paginate` nach
+Seite 1 ab, falls die erste Lesart zutrifft — genau die stille Kürzung, die §5 an anderer
+Stelle ausschließt. Die Terminierung an der **unvollen Seite** ist gegen alle drei Lesarten
+robust und braucht die Frage gar nicht zu beantworten. `total` wird nur noch als obere
+Schranke gegen Endlosläufe mitgeführt: Liefert der Server mehr Elemente, als `total`
+verspricht, ist das eine Warnung auf stderr, kein Abbruch.
+
+*Nebenwirkung, bewusst in Kauf genommen:* Ist die letzte Seite zufällig exakt voll, kostet
+das einen zusätzlichen Request, der eine leere Seite liefert. Ein Request gegen die
+Gewissheit, nichts zu verschlucken — das ist der richtige Tausch.
 
 **Warum die Reihenfolge nötig ist:** `PageBeanProject` trägt `isLast` **und** `values`
 (§2.3) — es erfüllt damit sowohl die Offset- als auch, bei naiver Prüfung, die
@@ -803,7 +825,8 @@ Die Allowlist-Prüfung erfolgt **nach** der Auflösung, auf der fertigen absolut
 
 | Situation | Verhalten |
 |---|---|
-| Leere Seite **ohne** Folge-Cursor | Sauberes Ende, **Exit 0** |
+| **Adapter 2–4:** leere Seite **ohne** Folge-Cursor | Sauberes Ende, **Exit 0** |
+| **Adapter 0 und 1:** leere Seite, gleich ob `total` schon erreicht ist | Sauberes Ende, **Exit 0**, vor jeder `total`- oder Loop-Guard-Prüfung. Ein zu hohes `total` — der Server zählt Elemente, die die Berechtigungsfilterung danach entfernt — darf nicht dazu führen, dass ein vollständiges Ergebnis als gekürzt gemeldet wird |
 | Leere Seite **mit** bereits gesehenem Folge-Cursor | Loop-Guard |
 | Cursor identisch zu einem bereits gesehenen | Loop-Guard (dokumentierter Jira-Bug) |
 | Seitenlimit erreicht **und es existiert noch eine Folgeseite**, Limit **explizit** gesetzt | Ende mit **Exit 0** plus stderr-Hinweis, dass gekürzt wurde — der Nutzer hat es so gewollt |
@@ -982,7 +1005,10 @@ Regeln:
 | 66 | `TestPaginate_OffsetItemField_Discovered` | `worklogs`, `histories`, `dashboards`, `comments`, `values` — je ein Golden File; das Array-Feld wird bestimmt, nicht aus einer Liste geraten |
 | 67 | `TestPaginate_OffsetItemField_TieBreak` | `WorkflowSearchResponse` (`statuses`+`values`) → `values`; `PageOfCreateMetaIssueTypes` → `issueTypes`; `PageOfCreateMetaIssueTypeWithField` → `results`. **Keiner davon darf abbrechen** |
 | 67b | `TestPaginate_OffsetNoOrUnknownArrayField_FailsWithCandidates` | `ExpandPrioritySchemePage` (kein Array) und ein Umschlag mit zwei unbekannten Array-Namen → Exit 1, Meldung nennt die Kandidaten |
-| 68 | `TestPaginate_OffsetWithoutNextPage_ContinuesUntilTotal` | `PageOfComments` mit 250 Treffern liefert alle 250, nicht 50 |
+| 68 | `TestPaginate_OffsetWithoutNextPage_ContinuesUntilShortPage` | `PageOfComments` mit 250 Treffern liefert alle 250, nicht 50 |
+| 68b | `TestPaginate_OffsetTotalIsPerPage_StillHarvestsAll` | `total` = Seitenlänge (Worklog-Lesart) → der Lauf endet trotzdem erst an der unvollen Seite |
+| 68c | `TestPaginate_OffsetEmptyPageBeforeTotalReached_ExitIs0` | `total: 250`, aber leere Seite bei `startAt: 100` → Exit 0 ohne Kürzungshinweis |
+| 68d | `TestPaginate_OffsetExceedsTotal_WarnsButContinues` | Mehr Elemente als `total` → stderr-Warnung, kein Abbruch |
 | 69 | `TestPaginate_BareArray_UsesStartAtUntilShortPage` | Nacktes Array + `startAt`; Ende bei unvoller Seite |
 | 69b | `TestPaginate_BareArray_EmptyFirstPage_ExitIs0` | Leeres Suchergebnis ohne `maxResults` im Request → Exit 0, **kein** Loop-Guard |
 | 70 | `TestPaginate_OffsetStartAtNotAdvancing_LoopGuard` | `maxResults: 0` in der Antwort → Loop-Guard statt 100 identischer Requests |
@@ -1042,6 +1068,7 @@ CI-Assertions verifiziert, nicht über Tests.
 | V-5 | Bleibt unter `/ex/confluence/{cloudId}` das `/wiki`-Präfix erforderlich? Der frühere „Beleg" war eine 404-Antwort des Gateways, die nur den Anfragepfad zurückspiegelt und nichts beweist. | **blockierend für §5** | Ein authentifizierter Aufruf mit echter cloudId |
 | V-6 | Unterstützt Atlassian 3LO inzwischen PKCE? Quelle stammt von 05/2024. Falls ja, entfällt die Bring-Your-Own-App-Pflicht für den interaktiven Flow. | nicht blockierend | Vor dem OAuth-Task einmal prüfen |
 | V-7 | Liefert `/rest/api/3/search/jql` ohne `fields`-Angabe nur IDs? | nicht blockierend | Beim ersten authentifizierten Suchaufruf |
+| V-9 | Bedeutung von `total` bei `PageOfWorklogs`/`PageOfChangelogs` — Seiten- oder Gesamtzahl? Die Swagger widerspricht sich (§5). **Nicht blockierend**, weil die Terminierung bewusst nicht mehr von `total` abhängt; die Antwort verbessert nur die Warnung aus §5 | nicht blockierend | Beim ersten authentifizierten Worklog-Aufruf |
 | V-8 | Verhalten von `{site}/_edge/tenant_info` jenseits des einen verifizierten Hosts: Custom Domain, Site mit erzwungenem SSO, Site mit IP-Allowlist. Belegt ist bisher nur `ecosystem.atlassian.net` → 200; Nachbarhosts liefern 404 bzw. 302 auf `id.atlassian.com`. | **blockierend für §4.2** | Vor dem Login-Task, gegen eine echte Custom-Domain-Site |
 
 Blockierende Punkte blockieren ihre jeweilige Task, nicht die Planung.
