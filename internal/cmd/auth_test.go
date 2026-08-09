@@ -248,6 +248,81 @@ func TestLoginRollsBackTheStoredTokenWhenTheConfigWriteFails(t *testing.T) {
 	}
 }
 
+// TestFailedReLoginRestoresThePreviousCredential is review round 2's N-1.
+// On a re-login — `--renew`, or any second login to an existing context —
+// the Set overwrote a working credential, so an unconditional rollback
+// deleted it. A lock timeout caused by a concurrent atl would then have
+// turned into a silent logout of a context that is still in the config:
+// strictly worse than not having attempted the login at all.
+func TestFailedReLoginRestoresThePreviousCredential(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	stubProbe(t, product.KindClassicToken, nil)
+
+	first := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, first, "old-token\n",
+		"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com", "--token-stdin"); err != nil {
+		t.Fatal(err)
+	}
+	// A cached access token from the working session, which the rollback
+	// has to put back too — the login deletes it on the way in.
+	if err := fake.Set(store.Key("bb", "bitbucket", store.KindAccess), "cached-access"); err != nil {
+		t.Fatal(err)
+	}
+
+	prevSave := saveConfigFile
+	saveConfigFile = func(*config.File, string) error { return errors.New("another atl holds the lock") }
+	t.Cleanup(func() { saveConfigFile = prevSave })
+
+	second := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, second, "new-token\n", "login", "--context", "bb", "--renew", "--token-stdin"); err == nil {
+		t.Fatal("the failed save must be reported")
+	}
+
+	got, err := fake.Get(store.Key("bb", "bitbucket", store.KindRefresh))
+	if err != nil {
+		t.Fatalf("the previous credential was destroyed by a failed re-login: %v", err)
+	}
+	if got != "old-token" {
+		t.Fatalf("credential = %q, want the previous working token restored", got)
+	}
+	if got, err := fake.Get(store.Key("bb", "bitbucket", store.KindAccess)); err != nil || got != "cached-access" {
+		t.Fatalf("cached access token = %q, %v; want the state the login found", got, err)
+	}
+}
+
+// TestLoginSetFailureMidLoopRestoresWhatWasThere covers the other rollback
+// trigger, which had no test of its own: the store refusing a write
+// partway through a multi-product login.
+func TestLoginSetFailureMidLoopRestoresWhatWasThere(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	inner := store.NewFake()
+	if err := inner.Set(store.Key("acme", "jira", store.KindRefresh), "old-jira"); err != nil {
+		t.Fatal(err)
+	}
+	failing := &failingStore{Store: inner, failOn: store.Key("acme", "confluence", store.KindRefresh)}
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return failing, nil }
+	t.Cleanup(func() { openStore = prev })
+	stubCloudID(t, "cid-1")
+	stubProbe(t, product.KindClassicToken, nil)
+
+	root := testRoot(t, NewLoginCommand())
+	_, _, err := runCommand(t, root, "new-token\n",
+		"login", "--context", "acme", "--site", "acme.atlassian.net", "--email", "me@example.com",
+		"--product", "jira", "--product", "confluence", "--token-stdin")
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1: %v", exitcode.From(err), err)
+	}
+	if got, err := inner.Get(store.Key("acme", "jira", store.KindRefresh)); err != nil || got != "old-jira" {
+		t.Fatalf("jira credential = %q, %v; a half-finished login must restore what it overwrote", got, err)
+	}
+}
+
 // TestLoginBitbucketOnlyContextIsNeverProbed is spec §4.3/§7 #39: with no
 // site host there is nothing to classify and no tenant to look up, so a
 // Bitbucket-only login must work with no network at all.
@@ -678,12 +753,13 @@ func TestAuthStatusReportsOrphans(t *testing.T) {
 }
 
 // TestAuthStatusWorksWithoutAStore is §4.4b: status must still produce its
-// report on a machine with no usable keyring rather than refuse to run.
-// The exit code is 1 because nothing is logged in (review round 1, C-2),
-// but that is a verdict, not a refusal — the JSON is on stdout either way,
-// and the unreadable store is named on stderr.
+// report on a machine with no usable keyring rather than refuse to run —
+// and it must say that it could not *look*, not that nobody is logged in
+// (review round 2, N-3). Reporting a degraded store as "run atl login" is
+// the same false logout the recorded `store` field exists to prevent, just
+// moved from the flag to the verdict.
 func TestAuthStatusWorksWithoutAStore(t *testing.T) {
-	writeConfig(t, "")
+	writeConfig(t, twoContexts)
 	t.Setenv("ATL_CONTEXT", "")
 	prev := openStore
 	openStore = func(store.Selection) (store.Store, error) { return nil, store.ErrUnavailable }
@@ -694,11 +770,44 @@ func TestAuthStatusWorksWithoutAStore(t *testing.T) {
 	if exitcode.From(err) != exitcode.Error {
 		t.Fatalf("exit %d, want 1: %v", exitcode.From(err), err)
 	}
-	if !strings.Contains(errOut, "cannot read the") {
-		t.Fatalf("status must say what is missing: %q", errOut)
+	if !strings.Contains(err.Error(), "could not read") {
+		t.Fatalf("the verdict must distinguish an unreadable store from an absent credential: %v", err)
 	}
-	if !strings.Contains(out, `"contexts":[]`) {
-		t.Fatalf("status = %q", out)
+	if strings.Contains(err.Error(), "run atl login") {
+		t.Fatalf("an unreadable store must not be reported as being logged out: %v", err)
+	}
+	if !strings.Contains(errOut, "cannot read the") {
+		t.Fatalf("status must name the store it could not open: %q", errOut)
+	}
+	if !strings.Contains(out, `"name":"acme"`) {
+		t.Fatalf("the report must still be written: %q", out)
+	}
+}
+
+// TestAuthStatusScansOnlyTheStoresTheConfigNames: status reports on
+// configured contexts, so opening a store no context refers to would only
+// produce a warning about a keyring nobody asked for.
+func TestAuthStatusScansOnlyTheStoresTheConfigNames(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	opened := 0
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) {
+		opened++
+		return nil, store.ErrUnavailable
+	}
+	t.Cleanup(func() { openStore = prev })
+
+	root := testRoot(t, newAuthStatusCommand())
+	_, errOut, err := runCommand(t, root, "", "status")
+	if opened != 0 {
+		t.Fatalf("status opened %d stores on an empty config, want none", opened)
+	}
+	if errOut != "" {
+		t.Fatalf("status must not warn about a store no context refers to: %q", errOut)
+	}
+	if !strings.Contains(err.Error(), "run atl login") {
+		t.Fatalf("with no contexts and nothing unreadable, the verdict is a plain logged-out: %v", err)
 	}
 }
 

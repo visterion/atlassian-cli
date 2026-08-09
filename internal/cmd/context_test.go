@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ufelmann/atlassian-cli/internal/auth/store"
+	"github.com/ufelmann/atlassian-cli/internal/config"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
 )
 
@@ -181,6 +182,150 @@ func TestLogoutDeletesAllThreeEntriesWithoutEnumeration(t *testing.T) {
 			if _, err := inner.Get(store.Key("acme", p, k)); err == nil {
 				t.Errorf("%s/%s survived the logout", p, k)
 			}
+		}
+	}
+}
+
+// TestContextRenameSaveFailureLeavesTheOldNameReachable is review round
+// 2's N-2. Moving the whole re-key under the lock put the stale delete
+// *before* the config write, so a failed save left the store holding only
+// the new keys while the config still named the old context — unreachable
+// credentials orphaned under a name no config knows. The delete is now the
+// commit step, and the copies are undone when the save fails.
+func TestContextRenameSaveFailureLeavesTheOldNameReachable(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	fake := useFakeStore(t)
+	seed(t, fake, "acme", "jira")
+	seed(t, fake, "acme", "confluence")
+
+	prevSave := saveConfigFile
+	saveConfigFile = func(*config.File, string) error { return errors.New("disk full") }
+	t.Cleanup(func() { saveConfigFile = prevSave })
+
+	root := testRoot(t, NewContextCommand())
+	if _, _, err := runCommand(t, root, "", "context", "rename", "acme", "prod"); err == nil {
+		t.Fatal("a failed save must be reported")
+	}
+
+	if left, _ := fake.List("atl:acme:"); len(left) != 6 {
+		t.Fatalf("the context named by the config lost its credentials: %v", left)
+	}
+	for _, k := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
+		if got, err := fake.Get(store.Key("acme", "jira", k)); err != nil || got != string(k)+"-value" {
+			t.Fatalf("acme/jira/%s = %q, %v", k, got, err)
+		}
+	}
+	if left, _ := fake.List("atl:prod:"); len(left) != 0 {
+		t.Fatalf("a failed save left copies under the new name: %v", left)
+	}
+	if _, ok := loadWrittenConfig(t).Contexts["acme"]; !ok {
+		t.Fatal("the config must still name the old context")
+	}
+}
+
+// TestDeleteOrphansNamesWhereItLooked: --orphans stays silent about a
+// store it cannot open, because looking in a store nothing refers to and
+// finding it absent is the normal case. The summary line therefore has to
+// say where the search actually went, or "0 orphans" reads as an all-clear
+// that was never established.
+func TestDeleteOrphansNamesWhereItLooked(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return nil, store.ErrUnavailable }
+	t.Cleanup(func() { openStore = prev })
+
+	root := testRoot(t, NewContextCommand())
+	out, errOut, err := runCommand(t, root, "", "context", "delete", "--orphans")
+	if err != nil {
+		t.Fatalf("an unopenable store must not fail the sweep: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("--orphans must stay quiet about stores it cannot open: %q", errOut)
+	}
+	if !strings.Contains(out, "unavailable") {
+		t.Fatalf("the summary must say the store could not be read: %q", out)
+	}
+
+	// And with a working store, it names what it swept.
+	useFakeStore(t)
+	root = testRoot(t, NewContextCommand())
+	out, _, err = runCommand(t, root, "", "context", "delete", "--orphans")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "scanned keyring") {
+		t.Fatalf("the summary must name where it looked: %q", out)
+	}
+}
+
+// twoContextsFileStore is twoContexts with both contexts living in the
+// file store, so the store the flags and environment select is one that no
+// context refers to — the only shape in which the difference between
+// sweeping the referenced stores and sweeping all of them is observable.
+const twoContextsFileStore = `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    email: me@example.com
+    store: file
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+  other:
+    site: other.atlassian.net
+    email: me@example.com
+    store: file
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+`
+
+// useStoresByMode gives each store mode its own backing fake, so a test
+// can tell which store a command actually opened.
+func useStoresByMode(t *testing.T, byMode map[string]store.Store) {
+	t.Helper()
+	prev := openStore
+	openStore = func(sel store.Selection) (store.Store, error) {
+		if st, ok := byMode[sel.Mode]; ok {
+			return st, nil
+		}
+		return nil, store.ErrUnavailable
+	}
+	t.Cleanup(func() { openStore = prev })
+}
+
+// TestDeleteOrphansSweepsStoresNoContextPointsAt is the point of the
+// broader scan set: an orphan lives by definition in a store nothing
+// refers to, so a sweep restricted to the stores the config names could
+// never find the interesting case.
+func TestDeleteOrphansSweepsStoresNoContextPointsAt(t *testing.T) {
+	writeConfig(t, twoContextsFileStore)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	keyringFake, fileFake := store.NewFake(), store.NewFake()
+	seed(t, fileFake, "acme", "jira")
+	seed(t, keyringFake, "ghost", "jira")
+	useStoresByMode(t, map[string]store.Store{"": keyringFake, "keyring": keyringFake, "file": fileFake})
+
+	root := testRoot(t, NewContextCommand())
+	out, _, err := runCommand(t, root, "", "context", "delete", "--orphans")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := keyringFake.List("atl:ghost:"); len(left) != 0 {
+		t.Fatalf("the orphan in the unreferenced store survived: %v", left)
+	}
+	if left, _ := fileFake.List("atl:acme:"); len(left) != 3 {
+		t.Fatalf("live entries were removed: %v", left)
+	}
+	for _, want := range []string{"file", "keyring"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the summary must name the %s store it swept: %q", want, out)
 		}
 	}
 }

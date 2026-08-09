@@ -294,17 +294,21 @@ func runDeleteOrphans(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	// Contexts may live in different stores (spec §4.2's per-context
-	// `store`), so the sweep covers every store the config points at.
-	stores := openAllStores(cmd, cfg, cmd.ErrOrStderr())
-	keys := orphanKeys(stores, cfg)
-	for _, st := range stores {
+	// The sweep covers every store the config names *plus* the one the
+	// flags and environment select, because an orphan lives by definition
+	// in a store no context points at. Failures are not warned about here
+	// — looking in a store nothing refers to and finding it absent is the
+	// normal case — but the summary line names where the search actually
+	// went, so "0 orphans" is never mistaken for an all-clear.
+	scan := scanStores(cmd, allStoreModes(cfg), nil)
+	keys := orphanKeys(scan.Stores, cfg)
+	for _, st := range scan.Stores {
 		if err := deleteKeys(st, keys); err != nil {
 			return exitcode.NewError(err)
 		}
 	}
 	out := cmd.OutOrStdout()
-	fmt.Fprintf(out, "Deleted %d orphaned credential entries.\n", len(keys))
+	fmt.Fprintf(out, "Deleted %d orphaned credential entries (%s).\n", len(keys), scan.Summary())
 	for _, k := range keys {
 		fmt.Fprintf(out, "    %s\n", k)
 	}
@@ -336,25 +340,24 @@ func runContextRename(cmd *cobra.Command, oldName, newName string) error {
 	}
 
 	copied := 0
-	err := withConfig(func(cfg *config.File, _ string) error {
+	err := withConfigCommit(func(cfg *config.File, _ string) (configCommit, error) {
 		cc := cfg.Contexts[oldName]
 		if cc == nil {
-			return exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", oldName))
+			return configCommit{}, exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", oldName))
 		}
 		if _, exists := cfg.Contexts[newName]; exists {
-			return exitcode.NewError(fmt.Errorf("context %q already exists", newName))
+			return configCommit{}, exitcode.NewError(fmt.Errorf("context %q already exists", newName))
 		}
 		// The store is opened inside the lock because which store to open
 		// is itself read from the context (spec §4.2's `store` field).
 		st, err := openStoreForContext(cmd, cc)
 		if err != nil {
-			return err
+			return configCommit{}, err
 		}
 
-		// Copy, verify, then delete the originals — the whole re-key under
-		// the §4.6 lock (§4.4b). If a copy or a verification fails
-		// halfway, the already-copied entries are removed again so the old
-		// name stays the single complete truth.
+		// Copy and verify under the §4.6 lock (§4.4b). If a copy or a
+		// verification fails halfway, the already-copied entries are
+		// removed again so the old name stays the single complete truth.
 		var written, stale []string
 		for _, oldKey := range contextKeys(st, oldName, cc) {
 			value, err := st.Get(oldKey)
@@ -363,24 +366,21 @@ func runContextRename(cmd *cobra.Command, oldName, newName string) error {
 			}
 			if err != nil {
 				rollbackCopies(st, written)
-				return exitcode.NewError(fmt.Errorf("reading %s: %w", oldKey, err))
+				return configCommit{}, exitcode.NewError(fmt.Errorf("reading %s: %w", oldKey, err))
 			}
 			newKey := strings.Replace(oldKey, contextPrefix(oldName), contextPrefix(newName), 1)
 			if err := st.Set(newKey, value); err != nil {
 				rollbackCopies(st, written)
-				return exitcode.NewError(fmt.Errorf("writing %s: %w", newKey, err))
+				return configCommit{}, exitcode.NewError(fmt.Errorf("writing %s: %w", newKey, err))
 			}
 			// Verify: a store that accepted the write but did not keep it
 			// would otherwise turn the delete below into data loss.
 			if got, err := st.Get(newKey); err != nil || got != value {
 				rollbackCopies(st, append(written, newKey))
-				return exitcode.NewError(fmt.Errorf("verifying %s after copying it: the store did not return what was written", newKey))
+				return configCommit{}, exitcode.NewError(fmt.Errorf("verifying %s after copying it: the store did not return what was written", newKey))
 			}
 			written = append(written, newKey)
 			stale = append(stale, oldKey)
-		}
-		if err := deleteKeys(st, stale); err != nil {
-			return exitcode.NewError(err)
 		}
 		copied = len(written)
 
@@ -389,7 +389,25 @@ func runContextRename(cmd *cobra.Command, oldName, newName string) error {
 		if cfg.CurrentContext == oldName {
 			cfg.CurrentContext = newName
 		}
-		return nil
+
+		// Deleting the originals is the commit step: it runs after the
+		// config naming the new context is on disk, still under the lock.
+		// The copies are verified by then, so a failure here leaves
+		// reachable credentials plus recoverable leftovers that
+		// `atl auth status` reports as orphans — whereas deleting before
+		// the save could strand the whole context (N-2).
+		return configCommit{
+			Commit: func() error {
+				if err := deleteKeys(st, stale); err != nil {
+					return exitcode.NewError(fmt.Errorf("%w\nThe rename itself succeeded; the leftovers under %q show up in `atl auth status` and can be removed with `atl context delete --orphans`", err, oldName))
+				}
+				return nil
+			},
+			// A failed save leaves the config naming the old context, so
+			// the copies made under the new name are pure litter: remove
+			// them and the store is exactly as the rename found it.
+			Rollback: func() { rollbackCopies(st, written) },
+		}, nil
 	})
 	if err != nil {
 		return err

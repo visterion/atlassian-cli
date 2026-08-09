@@ -58,6 +58,32 @@ func loadConfig() (*config.File, string, error) {
 // exit 4 with `atl login` must not start a browser flow because another
 // atl happened to hold the lock for a moment.
 func withConfig(fn func(cfg *config.File, path string) error) error {
+	return withConfigCommit(func(cfg *config.File, path string) (configCommit, error) {
+		return configCommit{}, fn(cfg, path)
+	})
+}
+
+// configCommit carries the two halves of an operation whose side effects
+// must be ordered around the config write: Commit runs once the new config
+// is on disk, Rollback runs if writing it failed. Both run inside the
+// §4.6 lock. Either may be nil.
+type configCommit struct {
+	Commit   func() error
+	Rollback func()
+}
+
+// withConfigCommit is withConfig for the operation that has work which must
+// happen *after* the config is on disk but still under the same lock:
+// `atl context rename` deletes the credentials under the old name only once
+// the config naming the new one has been saved.
+//
+// Doing it inside fn instead — as an earlier revision did — meant a failed
+// save left the store holding only the new keys while the config still said
+// the old name, so the context was unreachable and its credentials orphaned
+// under a name no config knew about (review round 2, N-2). The pre-lock
+// version could not produce that state; moving the delete under the lock
+// without also moving it after the save did.
+func withConfigCommit(fn func(cfg *config.File, path string) (configCommit, error)) error {
 	path, err := config.Path()
 	if err != nil {
 		return exitcode.NewError(fmt.Errorf("locating the config file: %w", err))
@@ -72,11 +98,19 @@ func withConfig(fn func(cfg *config.File, path string) error) error {
 	if err != nil {
 		return exitcode.NewError(err)
 	}
-	if err := fn(cfg, path); err != nil {
+	hooks, err := fn(cfg, path)
+	if err != nil {
 		return err
 	}
 	if err := saveConfigFile(cfg, path); err != nil {
+		if hooks.Rollback != nil {
+			hooks.Rollback()
+		}
 		return exitcode.NewError(fmt.Errorf("writing %s: %w", path, err))
+	}
+	if hooks.Commit != nil {
+		// Still inside the lock: unlock is deferred above.
+		return hooks.Commit()
 	}
 	return nil
 }

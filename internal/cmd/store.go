@@ -171,36 +171,53 @@ func contextStoreMode(cc *config.Context) string {
 	return cc.Store
 }
 
-// openAllStores opens every distinct store the config points at, plus the
-// one the flags and environment select on their own. Contexts may live in
-// different stores now that the choice is recorded per context (§4.2), so
-// a command that reasons about *all* credentials — auth status, and
-// `context delete --orphans` — has to look in each of them rather than
-// assume one.
-//
-// A store that cannot be opened is reported on warn and skipped, never
-// fatal: on a machine with no keyring, "I could not look here" is a
-// different and more useful answer than a failed command.
-func openAllStores(cmd *cobra.Command, cfg *config.File, warn io.Writer) []store.Store {
+// storeScan is the result of opening a set of credential stores: the ones
+// that opened, and the labels of those that did and did not. Callers need
+// the failure list, not just the successes: "found nothing" and "could not
+// look" are different answers, and reporting the second as the first is
+// how a degraded keyring turns into a false "you are not logged in"
+// (review round 2, N-3).
+type storeScan struct {
+	Stores      []store.Store
+	Scanned     []string
+	Unavailable []string
+}
+
+// configuredStoreModes lists the store modes the config itself names, one
+// per context. It is what `atl auth status` scans: status reports on
+// configured contexts, so opening a store no context refers to would only
+// produce a warning about a keyring nobody asked for.
+func configuredStoreModes(cfg *config.File) []string {
 	var modes []string
 	for _, name := range sortedContextNames(cfg) {
 		modes = append(modes, cfg.Contexts[name].Store)
 	}
-	if len(modes) == 0 {
-		// Nothing configured: still look in the store the flags and
-		// environment select, so orphans left by a hand-deleted config are
-		// found. Adding this unconditionally would instead make every
-		// status run on a file-store-only config also poke the OS keyring
-		// and warn about its absence.
-		modes = []string{""}
-	}
+	return modes
+}
 
+// allStoreModes adds the mode the flags and environment select on their
+// own. It is what `atl context delete --orphans` sweeps: an orphan lives
+// by definition in a store no context points at, so a sweep restricted to
+// the referenced stores could never find the interesting case.
+func allStoreModes(cfg *config.File) []string {
+	return append(configuredStoreModes(cfg), "")
+}
+
+// scanStores opens each distinct store named by modes. warn may be nil, in
+// which case failures are recorded in the result but not reported —
+// `--orphans` stays quiet about a store it cannot open, because its whole
+// job is looking in places nothing refers to, and names what it swept in
+// its summary line instead.
+func scanStores(cmd *cobra.Command, modes []string, warn io.Writer) storeScan {
+	var scan storeScan
 	seen := map[string]bool{}
-	var out []store.Store
 	for _, mode := range modes {
 		sel, err := storeSelection(cmd, mode)
 		if err != nil {
-			fmt.Fprintf(warn, "atl: cannot work out which credential store to read: %v\n", err)
+			if warn != nil {
+				fmt.Fprintf(warn, "atl: cannot work out which credential store to read: %v\n", err)
+			}
+			scan.Unavailable = appendUnique(scan.Unavailable, storeLabel(mode))
 			continue
 		}
 		key := sel.Mode + "\x00" + sel.Path
@@ -210,12 +227,40 @@ func openAllStores(cmd *cobra.Command, cfg *config.File, warn io.Writer) []store
 		seen[key] = true
 		st, err := openStore(sel)
 		if err != nil {
-			fmt.Fprintf(warn, "atl: cannot read the %s credential store, so stored-credential and orphan information from it is missing: %v\n", storeLabel(sel.Mode), err)
+			if warn != nil {
+				fmt.Fprintf(warn, "atl: cannot read the %s credential store, so stored-credential and orphan information from it is missing: %v\n", storeLabel(sel.Mode), err)
+			}
+			scan.Unavailable = appendUnique(scan.Unavailable, storeLabel(sel.Mode))
 			continue
 		}
-		out = append(out, st)
+		scan.Stores = append(scan.Stores, st)
+		scan.Scanned = appendUnique(scan.Scanned, storeLabel(sel.Mode))
 	}
-	return out
+	return scan
+}
+
+// Summary names where the command actually looked, so that a "0 orphans"
+// line is never mistaken for an all-clear when a store could not be opened.
+func (s storeScan) Summary() string {
+	parts := []string{}
+	if len(s.Scanned) > 0 {
+		parts = append(parts, "scanned "+strings.Join(s.Scanned, ", "))
+	} else {
+		parts = append(parts, "scanned nothing")
+	}
+	if len(s.Unavailable) > 0 {
+		parts = append(parts, strings.Join(s.Unavailable, ", ")+" unavailable")
+	}
+	return strings.Join(parts, "; ")
+}
+
+func appendUnique(list []string, v string) []string {
+	for _, e := range list {
+		if e == v {
+			return list
+		}
+	}
+	return append(list, v)
 }
 
 func storeLabel(mode string) string {

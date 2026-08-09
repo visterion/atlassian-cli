@@ -197,20 +197,19 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 		bases[p] = base
 	}
 
-	var written []string
+	var undo storeUndo
 	for _, p := range products {
-		key := store.Key(name, string(p), store.KindRefresh)
-		if err := st.Set(key, token); err != nil {
-			// Undo the credentials already written, for the same reason
-			// the config-write failure below is undone.
-			rollbackCopies(st, written)
+		if err := undo.set(st, store.Key(name, string(p), store.KindRefresh), token); err != nil {
+			// Put back whatever was there before, for the same reason the
+			// config-write failure below is undone.
+			undo.rollback(st)
 			return exitcode.NewError(fmt.Errorf("storing the %s credential: %w", p, err))
 		}
-		written = append(written, key)
 		// A fresh credential invalidates any cached access token for the
 		// same product; leaving it would keep signing requests with the
-		// previous login's token until it expired.
-		_ = st.Delete(store.Key(name, string(p), store.KindAccess))
+		// previous login's token until it expired. Recorded too, so a
+		// rollback restores the state the login found.
+		undo.delete(st, store.Key(name, string(p), store.KindAccess))
 	}
 
 	err = withConfig(func(cfg *config.File, _ string) error {
@@ -255,8 +254,13 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 		// A lock timeout or a failed save must not leave the token sitting
 		// in the store under a context that does not exist: that is a
 		// failed login that silently creates an orphan credential (review
-		// round 1, I-1).
-		rollbackCopies(st, written)
+		// round 1, I-1). It must equally not *delete* what was there
+		// before: on a re-login — `--renew`, or any second login to an
+		// existing context — Set overwrote a working credential, and an
+		// unconditional delete would turn a lock collision with a
+		// concurrent atl into a silent logout of a context that is still
+		// in the config (review round 2, N-1).
+		undo.rollback(st)
 		return err
 	}
 
@@ -273,6 +277,58 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 		fmt.Fprintln(out, "No token validity recorded, so atl will not warn before this token expires.")
 	}
 	return nil
+}
+
+// storeUndo records what a sequence of store writes replaced, so a failure
+// can put the store back exactly as it was found. Deleting the keys that
+// were written is not enough: on a re-login the write overwrote a working
+// credential, and deleting it would make a failed login worse than no
+// login at all (review round 2, N-1).
+type storeUndo struct {
+	entries []undoEntry
+}
+
+type undoEntry struct {
+	key      string
+	existed  bool
+	previous string
+}
+
+// record captures the current value of key, once. A key touched twice is
+// recorded at its original value, never at an intermediate one.
+func (u *storeUndo) record(st store.Store, key string) {
+	for _, e := range u.entries {
+		if e.key == key {
+			return
+		}
+	}
+	prev, err := st.Get(key)
+	u.entries = append(u.entries, undoEntry{key: key, existed: err == nil, previous: prev})
+}
+
+func (u *storeUndo) set(st store.Store, key, value string) error {
+	u.record(st, key)
+	return st.Set(key, value)
+}
+
+func (u *storeUndo) delete(st store.Store, key string) {
+	u.record(st, key)
+	_ = st.Delete(key)
+}
+
+// rollback restores every recorded key to the value it had before,
+// deleting only those that did not exist. Errors are discarded: this runs
+// on an already-failing path and the caller's own error is the one worth
+// reporting.
+func (u *storeUndo) rollback(st store.Store) {
+	for i := len(u.entries) - 1; i >= 0; i-- {
+		e := u.entries[i]
+		if e.existed {
+			_ = st.Set(e.key, e.previous)
+			continue
+		}
+		_ = st.Delete(e.key)
+	}
 }
 
 // loginContext resolves which context this login writes to and returns the
@@ -655,8 +711,11 @@ func runAuthStatus(cmd *cobra.Command) error {
 	// recorded per context. Neither is a reason for this command to fail:
 	// it is the one a user runs to find out what is going on (spec §4.4b),
 	// so an unreadable store becomes a note on stderr and the columns it
-	// would have filled stay empty.
-	stores := openAllStores(cmd, cfg, cmd.ErrOrStderr())
+	// would have filled stay empty. Only the stores the config actually
+	// names are opened — status reports on configured contexts, and
+	// probing a keyring no context refers to would just warn about its
+	// absence.
+	scan := scanStores(cmd, configuredStoreModes(cfg), cmd.ErrOrStderr())
 
 	status := authStatus{Contexts: []contextStatus{}, Orphans: []string{}}
 	for _, name := range sortedContextNames(cfg) {
@@ -681,7 +740,7 @@ func runAuthStatus(cmd *cobra.Command) error {
 			if pc.LastRotationAt != nil {
 				ps.LastRotationAt = pc.LastRotationAt.Format(time.RFC3339)
 			}
-			if anyStoreHas(stores, store.Key(name, string(p), store.KindRefresh)) {
+			if anyStoreHas(scan.Stores, store.Key(name, string(p), store.KindRefresh)) {
 				ps.Stored = true
 			}
 			cs.Products = append(cs.Products, ps)
@@ -690,7 +749,7 @@ func runAuthStatus(cmd *cobra.Command) error {
 		status.Contexts = append(status.Contexts, cs)
 	}
 
-	status.Orphans = orphanKeys(stores, cfg)
+	status.Orphans = orphanKeys(scan.Stores, cfg)
 	if len(status.Orphans) > 0 {
 		// The orphan notice is a diagnostic, so it goes to stderr in every
 		// output mode (spec §3.3): a script consuming --json still gets
@@ -709,7 +768,7 @@ func runAuthStatus(cmd *cobra.Command) error {
 		if err := render.JSON(out, status, opts); err != nil {
 			return err
 		}
-		return loggedInVerdict(cmd, status)
+		return loggedInVerdict(status, scan)
 	}
 
 	if len(status.Contexts) == 0 {
@@ -752,7 +811,7 @@ func runAuthStatus(cmd *cobra.Command) error {
 			fmt.Fprintf(out, "    %s\n", k)
 		}
 	}
-	return loggedInVerdict(cmd, status)
+	return loggedInVerdict(status, scan)
 }
 
 // loggedInVerdict turns the gathered report into an exit code. gh exits 1
@@ -761,13 +820,24 @@ func runAuthStatus(cmd *cobra.Command) error {
 // rather than "the command ran". §4.4b's exemption is about not *demanding*
 // a login to run at all, which is why the report above is produced either
 // way — the exit code carries the answer, not a refusal.
-func loggedInVerdict(cmd *cobra.Command, status authStatus) error {
+//
+// "Found nothing" and "could not look" are reported as different things
+// (review round 2, N-3). A degraded keyring saying "run atl login" is the
+// same false logout the recorded `store` field exists to prevent, just
+// moved from the flag to the verdict. The exit code set (spec §3.4) has no
+// spare value to separate them — 2 means user cancellation and 4 is
+// reserved for authentication, which this is not — so both are exit 1 and
+// the distinction is carried by the message.
+func loggedInVerdict(status authStatus, scan storeScan) error {
 	for _, cs := range status.Contexts {
 		for _, ps := range cs.Products {
 			if ps.Stored {
 				return nil
 			}
 		}
+	}
+	if len(scan.Unavailable) > 0 {
+		return exitcode.NewError(fmt.Errorf("could not read the %s credential store, so whether you are logged in is unknown; this is not a missing credential", strings.Join(scan.Unavailable, ", ")))
 	}
 	return exitcode.NewError(errors.New("no context has a stored credential: run atl login"))
 }
