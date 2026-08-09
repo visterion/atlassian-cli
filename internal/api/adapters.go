@@ -450,7 +450,13 @@ func (a *confluenceAdapter) join(prev *http.Request, ref string) (string, error)
 		return "", fmt.Errorf("cannot resolve the next page reference %q without a base URL", ref)
 	}
 	if !strings.HasPrefix(ref, "/") {
-		ref = "/" + ref
+		// §5 sanctions absolute and root-absolute references only, because
+		// concatenation is the only join that preserves the gateway prefix.
+		// Anything else — a bare "?cursor=x", a "../pages" — has no
+		// concatenation-based reading: prefixing a slash would invent the
+		// path https://host/?cursor=x and present it as correct. Fail
+		// instead; a wrong URL that looks right is worse than an error.
+		return "", fmt.Errorf("next page reference %q is neither absolute nor root-absolute: refusing to guess what it resolves to", ref)
 	}
 	return base + ref, nil
 }

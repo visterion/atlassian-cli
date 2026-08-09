@@ -185,6 +185,7 @@ func paginateInto(ctx context.Context, opts PaginateOptions, out emitter) error 
 
 		// (6) a short page ends an offset run.
 		if isOffset && offset.shortPage(req, body, items) {
+			warnIfShortPageContradictsEnvelope(opts, body, len(items))
 			return nil
 		}
 
@@ -224,6 +225,34 @@ func paginateInto(ctx context.Context, opts PaginateOptions, out emitter) error 
 
 func loopGuardError(harvested int) error {
 	return exitcode.NewError(fmt.Errorf("pagination is not making progress: the server repeated a page reference (a known Jira nextPageToken bug); stopping — the %d items harvested so far are on stdout", harvested))
+}
+
+// warnIfShortPageContradictsEnvelope reports the one case in which §5's
+// accepted trade-off may actually be costing data: the run stops at a short
+// page while the envelope itself says there is more (isLast: false). §5
+// terminates offset runs at the first short page because total cannot be
+// trusted, and accepts that an endpoint returning a short page for another
+// reason — permission filtering removing elements after they were counted —
+// ends the run early (V-10). That risk was a footnote nobody could observe;
+// this makes it a line on stderr from real runs, which is how it will
+// actually be settled. The exit code stays 0: the trade-off is deliberate,
+// and turning it into a failure would break every legitimate run.
+//
+// Only isLast == false is checked, deliberately. The "isLast is present and
+// harvested < total" case the review also mentioned cannot be reached here:
+// isLast == true ends the run at check (3), before this branch, and the
+// PageOf* family that lacks isLast is exactly the family whose total means
+// the page length — warning there would fire on every multi-page run.
+func warnIfShortPageContradictsEnvelope(opts PaginateOptions, body []byte, got int) {
+	obj, ok := decodeObject(body)
+	if !ok {
+		return
+	}
+	if isLast, present := objBool(obj, "isLast"); !present || isLast {
+		return
+	}
+	size, _ := objInt(obj, "maxResults")
+	opts.Warnf("atl: stopping at a short page (%d of %d items) although the response says isLast: false; if results are missing, the endpoint filtered items after counting them (spec §5, V-10)", got, size)
 }
 
 // warnIfPastTotal reports a harvest larger than the page's total, but only

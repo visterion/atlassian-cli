@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -64,22 +65,27 @@ func resolveTarget(cmd *cobra.Command, p product.Product) (*apiTarget, error) {
 		return nil, exitcode.NewError(fmt.Errorf("ATL_SITE is %q but context %q uses site %q: refusing to guess which one you meant", envSite, name, ctx.Site))
 	}
 
-	kind := credentialKind(ctx, p)
+	client := transport.New(transport.Options{Allowlist: transport.Allowlist{SiteHost: ctx.Site}})
+
+	authenticator, err := authenticatorFor(name, ctx, p)
+	if err != nil {
+		return nil, err
+	}
+
+	kind, err := baseKind(cmd.Context(), client, name, ctx, p, authenticator)
+	if err != nil {
+		return nil, err
+	}
 	base, err := product.BaseURL(p, kind, ctx.Site, ctx.CloudID)
 	if err != nil {
 		return nil, exitcode.NewError(err)
-	}
-
-	authenticator, err := authenticatorFor(name, ctx, p, kind)
-	if err != nil {
-		return nil, err
 	}
 
 	return &apiTarget{
 		ContextName: name,
 		Site:        ctx.Site,
 		BaseURL:     base,
-		Client:      transport.New(transport.Options{Allowlist: transport.Allowlist{SiteHost: ctx.Site}}),
+		Client:      client,
 		Auth:        authenticator,
 		Allowlist:   transport.Allowlist{SiteHost: ctx.Site},
 	}, nil
@@ -97,35 +103,96 @@ func contextName(cmd *cobra.Command, cfg *config.File) string {
 	return cfg.CurrentContext
 }
 
-// credentialKind reads the per-product credential kind. A context may serve
-// Jira over 3LO and Bitbucket over an API token (spec §4.2), so this is
-// never a per-context decision. An unset or generic "api-token" is resolved
-// the way the probe would: against the site if there is one, against the
-// gateway otherwise.
-func credentialKind(ctx *config.Context, p product.Product) product.CredentialKind {
-	raw := ""
+// Credential kinds as they appear in the config file. These name the
+// authentication *mechanism* only; which host the credential is valid
+// against is the separate token_base axis (spec §4.2, config.Product).
+const (
+	kindAPIToken       = "api-token"
+	kindAtlassianOAuth = "atlassian-oauth"
+	kindBitbucketOAuth = "bitbucket-oauth"
+	kindExec           = "exec"
+)
+
+// Values of products.*.token_base.
+const (
+	tokenBaseSite    = "site"
+	tokenBaseGateway = "gateway"
+)
+
+// productConfig returns the per-product section, never nil. A context may
+// serve Jira over 3LO and Bitbucket over an API token (spec §4.2), so every
+// one of these decisions is per product, never per context.
+func productConfig(ctx *config.Context, p product.Product) *config.Product {
 	if ctx.Products != nil {
 		if pc, ok := ctx.Products[string(p)]; ok && pc != nil {
-			raw = pc.CredentialKind
+			return pc
 		}
 	}
-	switch product.CredentialKind(raw) {
-	case product.KindClassicToken, product.KindScopedToken, product.KindAtlassianOAuth, product.KindBitbucketOAuth:
-		return product.CredentialKind(raw)
+	return &config.Product{}
+}
+
+// probeCredentialKind is auth.Probe, indirected so a test can substitute it.
+// It is the fallback when token_base is missing, i.e. when nothing recorded
+// the probe's answer at login time.
+var probeCredentialKind = auth.Probe
+
+// baseKind decides which base URL the credential is valid against and
+// returns the product.CredentialKind that encodes it.
+//
+// This used to be folded into credential_kind and fall back to "a site is
+// configured, so it must be a classic token". That is wrong for the normal
+// scoped-token context, which records a site *and* a cloud id: it resolved
+// to https://{site} and sent every request to a base the token does not
+// authenticate against (review N-1). The axes are now separate — the
+// mechanism is credential_kind, the host is token_base — and when
+// token_base is missing the probe answers the question rather than the
+// presence of a site being read as an answer.
+func baseKind(ctx context.Context, client *http.Client, name string, cc *config.Context, p product.Product, a auth.Authenticator) (product.CredentialKind, error) {
+	pc := productConfig(cc, p)
+	switch pc.CredentialKind {
+	case kindAtlassianOAuth:
+		return product.KindAtlassianOAuth, nil
+	case kindBitbucketOAuth:
+		return product.KindBitbucketOAuth, nil
 	}
-	if p == product.Bitbucket || ctx.Site != "" {
-		return product.KindClassicToken
+
+	// Bitbucket has a single base whatever the token is (product.BaseURL),
+	// so there is nothing to decide and nothing to probe.
+	if p == product.Bitbucket {
+		return product.KindClassicToken, nil
 	}
-	return product.KindScopedToken
+
+	switch pc.TokenBase {
+	case tokenBaseSite:
+		return product.KindClassicToken, nil
+	case tokenBaseGateway:
+		return product.KindScopedToken, nil
+	case "":
+	default:
+		return "", exitcode.NewError(fmt.Errorf("context %q: unknown token_base %q for %s: expected %q or %q", name, pc.TokenBase, p, tokenBaseSite, tokenBaseGateway))
+	}
+
+	// No recorded answer: ask the server rather than guess. atl login
+	// records the result, so this costs one request only on a config that
+	// predates it or was hand-written.
+	kind, err := probeCredentialKind(ctx, client, p, cc.Site, cc.CloudID, a)
+	if err != nil {
+		return "", err
+	}
+	return kind, nil
 }
 
 // authenticatorFor builds the Authorization applier. An environment token
 // binds to the resolved context and its site only (spec §4.2); it is read
 // before the store so CI does not need a keyring.
-func authenticatorFor(name string, ctx *config.Context, p product.Product, kind product.CredentialKind) (auth.Authenticator, error) {
-	switch kind {
-	case product.KindAtlassianOAuth, product.KindBitbucketOAuth:
+func authenticatorFor(name string, ctx *config.Context, p product.Product) (auth.Authenticator, error) {
+	switch kind := productConfig(ctx, p).CredentialKind; kind {
+	case "", kindAPIToken:
+		// The only mechanism this build can apply.
+	case kindAtlassianOAuth, kindBitbucketOAuth, kindExec:
 		return nil, exitcode.NewError(fmt.Errorf("context %q uses %s for %s, which this build cannot apply yet: use an API token for now", name, kind, p))
+	default:
+		return nil, exitcode.NewError(fmt.Errorf("context %q: unknown credential_kind %q for %s: expected %q, %q, %q or %q", name, kind, p, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth, kindExec))
 	}
 
 	token := os.Getenv("ATL_" + strings.ToUpper(string(p)) + "_TOKEN")

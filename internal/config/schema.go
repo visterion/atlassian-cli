@@ -28,7 +28,20 @@ type Context struct {
 }
 
 type Product struct {
-	CredentialKind       string     `yaml:"credential_kind,omitempty"`
+	// CredentialKind names the authentication *mechanism*: api-token,
+	// atlassian-oauth, bitbucket-oauth or exec. It deliberately says nothing
+	// about which host the credential is valid against — that is TokenBase's
+	// job. Folding both into one value is what made a scoped API token
+	// resolve to the site URL (Task 7 review, N-1).
+	CredentialKind string `yaml:"credential_kind,omitempty"`
+	// TokenBase records which base an api-token authenticates against:
+	// "site" (https://{site}) or "gateway"
+	// (https://api.atlassian.com/ex/{product}/{cloudId}). A bare API token
+	// looks identical either way, so this is the probe's answer written down
+	// (§4.3); when it is missing the probe runs again rather than the base
+	// being guessed from whether a site happens to be configured.
+	TokenBase string `yaml:"token_base,omitempty"`
+
 	OAuth                *OAuthSpec `yaml:"oauth,omitempty"`
 	AccessTokenExpiresAt *time.Time `yaml:"access_token_expires_at,omitempty"`
 	TokenExpiresAt       *time.Time `yaml:"token_expires_at,omitempty"`

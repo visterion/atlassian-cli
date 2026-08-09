@@ -207,6 +207,17 @@ func effectiveMethod(explicit string, hasFields, hasBody bool) string {
 	return http.MethodGet
 }
 
+// usesQueryParams reports whether parameters belong in the query string
+// rather than in the body. It is deliberately not the negation of
+// isMutating: the two answer different questions (where do parameters go
+// versus does this call change anything), and only this one mirrors gh.
+func usesQueryParams(method string) bool {
+	return strings.EqualFold(method, http.MethodGet)
+}
+
+// isMutating drives the target-site line on stderr, which must appear for
+// anything that can change data — including methods gh would still send a
+// body with.
 func isMutating(method string) bool {
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -235,8 +246,12 @@ func buildRequest(ctx context.Context, target *apiTarget, method, path string, f
 	switch {
 	case input != nil:
 		body = input
-	case fields.Len() > 0 && !isMutating(method):
-		// gh sends parameters as a query string when the method is GET.
+	case fields.Len() > 0 && usesQueryParams(method):
+		// gh sends parameters as a query string for GET and as a JSON body
+		// for every other method — literally `strings.EqualFold(method,
+		// "GET")` in cli/cli's pkg/cmd/api/http.go. Keyed on GET alone, not
+		// on "not mutating": that is gh's rule, and -X GET is the documented
+		// escape hatch for sending parameters as a query string.
 		q, err := fields.Query()
 		if err != nil {
 			return nil, exitcode.NewError(err)

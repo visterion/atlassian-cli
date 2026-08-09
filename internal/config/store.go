@@ -148,7 +148,7 @@ func mergeInto(dst, src map[string]any) {
 var (
 	knownFileKeys    = []string{"version", "current-context", "contexts"}
 	knownContextKeys = []string{"site", "cloud_id", "bitbucket_workspace", "email", "products", "credential_exec"}
-	knownProductKeys = []string{"credential_kind", "oauth", "access_token_expires_at", "token_expires_at", "last_rotation_at"}
+	knownProductKeys = []string{"credential_kind", "token_base", "oauth", "access_token_expires_at", "token_expires_at", "last_rotation_at"}
 	// knownExecKeys and knownOAuthKeys cover credential_exec and oauth, the
 	// two struct-valued fields one level below a context/product. Pruning
 	// used to stop at knownContextKeys/knownProductKeys, so a cleared

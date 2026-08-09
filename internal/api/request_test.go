@@ -125,9 +125,11 @@ func TestFieldConflictingShapesAreRejected(t *testing.T) {
 }
 
 func TestFieldQueryEncodesArraysAsRepeatedKeys(t *testing.T) {
-	// gh sends parameters as a query string when the effective method is GET
-	// (spec §3.2 mirrors gh's flags); a typed number must arrive as its bare
-	// literal, not as a quoted JSON string.
+	// gh sends parameters as a query string when the method is GET (spec
+	// §3.2 mirrors gh's flags); a typed number must arrive as its bare
+	// literal, not as a quoted JSON string, and an array keeps its []
+	// marker — verified against cli/cli's addQueryParam, see Query's doc
+	// comment.
 	var f Fields
 	mustAdd(t, f.AddTyped("maxResults=50"))
 	mustAdd(t, f.AddTyped("fields[]=summary"))
@@ -140,13 +142,30 @@ func TestFieldQueryEncodesArraysAsRepeatedKeys(t *testing.T) {
 	if got := q["maxResults"]; len(got) != 1 || got[0] != "50" {
 		t.Fatalf("maxResults = %v, want [50]", got)
 	}
-	if got := strings.Join(q["fields"], ","); got != "summary,status" {
-		t.Fatalf("fields = %v, want [summary status]", q["fields"])
+	if got := strings.Join(q["fields[]"], ","); got != "summary,status" {
+		t.Fatalf("fields[] = %v, want [summary status]: gh keeps the [] marker in the query string", q["fields[]"])
+	}
+	if _, unmarked := q["fields"]; unmarked {
+		t.Fatalf("the array must not also appear without its marker: %v", q)
 	}
 	if got := q.Get("jql"); got != "project = ABC" {
 		t.Fatalf("jql = %q", got)
 	}
 	var _ url.Values = q
+}
+
+func TestFieldQueryKeepsNestedObjectKeys(t *testing.T) {
+	// A knowing divergence from gh, which drops the parent key here; see
+	// Query's doc comment.
+	var f Fields
+	mustAdd(t, f.AddTyped("page[size]=25"))
+	q, err := f.Query()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := q.Get("page[size]"); got != "25" {
+		t.Fatalf("page[size] = %q, want 25 (query = %v)", got, q)
+	}
 }
 
 func TestFieldLenReportsEmptiness(t *testing.T) {

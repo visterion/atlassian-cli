@@ -165,14 +165,31 @@ func (f *Fields) JSON() ([]byte, error) {
 }
 
 // Query renders the collected parameters as a query string, which is what
-// gh does when the effective method is GET or HEAD. Typed values keep their
-// literal form (a number stays 50, not "50"), arrays become repeated keys,
-// and key[sub]= becomes the literal parameter name "key[sub]".
+// gh does when the method is GET. Typed values keep their literal form (a
+// number stays 50, not "50").
+//
+// Array parameters keep their [] marker — `fields[]=a&fields[]=b`, not
+// `fields=a&fields=b`. That is gh's behaviour, checked against its source
+// rather than assumed (cli/cli, pkg/cmd/api/http.go, addQueryParam):
+//
+//	case []interface{}:
+//	    for _, entry := range v {
+//	        if err := addQueryParam(query, key+"[]", entry); err != nil {
+//
+// Nested objects deliberately do *not* follow gh, which drops the parent
+// key entirely there (`page[size]=25` becomes `size=25`) under a comment
+// reading "support for nested subkeys can be added here if that is ever
+// necessary". Dropping the parent produces a parameter no Atlassian
+// endpoint documents, so key[sub]= is kept verbatim. Recorded here because
+// it is a knowing divergence, not an oversight.
 func (f *Fields) Query() (url.Values, error) {
 	q := url.Values{}
 	for _, e := range f.entries {
 		name := e.key
-		if e.sub != "" {
+		switch {
+		case e.array:
+			name = e.key + "[]"
+		case e.sub != "":
 			name = e.key + "[" + e.sub + "]"
 		}
 		s, err := scalarString(e.value)

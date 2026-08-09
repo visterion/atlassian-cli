@@ -1,12 +1,15 @@
 package cmd
 
 import (
+	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/ufelmann/atlassian-cli/internal/auth"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
 	"github.com/ufelmann/atlassian-cli/internal/product"
 )
@@ -53,12 +56,18 @@ contexts:
     email: me@example.com
     products:
       jira:
-        credential_kind: classic-token
+        credential_kind: api-token
+        token_base: site
       confluence:
-        credential_kind: scoped-token
+        credential_kind: api-token
+        token_base: gateway
   other:
     site: other.atlassian.net
     email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
 `
 
 func TestResolveTargetNoConfigIsAuthErrorNamingLogin(t *testing.T) {
@@ -75,6 +84,7 @@ func TestResolveTargetNoConfigIsAuthErrorNamingLogin(t *testing.T) {
 
 func TestResolveTargetContextPrecedenceIsFlagThenEnvThenCurrent(t *testing.T) {
 	writeConfig(t, twoContexts)
+	noProbe(t)
 	t.Setenv("ATL_TOKEN", "tok")
 
 	t.Setenv("ATL_CONTEXT", "")
@@ -131,6 +141,7 @@ func TestResolveTargetPerProductCredentialKindPicksTheBase(t *testing.T) {
 
 func TestResolveTargetEnvSiteContradictingContextIsExit1(t *testing.T) {
 	writeConfig(t, twoContexts)
+	noProbe(t)
 	t.Setenv("ATL_CONTEXT", "")
 	t.Setenv("ATL_TOKEN", "tok")
 	t.Setenv("ATL_SITE", "somewhere-else.atlassian.net")
@@ -154,6 +165,7 @@ func TestResolveTargetUnknownContextIsExit1NotExit4(t *testing.T) {
 
 func TestResolveTargetProductSpecificTokenBeatsTheGenericOne(t *testing.T) {
 	writeConfig(t, twoContexts)
+	noProbe(t)
 	t.Setenv("ATL_CONTEXT", "")
 	t.Setenv("ATL_TOKEN", "generic")
 	t.Setenv("ATL_JIRA_TOKEN", "jira-specific")
@@ -167,6 +179,151 @@ func TestResolveTargetProductSpecificTokenBeatsTheGenericOne(t *testing.T) {
 	}
 	if got := decodeBasic(t, req.Header.Get("Authorization")); got != "me@example.com:jira-specific" {
 		t.Fatalf("credential = %q, want the product-specific token", got)
+	}
+}
+
+// TestResolveTargetScopedTokenContextResolvesToTheGateway is review N-1:
+// the ordinary scoped-token context records a site *and* a cloud id. Reading
+// "a site is set" as "classic token" sent every request to
+// https://acme.atlassian.net, a base the token does not authenticate
+// against. token_base is the only thing that may decide this.
+func TestResolveTargetScopedTokenContextResolvesToTheGateway(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: gateway
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+	noProbe(t)
+
+	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.BaseURL != "https://api.atlassian.com/ex/jira/cid-1" {
+		t.Fatalf("base = %q, want the gateway: a site being configured must never decide this", target.BaseURL)
+	}
+}
+
+// noProbe fails the test if the probe is reached. Every fixture that records
+// token_base must answer without a network round trip.
+func noProbe(t *testing.T) {
+	t.Helper()
+	prev := probeCredentialKind
+	probeCredentialKind = func(context.Context, *http.Client, product.Product, string, string, auth.Authenticator) (product.CredentialKind, error) {
+		t.Error("the probe must not run when token_base is recorded")
+		return "", errNotLoggedIn{}
+	}
+	t.Cleanup(func() { probeCredentialKind = prev })
+}
+
+func TestResolveTargetMissingTokenBaseAsksTheProbeNotTheSite(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+
+	called := 0
+	prev := probeCredentialKind
+	probeCredentialKind = func(_ context.Context, _ *http.Client, p product.Product, site, cloudID string, _ auth.Authenticator) (product.CredentialKind, error) {
+		called++
+		if site != "acme.atlassian.net" || cloudID != "cid-1" {
+			t.Errorf("probe got site=%q cloudID=%q", site, cloudID)
+		}
+		return product.KindScopedToken, nil
+	}
+	t.Cleanup(func() { probeCredentialKind = prev })
+
+	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if called != 1 {
+		t.Fatalf("probe called %d times, want 1", called)
+	}
+	if target.BaseURL != "https://api.atlassian.com/ex/jira/cid-1" {
+		t.Fatalf("base = %q, want the probe's answer to decide", target.BaseURL)
+	}
+}
+
+func TestResolveTargetUnknownTokenBaseIsAnError(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: somewhere
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1: an unrecognised token_base must not fall back to a guess", exitcode.From(err))
+	}
+}
+
+func TestResolveTargetBitbucketNeedsNoTokenBaseAndIsNeverProbed(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    email: me@example.com
+    bitbucket_workspace: acme-dev
+    products:
+      bitbucket:
+        credential_kind: api-token
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+	noProbe(t)
+
+	target, err := resolveTarget(flagCmd(t, ""), product.Bitbucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.BaseURL != "https://api.bitbucket.org" {
+		t.Fatalf("base = %q", target.BaseURL)
+	}
+}
+
+func TestResolveTargetUnknownCredentialKindIsAnError(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: magic
+        token_base: site
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+	if _, err := resolveTarget(flagCmd(t, ""), product.Jira); exitcode.From(err) != exitcode.Error {
+		t.Fatalf("exit %d, want 1", exitcode.From(err))
 	}
 }
 

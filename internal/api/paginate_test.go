@@ -853,3 +853,93 @@ func TestPaginateWithoutAllowlistRefusesToRequestAnything(t *testing.T) {
 		t.Fatal("no request may go out without an allowlist")
 	}
 }
+
+func TestPaginateOffsetShortPageWithIsLastFalseWarns(t *testing.T) {
+	// §5 stops offset runs at the first short page and accepts that an
+	// endpoint filtering items after counting them ends the run early
+	// (V-10). Exit 0 is correct — but the envelope saying isLast:false while
+	// the page is short is the one observable symptom, and it must reach
+	// stderr or the risk stays a footnote nobody can measure.
+	r := runPaginate(t, "/x?maxResults=5", pages(
+		`{"startAt":0,"maxResults":5,"total":40,"isLast":false,"values":[{"n":1},{"n":2}]}`,
+	), nil)
+	wantOK(t, r)
+	if got := len(r.items(t)); got != 2 {
+		t.Fatalf("items = %q", r.stdout)
+	}
+	if len(r.warnings) != 1 || !strings.Contains(r.warnings[0], "isLast") {
+		t.Fatalf("warnings = %v, want one naming the contradiction", r.warnings)
+	}
+}
+
+func TestPaginateOffsetShortPageWithoutIsLastIsSilent(t *testing.T) {
+	// The isolation half. PageOfComments has no isLast and a total that
+	// means the page length; a warning here would fire on the last page of
+	// every ordinary run and teach users to ignore the message — the exact
+	// failure mode §5 rejects for the total warning.
+	r := runPaginate(t, "/x?maxResults=5", pages(
+		`{"startAt":0,"maxResults":5,"total":5,"comments":[{"n":1},{"n":2},{"n":3},{"n":4},{"n":5}]}`,
+		`{"startAt":5,"maxResults":5,"total":2,"comments":[{"n":6},{"n":7}]}`,
+	), nil)
+	wantOK(t, r)
+	if len(r.warnings) != 0 {
+		t.Fatalf("a short page without isLast is the normal end of a run: %v", r.warnings)
+	}
+}
+
+func TestPaginateOffsetShortPageWithIsLastTrueIsSilent(t *testing.T) {
+	// isLast:true terminates at check (3), before the short-page branch, so
+	// a complete run must stay quiet even though its last page is short.
+	r := runPaginate(t, "/x?maxResults=5", pages(
+		`{"startAt":0,"maxResults":5,"total":2,"isLast":true,"values":[{"n":1},{"n":2}]}`,
+	), nil)
+	wantOK(t, r)
+	if len(r.warnings) != 0 {
+		t.Fatalf("warnings = %v", r.warnings)
+	}
+}
+
+func TestPaginateConfluenceNonRootRelativeRefIsAnError(t *testing.T) {
+	// Concatenation only has a defined meaning for a root-absolute
+	// reference. A relative one must fail rather than be silently rewritten
+	// into a URL that looks valid and points at the wrong path.
+	r := runPaginate(t, "/ex/confluence/CID/wiki/api/v2/pages", func(w http.ResponseWriter, _ *http.Request, page int) {
+		if page > 0 {
+			t.Errorf("no follow-up request may be made for an unresolvable reference")
+		}
+		io.WriteString(w, `{"results":[{"n":1}],"_links":{"next":"?cursor=X"}}`)
+	}, func(o *PaginateOptions) { o.Product = "confluence" })
+	if r.exit != exitcode.Error {
+		t.Fatalf("exit %d, want 1", r.exit)
+	}
+	if got := len(r.items(t)); got != 1 {
+		t.Fatalf("the harvested page must still be emitted: %q", r.stdout)
+	}
+}
+
+// TestPaginateAdapterIsChosenOnceAndHeldForTheRun pins the rule that page
+// one alone selects the adapter, which §5 calls out as necessary rather
+// than an optimisation. Page 2 here would select a *different* adapter on
+// its own: it drops total (so the offset rule no longer matches) and
+// carries page/pagelen/size (so the Bitbucket rule does). Re-detecting per
+// page therefore finds no "next", ends the run two items early and reports
+// success — the silent truncation §5 exists to prevent.
+//
+// The fixture is deliberately built so that only re-detection changes the
+// answer: an earlier version kept total on page 2, which still matched the
+// offset rule first, so the mutation "re-detect on every page" left the
+// test green.
+func TestPaginateAdapterIsChosenOnceAndHeldForTheRun(t *testing.T) {
+	r := runPaginate(t, "/x?maxResults=2", pages(
+		`{"startAt":0,"maxResults":2,"total":5,"values":[{"n":1},{"n":2}]}`,
+		`{"startAt":2,"maxResults":2,"values":[{"n":3},{"n":4}],"page":2,"pagelen":2,"size":5}`,
+		`{"startAt":4,"maxResults":2,"total":5,"values":[{"n":5}]}`,
+	), nil)
+	wantOK(t, r)
+	if got := len(r.items(t)); got != 5 {
+		t.Fatalf("harvested %d items, want 5: the adapter chosen on page one must hold for the run", got)
+	}
+	if len(r.requests) != 3 {
+		t.Fatalf("made %d requests, want 3", len(r.requests))
+	}
+}
