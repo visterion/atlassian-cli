@@ -327,7 +327,7 @@ contexts:
 	}
 }
 
-func TestResolveTargetOAuthKindIsRejectedForNow(t *testing.T) {
+func TestResolveTargetOAuthWithoutClientIDIsExit4(t *testing.T) {
 	writeConfig(t, `version: 1
 current-context: acme
 contexts:
@@ -343,9 +343,14 @@ contexts:
 	t.Setenv("ATL_TOKEN", "tok")
 	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
 	if err == nil {
-		t.Fatal("an OAuth context must not be silently treated as an API token: that would send Basic auth with a bearer token")
+		t.Fatal("an OAuth context must not be silently treated as an API token: ATL_TOKEN would be sent as Basic auth against an OAuth-only base")
 	}
-	if exitcode.From(err) != exitcode.Error {
-		t.Fatalf("exit %d, want 1", exitcode.From(err))
+	// Bring-your-own-app: without a client id there is no way to refresh,
+	// and the only way forward is a login (spec §2.1).
+	if code := exitcode.From(err); code != exitcode.Auth {
+		t.Fatalf("exit %d, want 4", code)
+	}
+	if !strings.Contains(err.Error(), "atl login --oauth") {
+		t.Fatalf("the message must name the way out, got %q", err.Error())
 	}
 }

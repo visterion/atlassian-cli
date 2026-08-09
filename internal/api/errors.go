@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/ufelmann/atlassian-cli/internal/auth"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
 	"github.com/ufelmann/atlassian-cli/internal/transport"
 )
@@ -93,16 +94,15 @@ func (e *APIError) ExitCode() exitcode.Code {
 	return exitcode.Error
 }
 
-// tokenEndpointErrors are the RFC 6749 "error" values that signal the
-// caller's credentials themselves are the problem, as opposed to a
-// transient or scope-related failure. Atlassian's token endpoint answers
-// these with 400 or 403 and Bitbucket answers 400, so the field is the only
-// reliable signal (spec §6 rule 2).
-var tokenEndpointErrors = map[string]bool{
-	"invalid_grant":       true,
-	"unauthorized_client": true,
-	"invalid_client":      true,
-}
+// The RFC 6749 "error" values that signal the caller's credentials
+// themselves are the problem live in internal/auth
+// (auth.IsTokenEndpointCredentialError), which is also where the token
+// exchange that provokes them happens. Keeping the list in one place means
+// a value added there — a new Atlassian error code, say — cannot leave this
+// normaliser classifying the same failure as exit 1 while the authenticator
+// treats it as exit 4. Atlassian's token endpoint answers these with 400 or
+// 403 and Bitbucket answers 400, so the field is the only reliable signal
+// (spec §6 rule 2).
 
 // jiraOldSearchPath is the removed Jira search endpoint. A 410 there needs a
 // pointer at its replacement (spec §6, §2.3).
@@ -154,7 +154,7 @@ func NormalizeError(product string, resp *http.Response, body []byte) *APIError 
 			Error            string `json:"error"`
 			ErrorDescription string `json:"error_description"`
 		}
-		if err := json.Unmarshal(body, &tok); err == nil && tokenEndpointErrors[tok.Error] {
+		if err := json.Unmarshal(body, &tok); err == nil && auth.IsTokenEndpointCredentialError(tok.Error) {
 			e.isAuth = true
 			e.Messages = append(e.Messages, tok.Error)
 			if tok.ErrorDescription != "" {

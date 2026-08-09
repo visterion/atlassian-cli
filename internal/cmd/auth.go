@@ -79,6 +79,17 @@ type loginFlags struct {
 	tokenStdin bool
 	renew      bool
 	expiresIn  int
+
+	// OAuth (3LO) half. --oauth selects it explicitly; the client secret
+	// arrives through stdin or a file and never through a flag value
+	// (spec §4.7).
+	oauth             bool
+	clientID          string
+	clientSecretStdin bool
+	clientSecretFile  string
+	scopes            []string
+	redirectURI       string
+	noBrowser         bool
 }
 
 // NewLoginCommand builds the login command. It is registered twice: as
@@ -104,6 +115,13 @@ func NewLoginCommand() *cobra.Command {
 	c.Flags().BoolVar(&f.tokenStdin, "token-stdin", false, "read the token from stdin")
 	c.Flags().BoolVar(&f.renew, "renew", false, "reuse site, email and products from the existing context")
 	c.Flags().IntVar(&f.expiresIn, "token-expires-in", 0, "self-reported token validity in days (1-365)")
+	c.Flags().BoolVar(&f.oauth, "oauth", false, "log in with Atlassian OAuth 3LO instead of an API token")
+	c.Flags().StringVar(&f.clientID, "client-id", "", "OAuth client id of your own 3LO app (not a secret)")
+	c.Flags().BoolVar(&f.clientSecretStdin, "client-secret-stdin", false, "read the OAuth client secret from stdin")
+	c.Flags().StringVar(&f.clientSecretFile, "client-secret-file", "", "file holding the OAuth client secret")
+	c.Flags().StringArrayVar(&f.scopes, "scope", nil, "OAuth scope to request (repeatable); offline_access is always added")
+	c.Flags().StringVar(&f.redirectURI, "redirect-uri", defaultRedirectURI, "loopback redirect URI, registered identically in the Developer Console")
+	c.Flags().BoolVar(&f.noBrowser, "no-browser", false, "print the authorisation URL instead of opening a browser")
 	return c
 }
 
@@ -111,6 +129,13 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 	cfg, _, err := loadConfig()
 	if err != nil {
 		return err
+	}
+
+	// --renew takes everything from the context, including *which kind* of
+	// credential it holds: renewing an OAuth context must not silently ask
+	// for an API token (spec §3.5).
+	if f.oauth || (f.renew && contextUsesOAuth(cfg, contextName(cmd, cfg))) {
+		return runOAuthLogin(cmd, f)
 	}
 
 	name, existing, err := loginContext(cmd, cfg, f)
@@ -277,6 +302,21 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 		fmt.Fprintln(out, "No token validity recorded, so atl will not warn before this token expires.")
 	}
 	return nil
+}
+
+// contextUsesOAuth reports whether any product of the named context is
+// already an Atlassian 3LO context.
+func contextUsesOAuth(cfg *config.File, name string) bool {
+	cc := cfg.Contexts[name]
+	if cc == nil {
+		return false
+	}
+	for _, p := range productsOf(cc) {
+		if cc.Products[string(p)].CredentialKind == kindAtlassianOAuth {
+			return true
+		}
+	}
+	return false
 }
 
 // storeUndo records what a sequence of store writes replaced, so a failure
@@ -714,6 +754,12 @@ type productStatus struct {
 	TokenBase      string `json:"token_base,omitempty"`
 	TokenExpiresAt string `json:"token_expires_at,omitempty"`
 	LastRotationAt string `json:"last_rotation_at,omitempty"`
+	// GrantLapsesAt is the last rotation plus the 90-day inactivity
+	// window. It is shown always, not as a warning: a reliable expiry
+	// warning for 3LO is structurally impossible (spec §3.5), so the
+	// honest form is the date itself, next to the rotation it is computed
+	// from. It moves forward on every use.
+	GrantLapsesAt string `json:"grant_lapses_at,omitempty"`
 	// Stored is tri-state on purpose: true, false, or absent when the
 	// store this context names could not be read. Emitting false there
 	// would make a degraded keyring indistinguishable from a genuine
@@ -783,6 +829,9 @@ func runAuthStatus(cmd *cobra.Command) error {
 			}
 			if pc.LastRotationAt != nil {
 				ps.LastRotationAt = pc.LastRotationAt.Format(time.RFC3339)
+				if pc.CredentialKind == kindAtlassianOAuth {
+					ps.GrantLapsesAt = auth.GrantLapsesAt(*pc.LastRotationAt).Format("2006-01-02")
+				}
 			}
 			if scan.modeReadable(cc.Store) {
 				stored := anyStoreHas(scan.Stores, store.Key(name, string(p), store.KindRefresh))
@@ -791,6 +840,7 @@ func runAuthStatus(cmd *cobra.Command) error {
 			}
 			cs.Products = append(cs.Products, ps)
 			warnTokenExpiry(cmd.ErrOrStderr(), name, p, pc, timeNow())
+			warnGrantAge(cmd.ErrOrStderr(), name, p, pc, timeNow())
 		}
 		status.Contexts = append(status.Contexts, cs)
 	}
@@ -850,6 +900,9 @@ func runAuthStatus(cmd *cobra.Command) error {
 			}
 			if ps.LastRotationAt != "" {
 				fmt.Fprintf(out, ", last rotation %s", ps.LastRotationAt)
+			}
+			if ps.GrantLapsesAt != "" {
+				fmt.Fprintf(out, ", unused the grant lapses %s", ps.GrantLapsesAt)
 			}
 			fmt.Fprintln(out)
 		}

@@ -76,6 +76,10 @@ func resolveTarget(cmd *cobra.Command, p product.Product) (*apiTarget, error) {
 	// It goes to stderr so a script's stdout stays parseable, and it is
 	// silent unless a validity was recorded at login: no invented dates.
 	warnTokenExpiry(errStream(cmd), name, p, productConfig(ctx, p), timeNow())
+	// The day-60 3LO hint (§3.5). It is computed before the authenticator
+	// runs, because this invocation is about to refresh the token and reset
+	// the very window being reported on.
+	warnGrantAge(errStream(cmd), name, p, productConfig(ctx, p), timeNow())
 
 	client := transport.New(transport.Options{Allowlist: transport.Allowlist{SiteHost: ctx.Site}})
 
@@ -160,16 +164,21 @@ var probeCredentialKind = auth.Probe
 // token_base is missing the probe answers the question rather than the
 // presence of a site being read as an answer.
 //
-// It is only ever reached for an api-token credential: authenticatorFor
-// runs first and rejects every other credential_kind, so the OAuth arms
-// this function used to carry (returning KindAtlassianOAuth /
-// KindBitbucketOAuth) were unreachable in every build that could get here
-// — dead code that looked like coverage. They belong back here in the same
-// commit that teaches authenticatorFor to build an OAuth authenticator,
-// not before (Task 8; TestResolveTargetOAuthKindIsRejectedForNow pins
-// which of the two gates fires today).
+// The atlassian-oauth arm below arrives with Task 9, in the same commit
+// that teaches authenticatorFor to build that authenticator — before it,
+// the arm was unreachable in every build that could get here, dead code
+// that looked like coverage. The bitbucket-oauth arm is still absent for
+// exactly that reason: authenticatorFor rejects that kind, so an arm for
+// it here could not be reached and could not be tested (it belongs to
+// Task 12).
 func baseKind(ctx context.Context, client *http.Client, name string, cc *config.Context, p product.Product, a auth.Authenticator) (product.CredentialKind, error) {
 	pc := productConfig(cc, p)
+
+	// A 3LO bearer token is only ever valid against the gateway (spec
+	// §2.2), so there is nothing to probe and token_base does not apply.
+	if pc.CredentialKind == kindAtlassianOAuth {
+		return product.KindAtlassianOAuth, nil
+	}
 
 	// Bitbucket has a single base whatever the token is (product.BaseURL),
 	// so there is nothing to decide and nothing to probe.
@@ -203,8 +212,16 @@ func baseKind(ctx context.Context, client *http.Client, name string, cc *config.
 func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p product.Product) (auth.Authenticator, error) {
 	switch kind := productConfig(ctx, p).CredentialKind; kind {
 	case "", kindAPIToken:
-		// The only mechanism this build can apply.
-	case kindAtlassianOAuth, kindBitbucketOAuth, kindExec:
+		// Falls through to the API-token path below.
+	case kindAtlassianOAuth:
+		// The OAuth path deliberately ignores ATL_TOKEN and
+		// ATL_{PRODUCT}_TOKEN: those carry an API token, which is applied
+		// as Basic auth with the account email, and silently sending one
+		// as a bearer token (or the OAuth token as Basic) would be a
+		// credential mix-up presented as a login. A context that wants an
+		// environment token is an api-token context.
+		return newAtlassianOAuth(cmd, name, ctx, p)
+	case kindBitbucketOAuth, kindExec:
 		return nil, exitcode.NewError(fmt.Errorf("context %q uses %s for %s, which this build cannot apply yet: use an API token for now", name, kind, p))
 	default:
 		return nil, exitcode.NewError(fmt.Errorf("context %q: unknown credential_kind %q for %s: expected %q, %q, %q or %q", name, kind, p, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth, kindExec))

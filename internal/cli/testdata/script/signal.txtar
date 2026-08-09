@@ -26,5 +26,27 @@ blockandsignal __ignore-cancel 2 exitcode2.txt stderr2.txt
 cmp exitcode2.txt want-exitcode.txt
 grep 'second interrupt, exiting immediately' stderr2.txt
 
+# One real SIGINT delivered while the process sits inside critical.Do —
+# the window internal/auth's refresh-token rotation runs in (spec §4.6).
+# The signal must NOT stop the process there: the deferral notice appears
+# first, "persisted" (written from inside the still-open window) after it,
+# and only then does the held-back cancellation take effect as exit 2. The
+# ordering assertion is the load-bearing one — a build that cancels
+# immediately still exits 2, so an exit-code-only test would pass with the
+# deferral deleted.
+blockandsignal __critical-window 1 exitcode3.txt stderr3.txt
+cmp exitcode3.txt want-exitcode.txt
+grep '(?s)interrupt received during a credential write.*persisted' stderr3.txt
+! grep 'cancelled-inside-window' stderr3.txt
+
+# Two real SIGINTs into the same window: the second one is the documented
+# escape hatch and must kill the process outright, i.e. "persisted" must
+# never be reached. This is what keeps the deferral from becoming an
+# un-interruptible command.
+blockandsignal __critical-window 2 exitcode4.txt stderr4.txt
+cmp exitcode4.txt want-exitcode.txt
+grep 'second interrupt, exiting immediately' stderr4.txt
+! grep 'persisted' stderr4.txt
+
 -- want-exitcode.txt --
 2

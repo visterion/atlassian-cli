@@ -3,8 +3,10 @@ package cli
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/ufelmann/atlassian-cli/internal/critical"
 )
 
 // testHooksEnabled reports whether ATL_TEST_HOOKS is set, gating the
@@ -45,6 +47,63 @@ func newBlockUntilCanceledCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			announceReady()
 			<-cmd.Context().Done()
+			return cmd.Context().Err()
+		},
+	}
+}
+
+// newCriticalWindowCommand builds a hidden command that spends its whole
+// life inside critical.Do, the window internal/auth's refresh-token
+// rotation runs in (spec §4.6). It exists so the deferral can be proven
+// against a *real* signal delivered to a *real* process: the unit tests in
+// internal/critical call Interrupt directly, which says nothing about
+// whether Execute's signal handler actually routes through it.
+//
+// The sequence it makes observable: "ready" → (signal arrives) → the
+// deferral notice from Execute's handler → "persisted", written from
+// inside the still-open window → exit 2 from the cancellation that was
+// held back. A regression that cancels immediately loses the ordering,
+// and one that drops the deferred cancel loses the exit code.
+func newCriticalWindowCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:    "__critical-window",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			err := critical.Do(func() error {
+				announceReady()
+				// Wait for the signal to have been deferred rather than
+				// sleeping a fixed span. The loop also breaks on an
+				// already-cancelled context, which is the regression case:
+				// waiting only on Pending() there would burn the harness's
+				// whole timeout and report "never closed stderr" instead
+				// of the actual fault.
+				deadline := time.Now().Add(5 * time.Second)
+				for critical.Pending() == 0 && cmd.Context().Err() == nil && time.Now().Before(deadline) {
+					time.Sleep(5 * time.Millisecond)
+				}
+				// Long enough that a second signal — which must kill the
+				// process outright, deferral or not — reliably wins the
+				// race against the lines below.
+				time.Sleep(750 * time.Millisecond)
+				// The assertion that actually distinguishes a deferral
+				// from a plain cancellation: with the deferral removed,
+				// the notice and "persisted" still appear in the same
+				// order (the notice is printed by the signal handler
+				// either way), so only the context's own state inside the
+				// window tells the two builds apart.
+				if cmd.Context().Err() != nil {
+					fmt.Fprintln(os.Stderr, "cancelled-inside-window")
+				}
+				fmt.Fprintln(os.Stderr, "persisted")
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			// The deferred cancellation is applied as critical.Do returns,
+			// so by now the context is cancelled and this reports it the
+			// same way any interruptible command would.
 			return cmd.Context().Err()
 		},
 	}

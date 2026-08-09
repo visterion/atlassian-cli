@@ -14,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/ufelmann/atlassian-cli/internal/cmd"
+	"github.com/ufelmann/atlassian-cli/internal/critical"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
 )
 
@@ -62,6 +63,7 @@ func NewRoot() *cobra.Command {
 	if testHooksEnabled() {
 		root.AddCommand(newBlockUntilCanceledCommand())
 		root.AddCommand(newIgnoreCancelCommand())
+		root.AddCommand(newCriticalWindowCommand())
 	}
 
 	return root
@@ -105,7 +107,10 @@ func Execute(root *cobra.Command) error {
 
 // escalateOnSignal cancels ctx (via cancel) on the first signal it
 // receives from sig, so a command consulting ctx.Done() unwinds promptly
-// (mapError then turns that into exitcode.Cancel). Every signal after the
+// (mapError then turns that into exitcode.Cancel) — unless a credential
+// write is in flight, in which case critical.Interrupt holds the
+// cancellation back until that write has completed and says so on stderr
+// (spec §4.6). Every signal after the
 // first is treated as the user having given up waiting for a graceful
 // exit — most CLIs' "hit Ctrl-C twice to force quit" escape hatch — and
 // force-exits immediately with exitcode.Cancel, which matters for a
@@ -121,7 +126,12 @@ func escalateOnSignal(sig <-chan os.Signal, cancel context.CancelFunc, done <-ch
 		case <-sig:
 			if first {
 				first = false
-				cancel()
+				// Deferred rather than applied when a rotation is
+				// mid-flight: cancelling between the token exchange and
+				// the write-back destroys the only valid refresh token
+				// (spec §4.6). The escalation below is unaffected — a
+				// second signal still exits at once, deferral or not.
+				critical.Interrupt(cancel, os.Stderr)
 				continue
 			}
 			fmt.Fprintln(os.Stderr, "atl: second interrupt, exiting immediately")

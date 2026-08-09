@@ -1,0 +1,116 @@
+package auth
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+
+	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/ufelmann/atlassian-cli/internal/transport"
+)
+
+// tokenEndpointCredentialErrors are the RFC 6749 "error" values that mean
+// the credentials themselves are the problem, as opposed to a transient or
+// scope-related failure. This set is the single source of truth for that
+// judgement: internal/api's response normaliser reads it through
+// IsTokenEndpointCredentialError so the CLI cannot end up with two
+// disagreeing opinions about what "invalid_grant" means.
+//
+// The field, never the status, is what identifies these: Atlassian's token
+// endpoint answers 400 *or* 403 and Bitbucket's answers 400 (spec §2.4
+// form 8, §6 rule 2), so a status-based rule would classify the same
+// failure differently depending on which endpoint produced it.
+var tokenEndpointCredentialErrors = map[string]bool{
+	"invalid_grant":       true,
+	"unauthorized_client": true,
+	"invalid_client":      true,
+}
+
+// IsTokenEndpointCredentialError reports whether an RFC 6749 "error" value
+// means the stored credential is dead and a re-login is the only way out
+// (exit 4), rather than a failure worth retrying (exit 1).
+func IsTokenEndpointCredentialError(code string) bool {
+	return tokenEndpointCredentialErrors[code]
+}
+
+// TokenResponse is the token endpoint's success shape. Atlassian returns a
+// new refresh_token on every refresh_token grant — the rotation this whole
+// package exists to survive (spec §2.1).
+type TokenResponse struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int    `json:"expires_in"`
+	Scope        string `json:"scope"`
+	TokenType    string `json:"token_type"`
+}
+
+// exchange posts a grant to an OAuth token endpoint and returns the parsed
+// response. The request body is JSON because that is the form Atlassian
+// documents for auth.atlassian.com/oauth/token.
+//
+// Nothing from the response body is ever echoed raw: the endpoint's error
+// descriptions are attacker-influenced at worst and secret-adjacent at
+// best, so they go through transport.Redact like every other message
+// (spec §4.5).
+func exchange(ctx context.Context, c *http.Client, tokenURL string, params map[string]string) (*TokenResponse, error) {
+	body, err := json.Marshal(params)
+	if err != nil {
+		return nil, exitcode.NewError(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, exitcode.NewError(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.Do(req)
+	if err != nil {
+		// No HTTP response at all: connectivity, not authentication. Exit
+		// 4 is reserved exclusively for authentication (spec §3.4), and a
+		// script branching on it would start a browser flow because a
+		// proxy hiccupped.
+		return nil, exitcode.NewError(fmt.Errorf("reaching the token endpoint %s: %w", tokenURL, err))
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, exitcode.NewError(fmt.Errorf("reading the token endpoint response: %w", err))
+	}
+
+	// The error field decides first, whatever the status was.
+	var fail struct {
+		Error       string `json:"error"`
+		Description string `json:"error_description"`
+	}
+	if json.Valid(raw) {
+		_ = json.Unmarshal(raw, &fail)
+	}
+	if fail.Error != "" {
+		msg := fail.Error
+		if fail.Description != "" {
+			msg += ": " + fail.Description
+		}
+		msg = transport.Redact(msg)
+		if IsTokenEndpointCredentialError(fail.Error) {
+			return nil, exitcode.NewAuth(fmt.Errorf("the token endpoint rejected the stored credentials (%s); the OAuth grant is gone or was revoked: run `atl login --oauth` to authorise atl again", msg))
+		}
+		return nil, exitcode.NewError(fmt.Errorf("the token endpoint refused the request (%s)", msg))
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, exitcode.NewError(fmt.Errorf("the token endpoint %s answered %d with no error field", tokenURL, resp.StatusCode))
+	}
+
+	var out TokenResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, exitcode.NewError(fmt.Errorf("parsing the token endpoint response: %w", err))
+	}
+	if out.AccessToken == "" {
+		return nil, exitcode.NewError(fmt.Errorf("the token endpoint answered %d without an access token", resp.StatusCode))
+	}
+	return &out, nil
+}
