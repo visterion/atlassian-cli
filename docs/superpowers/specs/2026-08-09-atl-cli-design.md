@@ -802,7 +802,7 @@ Regeln:
 | 15 | `TestAllowlist_ConfiguredCustomDomainAccepted_ForeignNextRejected` | `go.jira.acme.com` als Site akzeptiert; `next` auf eine fremde Custom Domain abgelehnt |
 | 16 | `TestProbe_BothBasesFail_IsAuthError_NotClassification` | Exit 4; **keine** Credential-Art persistiert |
 | 17 | `TestProbe_403InsufficientScopes_IsExit4` | Exit 4, aber von „Credential ungültig" unterscheidbare Meldung |
-| 18 | `TestKeyringUnavailable_AbortsWithGuidance` | Exit ≠ 0, nennt `--token-stdin` und `--insecure-storage` |
+| 18 | `TestKeyringUnavailable_AbortsWithGuidance` | **Exit 1**, nennt `--store file` und `--store insecure` |
 | 19 | `TestKeyringBlobTooBig_AbortsWithGuidance` | Injiziertes `ErrSetDataTooBig` → **Abbruch**, kein automatischer Fallback |
 | 20 | `TestRedaction_TokenNeverAppears` | Token-Muster fehlt in stdout, stderr und im Panic-Pfad |
 | 21 | `TestContextIsolation_EnvToken_FlagContext` und `_EnvContext` | Beide Varianten identisch abgesichert |
