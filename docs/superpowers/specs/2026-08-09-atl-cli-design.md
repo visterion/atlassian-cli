@@ -723,7 +723,7 @@ Die Erkennung wird **in dieser Reihenfolge** geprüft; die erste passende Regel 
 
 | # | Adapter | Erkennung am Umschlag | Nächste Seite | Items aus |
 |---|---|---|---|---|
-| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true` bzw. — wenn `isLast` fehlt — bei `startAt + len(items) >= total` | `values` bzw. `comments` |
+| 1 | Jira-Offset | `startAt` **und** `maxResults` **und** `total` vorhanden | `startAt += maxResults`; Ende bei `isLast == true` bzw. — wenn `isLast` fehlt — bei `startAt + len(items) >= total` | `values`, sonst `comments`; fehlen beide → Fehler |
 | 2 | Jira-Cursor | `issues` vorhanden **und** (`nextPageToken` **oder** `isLast`) | bei **POST** `/search/jql` Cursor in den **Body**, Methode und URL bleiben gleich; bei **GET** als Query-Parameter `nextPageToken` | `issues` |
 | 3 | Confluence | `results` vorhanden | `Link`-Header `rel="next"`, sonst `_links.next`: wurzelabsoluter Verweis, **per Konkatenation** `base + ref` — ausdrücklich **nicht** `url.URL.ResolveReference`, das unter `…/ex/confluence/{cloudId}` das Präfix verschlucken würde (§2.2) | `results` |
 | 4 | Bitbucket | `values` vorhanden **und** eines von `page`, `pagelen`, `size` | `next` (absolute URL) direkt, Host gegen Allowlist | `values` |
