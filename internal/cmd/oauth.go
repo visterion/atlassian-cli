@@ -198,7 +198,14 @@ func newBitbucketOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 	}
 	pc := productConfig(cc, product.Bitbucket)
 	if pc.OAuth == nil || pc.OAuth.ClientID == "" {
-		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no Bitbucket OAuth client id recorded: run `atl login --oauth --bitbucket-workspace <workspace>`", name))
+		// --oauth --bitbucket-workspace <workspace> alone reaches
+		// runOAuthLogin (Atlassian 3LO), not the Bitbucket route:
+		// oauthTargetsBitbucketOnly dispatches on --product bitbucket, not
+		// on --bitbucket-workspace being present (fix round 2, N-2 — the
+		// I-2 defect reappeared here because this message lives in a
+		// different file, oauth.go, from the ones I-2 originally fixed in
+		// oauth_bitbucket.go).
+		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no Bitbucket OAuth client id recorded: run `atl login --oauth --product bitbucket --bitbucket-workspace <workspace>`", name))
 	}
 	st, err := openStoreFor(cmd, cc)
 	if err != nil {
@@ -217,18 +224,25 @@ func newBitbucketOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 	// Authorization header. Unlike the Atlassian 3LO exchange — a JSON
 	// body with no Authorization header at all, so the transport-level
 	// check never fires for it — Bitbucket's exchange authenticates with
-	// HTTP Basic auth (oauth_bitbucket.go), which *does* carry one. A
-	// client built from cc.Site the way newAtlassianOAuth's is (cc.Site is
-	// frequently empty for a Bitbucket-only context in the first place)
-	// would let checkTokenEndpointHost approve the request and then have
-	// the transport's own layer refuse to send it — the exact failure a
-	// test with a loopback token server caught. Falling back to
-	// transport.Allowlist{SiteHost: cc.Site} when no test override is set
-	// keeps production unchanged: bitbucket.org is a fixed host
-	// (internal/transport/allowlist.go) regardless of SiteHost.
+	// HTTP Basic auth (oauth_bitbucket.go), which *does* carry one.
+	//
+	// The fallback is transport.Allowlist{} — a concrete, non-nil
+	// HostChecker whose zero SiteHost still allows every fixedHosts entry
+	// (bitbucket.org included, internal/transport/allowlist.go) — never
+	// transport.Allowlist{SiteHost: cc.Site}: cc.Site is meaningless for
+	// the *Bitbucket* token endpoint (it names an Atlassian site, and is
+	// frequently empty for a Bitbucket-only context in the first place),
+	// and login_oauth.go's runBitbucketOAuthLogin uses the same
+	// transport.Allowlist{} fallback for its own client (fix round 2,
+	// N-4: the two used to disagree — this one fell back to
+	// {SiteHost: cc.Site}, which additionally, if cc.Site happened to be
+	// set, would have accepted any *.atlassian.net host as a legal
+	// Bitbucket token endpoint; not exploitable today, since
+	// bitbucketOAuthTokenURL is a package var with no flag or env
+	// override, but there is no reason for the two call sites to differ).
 	allow := bitbucketOAuthTokenHosts
 	if allow == nil {
-		allow = transport.Allowlist{SiteHost: cc.Site}
+		allow = transport.Allowlist{}
 	}
 
 	return auth.NewBitbucketOAuth(auth.BitbucketOAuthOptions{

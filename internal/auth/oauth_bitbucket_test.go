@@ -465,6 +465,13 @@ func TestBitbucketOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts(t *te
 	if code := exitcode.From(missingErr); code != exitcode.Auth {
 		t.Fatalf("a missing refresh token is exit %d, want 4", code)
 	}
+	// Fix round 2, N-5(a): the corrected I-2 message has zero regression
+	// protection without this — reverting it to the old, nonexistent
+	// `--oauth --bitbucket` flag leaves every other assertion in this test
+	// green.
+	if !strings.Contains(missingErr.Error(), "atl login --oauth --product bitbucket") {
+		t.Fatalf("a missing refresh token must name the real flag combination, got %q", missingErr.Error())
+	}
 
 	// Unreadable: exit 1, and the message must not claim the credential is
 	// gone.
@@ -488,6 +495,107 @@ func TestBitbucketOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts(t *te
 	}
 	if strings.Contains(readErr.Error(), "no Bitbucket refresh token stored") {
 		t.Fatalf("an unreadable store must not be reported as a missing credential: %q", readErr.Error())
+	}
+}
+
+// TestNewBitbucketOAuthWithoutClientIDNamesTheRealFlagCombination is fix
+// round 2's N-5(a) regression test for the message NewBitbucketOAuth
+// itself returns (as opposed to mustGet's, pinned above and below): I-2
+// corrected this string in fix round 1, but nothing asserted its content,
+// so reverting `--oauth --product bitbucket` back to the old, nonexistent
+// `--oauth --bitbucket` flag would have gone unnoticed.
+func TestNewBitbucketOAuthWithoutClientIDNamesTheRealFlagCombination(t *testing.T) {
+	_, err := NewBitbucketOAuth(BitbucketOAuthOptions{
+		Context: "acme", ClientID: "",
+		Store: store.NewFake(), Lock: (&countingLock{}).acquire,
+	})
+	if err == nil {
+		t.Fatal("a missing client id must be rejected")
+	}
+	if code := exitcode.From(err); code != exitcode.Auth {
+		t.Fatalf("exit %d, want 4", code)
+	}
+	if !strings.Contains(err.Error(), "atl login --oauth --product bitbucket") {
+		t.Fatalf("the message must name the real flag combination, got %q", err.Error())
+	}
+}
+
+// TestBitbucketOAuthMustGetMessagesNameTheRealFlagCombination is fix round
+// 2's N-5(a) regression test for mustGet's "empty" and "not found"
+// messages specifically (as opposed to the exit code, which
+// TestBitbucketOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts
+// already covers).
+func TestBitbucketOAuthMustGetMessagesNameTheRealFlagCombination(t *testing.T) {
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+
+	// Not found: mustGet's store.ErrNotFound branch.
+	st := store.NewFake()
+	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
+		Context: "acme", ClientID: "bb-cid",
+		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	notFoundErr := a.Apply(req)
+	if !strings.Contains(notFoundErr.Error(), "atl login --oauth --product bitbucket") {
+		t.Fatalf("mustGet's not-found message must name the real flag combination, got %q", notFoundErr.Error())
+	}
+
+	// Empty: mustGet's err==nil-but-value-is-empty branch.
+	st2 := store.NewFake()
+	if err := st2.Set(bitbucketOAuthKey(store.KindRefresh), ""); err != nil {
+		t.Fatal(err)
+	}
+	a2, err := NewBitbucketOAuth(BitbucketOAuthOptions{
+		Context: "acme", ClientID: "bb-cid",
+		Store: st2, State: &memState{}, Lock: (&countingLock{}).acquire,
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	emptyErr := a2.Apply(req2)
+	if !strings.Contains(emptyErr.Error(), "atl login --oauth --product bitbucket") {
+		t.Fatalf("mustGet's empty-value message must name the real flag combination, got %q", emptyErr.Error())
+	}
+}
+
+// TestBitbucketOAuthRefreshTokenStoreFailureNamesTheRenewPath is fix round
+// 2's N-5(a) regression test for persist's fourth corrected message: when
+// the token endpoint issues a new refresh token but the store rejects it,
+// the old refresh token is already disabled (rotate-on-use, spec §2.1), so
+// the message points at --renew rather than a fresh --oauth login — the
+// context is already logged in, and re-registering the same app gains
+// nothing.
+func TestBitbucketOAuthRefreshTokenStoreFailureNamesTheRenewPath(t *testing.T) {
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	base := store.NewFake()
+	seedBitbucketStore(t, base, "bb-refresh-0", "s3cr3t")
+	st := &failingStore{Store: base, setErr: map[string]error{
+		bitbucketOAuthKey(store.KindRefresh): errors.New("keyring is full"),
+	}}
+	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
+		Context: "acme", ClientID: "bb-cid",
+		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	applyErr := a.Apply(req)
+	if applyErr == nil {
+		t.Fatal("a refresh token the store refuses to hold must fail the call")
+	}
+	if code := exitcode.From(applyErr); code != exitcode.Error {
+		t.Fatalf("exit %d, want 1: a store failure is not an authentication verdict", code)
+	}
+	if !strings.Contains(applyErr.Error(), "atl login --renew --context acme") {
+		t.Fatalf("the message must name the --renew path, not a fresh --oauth login, got %q", applyErr.Error())
 	}
 }
 

@@ -175,6 +175,37 @@ func TestOAuthLoginWritesWhatItLearned(t *testing.T) {
 	}
 }
 
+// TestOAuthLoginAuthorizeURLCarriesTheAtlassianAudience is fix round 2's
+// N-3 regression test. authorizeInBrowser (login_oauth.go) was refactored
+// in fix round 1 to take a buildAuthURL(state) callback instead of
+// building the Atlassian URL itself, so the loopback listener could be
+// shared with the Bitbucket login. That refactor made runOAuthLogin's
+// authorize-URL construction (login_oauth.go:127-129) an untested seam:
+// nothing had asserted the callback it passes is actually
+// auth.AuthorizeURL and not, say, auth.BuildBitbucketAuthorizeURL — a swap
+// that builds and compiles cleanly (both have the signature
+// func(string,string,[]string,string,string)string) and drops the
+// audience=api.atlassian.com parameter 3LO's token exchange needs to be
+// valid against the gateway, breaking the whole provider with a green
+// suite. fakeBrowser already receives the real, fully-built authorize URL
+// atl produced; this only had to look at it.
+func TestOAuthLoginAuthorizeURLCarriesTheAtlassianAudience(t *testing.T) {
+	_, port := setupOAuthLogin(t)
+	var gotAudience string
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		gotAudience = u.Query().Get("audience")
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+
+	root, _, _ := loginCmd(t, "s3cr3t", oauthLoginArgs(t, port)...)
+	if err := root.Execute(); err != nil {
+		t.Fatalf("oauth login: %v", err)
+	}
+	if gotAudience != "api.atlassian.com" {
+		t.Fatalf("the Atlassian 3LO authorize URL's audience parameter = %q, want %q: a token exchanged without it is not valid against the gateway", gotAudience, "api.atlassian.com")
+	}
+}
+
 func TestOAuthLoginDeclinedIsExit2AndStoresNothing(t *testing.T) {
 	_, port := setupOAuthLogin(t)
 	fakeBrowser(t, func(u *url.URL) url.Values {
@@ -463,6 +494,115 @@ contexts:
 	st := openInsecureStore(t)
 	if _, err := st.Get(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh)); err != nil {
 		t.Fatalf("the renewed refresh token was not stored: %v", err)
+	}
+}
+
+// TestLoginRenewOnAMixedContextStaysOnAtlassian3LO is fix round 2's N-1
+// regression test. A context legitimately serving Jira over Atlassian 3LO
+// *and* Bitbucket over its own OAuth (spec: "Ein Kontext darf Jira per 3LO
+// und Bitbucket per API-Token bedienen" — the same reasoning covers
+// Bitbucket OAuth) must have `atl login --renew` (no --product) renew the
+// Atlassian grant, exactly as before Bitbucket OAuth had a --renew route
+// at all.
+//
+// The bug this guards: checking contextUsesBitbucketOAuth before
+// contextUsesOAuth made every such mixed context silently take the
+// Bitbucket branch on a bare --renew — the Jira 3LO grant was left
+// untouched, ageing toward its 90-day lapse, and whatever secret arrived
+// on --client-secret-stdin (here, the Atlassian one) would have gone out
+// as HTTP Basic auth to the Bitbucket token endpoint: a cross-provider
+// secret disclosure. bitbucketOAuthTokenURL is pointed at a closed local
+// port for this test, so if the routing bug reappears the wrong branch
+// fails loudly and immediately (connection refused) instead of silently
+// leaking the secret to the real bitbucket.org or hanging on a hung dial.
+func TestLoginRenewOnAMixedContextStaysOnAtlassian3LO(t *testing.T) {
+	_, port := setupOAuthLogin(t)
+	oldBBURL := bitbucketOAuthTokenURL
+	bitbucketOAuthTokenURL = "http://127.0.0.1:1/token"
+	t.Cleanup(func() { bitbucketOAuthTokenURL = oldBBURL })
+
+	writeConfigInPlace(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    bitbucket_workspace: ws
+    store: insecure
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        token_base: site
+        oauth:
+          client_id: client-1
+          scopes: [read:jira-work, offline_access]
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`)
+	st := openInsecureStore(t)
+	bbFP := store.Fingerprint("bb-client-1")
+	if err := st.Set(store.OAuthKey("acme", bbFP, store.KindRefresh), "bb-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+
+	root, out, _ := loginCmd(t, "s3cr3t",
+		"--renew", "--context", "acme",
+		"--client-secret-stdin",
+		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
+	if err := root.Execute(); err != nil {
+		t.Fatalf("--renew on a mixed context: %v", err)
+	}
+	if !strings.Contains(out.String(), "Atlassian OAuth") {
+		t.Fatalf("--renew on a mixed context must take the Atlassian 3LO route, got stdout %q", out.String())
+	}
+	if strings.Contains(out.String(), "Bitbucket OAuth") {
+		t.Fatal("--renew on a mixed context must not silently renew Bitbucket instead of the Atlassian grant it was meant for")
+	}
+
+	// The Bitbucket grant must be untouched: still the seeded refresh
+	// token, never redeemed against the (unreachable) Bitbucket endpoint —
+	// which is exactly what would have happened had the Atlassian secret
+	// been posted there.
+	if got, _ := st.Get(store.OAuthKey("acme", bbFP, store.KindRefresh)); got != "bb-refresh-0" {
+		t.Fatalf("the Bitbucket refresh token changed to %q: an Atlassian renew must never touch it", got)
+	}
+
+	// And the Jira grant did actually rotate: the renew reached the real
+	// Atlassian route, not just skipped Bitbucket without doing anything.
+	jiraFP := store.Fingerprint("client-1")
+	if got, err := st.Get(store.OAuthKey("acme", jiraFP, store.KindRefresh)); err != nil || got == "" {
+		t.Fatalf("the Jira/Atlassian refresh token was not stored (err=%v, got=%q): the renew did not reach the Atlassian route", err, got)
+	}
+}
+
+// TestLoginHelpDoesNotClaimAtlassianOAuthCoversBitbucket is fix round 2's
+// N-5(c) regression test. Before this round, `atl login`'s Long text said
+// an API token is the way to go "for Bitbucket, which Atlassian OAuth does
+// not authenticate against at all" — true when it was written (Bitbucket
+// OAuth had no --oauth route at all), false since fix round 1 wired one.
+// The --oauth flag's own help and --redirect-uri's help had the same
+// staleness: both described only the Atlassian 3LO registration path.
+func TestLoginHelpDoesNotClaimAtlassianOAuthCoversBitbucket(t *testing.T) {
+	c := NewLoginCommand()
+	if strings.Contains(c.Long, "for Bitbucket, which Atlassian OAuth\ndoes not authenticate against at all") {
+		t.Fatalf("the Long help still claims OAuth cannot reach Bitbucket at all, but --oauth --product bitbucket now does: %q", c.Long)
+	}
+	if !strings.Contains(c.Long, "--product bitbucket") {
+		t.Fatalf("the Long help must mention the real Bitbucket OAuth route (--oauth --product bitbucket), got %q", c.Long)
+	}
+	oauthHelp := c.Flags().Lookup("oauth").Usage
+	if !strings.Contains(oauthHelp, "bitbucket") {
+		t.Fatalf("--oauth's help must mention the Bitbucket route, got %q", oauthHelp)
+	}
+	redirectHelp := c.Flags().Lookup("redirect-uri").Usage
+	if strings.Contains(redirectHelp, "Developer Console") {
+		t.Fatalf("--redirect-uri's help must not claim every registration happens in the Developer Console — a Bitbucket OAuth consumer is registered in the workspace's own settings, got %q", redirectHelp)
 	}
 }
 

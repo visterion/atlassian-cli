@@ -102,21 +102,28 @@ func NewLoginCommand() *cobra.Command {
 		Long: "Log in to an Atlassian site.\n\n" +
 			"Prefer --oauth when you are at a terminal: atl refreshes an OAuth\n" +
 			"credential by itself, so you sign in far less often. Use an API token\n" +
-			"for headless and CI use, and for Bitbucket, which Atlassian OAuth\n" +
-			"does not authenticate against at all.\n\n" +
-			"--oauth is bring-your-own-app: register a 3LO app in the Atlassian\n" +
-			"Developer Console, pass its id with --client-id and its secret with\n" +
-			"--client-secret-stdin or --client-secret-file. Register the callback\n" +
-			"URL there exactly as --redirect-uri gives it, path included --\n" +
-			"Atlassian matches it verbatim. Atlassian 3LO has no PKCE and no\n" +
-			"device flow, so a publicly distributed binary cannot ship a secret.\n\n" +
+			"for headless and CI use.\n\n" +
+			"--oauth alone is bring-your-own-app Atlassian 3LO: register a 3LO app\n" +
+			"in the Atlassian Developer Console, pass its id with --client-id and\n" +
+			"its secret with --client-secret-stdin or --client-secret-file.\n" +
+			"Register the callback URL there exactly as --redirect-uri gives it,\n" +
+			"path included -- Atlassian matches it verbatim. Atlassian 3LO has no\n" +
+			"PKCE and no device flow, so a publicly distributed binary cannot ship\n" +
+			"a secret. --oauth --product bitbucket is a separate system, Bitbucket\n" +
+			"OAuth: register a consumer in the Bitbucket workspace's own OAuth\n" +
+			"consumer settings, not the Developer Console, and register the\n" +
+			"callback URL there the same way. An Atlassian 3LO app never\n" +
+			"authenticates against Bitbucket at all, so an API token remains the\n" +
+			"documented default for Bitbucket.\n\n" +
 			"The API token is read from stdin with --token-stdin or, at a terminal,\n" +
 			"from a hidden prompt. It is never taken from an argument, and neither\n" +
 			"is the client secret.\n\n" +
 			"For an API token atl asks how long it is valid (1-365 days) so it can\n" +
 			"warn before it expires; without an answer there is no warning. An\n" +
 			"OAuth grant has no expiry date to warn about, only a 90-day window\n" +
-			"that every use resets -- `atl auth status` shows where it stands.",
+			"that every use resets -- `atl auth status` shows where it stands; for\n" +
+			"Bitbucket OAuth the access token just refreshes in the background with\n" +
+			"no separate warning at all.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runLogin(cmd, f) },
 	}
@@ -128,12 +135,12 @@ func NewLoginCommand() *cobra.Command {
 	c.Flags().BoolVar(&f.tokenStdin, "token-stdin", false, "read the token from stdin")
 	c.Flags().BoolVar(&f.renew, "renew", false, "reuse site, email and products from the existing context")
 	c.Flags().IntVar(&f.expiresIn, "token-expires-in", 0, "self-reported token validity in days (1-365)")
-	c.Flags().BoolVar(&f.oauth, "oauth", false, "log in with Atlassian OAuth 3LO instead of an API token")
-	c.Flags().StringVar(&f.clientID, "client-id", "", "OAuth client id of your own 3LO app (not a secret)")
+	c.Flags().BoolVar(&f.oauth, "oauth", false, "log in with OAuth instead of an API token: Atlassian 3LO by default, or Bitbucket OAuth with --product bitbucket")
+	c.Flags().StringVar(&f.clientID, "client-id", "", "OAuth client id of your own app (not a secret): a 3LO app, or a Bitbucket OAuth consumer with --product bitbucket")
 	c.Flags().BoolVar(&f.clientSecretStdin, "client-secret-stdin", false, "read the OAuth client secret from stdin")
 	c.Flags().StringVar(&f.clientSecretFile, "client-secret-file", "", "file holding the OAuth client secret")
-	c.Flags().StringArrayVar(&f.scopes, "scope", nil, "OAuth scope to request (repeatable); offline_access is always added")
-	c.Flags().StringVar(&f.redirectURI, "redirect-uri", defaultRedirectURI, "loopback redirect URI, registered identically in the Developer Console")
+	c.Flags().StringArrayVar(&f.scopes, "scope", nil, "OAuth scope to request (repeatable); offline_access is always added for Atlassian 3LO")
+	c.Flags().StringVar(&f.redirectURI, "redirect-uri", defaultRedirectURI, "loopback redirect URI, registered identically wherever the app or consumer was registered")
 	c.Flags().BoolVar(&f.noBrowser, "no-browser", false, "print the authorisation URL instead of opening a browser")
 	return c
 }
@@ -153,16 +160,38 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 	// --oauth --product bitbucket, spelled with the flag that already
 	// exists rather than a new one invented for this. --renew reads the
 	// same distinction off the existing context instead of asking again.
+	//
+	// Order matters here (fix round 2, N-1): a context is allowed to serve
+	// Jira over 3LO *and* Bitbucket over its own OAuth at once (spec line
+	// 424), and contextUsesBitbucketOAuth only inspects the bitbucket
+	// product — it says nothing about whether the context *also* uses
+	// Atlassian 3LO. Checking it before contextUsesOAuth made every
+	// --renew on such a mixed context silently take the Bitbucket branch:
+	// the Atlassian 3LO grant the user meant to renew was left untouched,
+	// ageing toward its 90-day lapse, while whatever client secret was
+	// piped in on --renew --client-secret-stdin went out as HTTP Basic
+	// auth to bitbucket.org instead — a cross-provider secret disclosure
+	// if that secret was the Atlassian one. The explicit-selection case
+	// (--renew --product bitbucket) is checked first and always wins, so a
+	// mixed context can still be steered at the Bitbucket grant on
+	// purpose; the ambiguous, no-flag case then falls back to whichever
+	// this context used *before* Task 12 could reach Bitbucket OAuth at
+	// all — Atlassian 3LO, if the context has any — so an existing mixed
+	// context's default --renew behaviour is unchanged by this feature.
+	// Only a context with no Atlassian 3LO product at all reaches the
+	// Bitbucket branch without saying so explicitly.
 	name := contextName(cmd, cfg)
 	switch {
 	case f.oauth && oauthTargetsBitbucketOnly(f):
 		return runBitbucketOAuthLogin(cmd, f)
 	case f.oauth:
 		return runOAuthLogin(cmd, f)
-	case f.renew && contextUsesBitbucketOAuth(cfg, name):
+	case f.renew && oauthTargetsBitbucketOnly(f):
 		return runBitbucketOAuthLogin(cmd, f)
 	case f.renew && contextUsesOAuth(cfg, name):
 		return runOAuthLogin(cmd, f)
+	case f.renew && contextUsesBitbucketOAuth(cfg, name):
+		return runBitbucketOAuthLogin(cmd, f)
 	}
 
 	name, existing, err := loginContext(cmd, cfg, f)

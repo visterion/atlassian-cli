@@ -360,6 +360,42 @@ contexts:
 	}
 }
 
+// TestResolveTargetBitbucketOAuthWithoutClientIDNamesTheRealFlagCombination
+// is fix round 2's N-2 regression test. The message this pins used to say
+// `atl login --oauth --bitbucket-workspace <workspace>` — that combination
+// alone reaches runOAuthLogin (Atlassian 3LO), which then fails asking for
+// --site, never the Bitbucket route at all (oauthTargetsBitbucketOnly
+// dispatches on --product bitbucket, not on --bitbucket-workspace). This
+// message lives in internal/cmd/oauth.go, a different file from the three
+// I-2 originally corrected in internal/auth/oauth_bitbucket.go, which is
+// how the same defect reappeared at a new site in fix round 1.
+func TestResolveTargetBitbucketOAuthWithoutClientIDNamesTheRealFlagCombination(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    bitbucket_workspace: ws
+    products:
+      bitbucket:
+        credential_kind: bitbucket-oauth
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	_, err := resolveTarget(flagCmd(t, ""), product.Bitbucket)
+	if err == nil {
+		t.Fatal("a Bitbucket OAuth context without a client id must fail")
+	}
+	if code := exitcode.From(err); code != exitcode.Auth {
+		t.Fatalf("exit %d, want 4", code)
+	}
+	if !strings.Contains(err.Error(), "--oauth --product bitbucket") {
+		t.Fatalf("the message must name the real flag combination (--oauth --product bitbucket), got %q", err.Error())
+	}
+	if strings.Contains(err.Error(), "atl login --oauth --bitbucket-workspace") {
+		t.Fatalf("the message must not point at --oauth --bitbucket-workspace alone: that reaches the Atlassian 3LO route, not Bitbucket's, got %q", err.Error())
+	}
+}
+
 // TestAuthenticatorFor_APITokenWithCredentialExec_IsReachableAsBasic guards
 // against Task 10's own warning: nine earlier tasks each shipped a piece of
 // logic no login path could reach. Before this test, authenticatorFor
@@ -576,6 +612,63 @@ func TestAuthenticatorFor_BitbucketOAuthForNonBitbucketProductIsAnError(t *testi
 	}
 	if code := exitcode.From(err); code != exitcode.Error {
 		t.Fatalf("exit %d, want 1", code)
+	}
+}
+
+// TestBitbucketOAuthTokenEndpointDoesNotAcceptTheContextsAtlassianSite is
+// fix round 2's N-4 regression test. newBitbucketOAuth's Client and
+// Allowlist used to fall back to transport.Allowlist{SiteHost: cc.Site}
+// when no test override was set — a leftover from copying
+// newAtlassianOAuth, where it is correct because Atlassian 3LO's exchange
+// never carries an Authorization header for the transport-level check to
+// even look at. cc.Site names an *Atlassian* site and is meaningless to
+// Bitbucket's own token endpoint, which is always bitbucket.org; the
+// fallback is now the bare transport.Allowlist{} both here and in
+// runBitbucketOAuthLogin's client (login_oauth.go), so a Bitbucket
+// exchange's allowlist decision no longer depends on what unrelated
+// Atlassian site the context happens to have configured.
+//
+// go.jira.acme.com — the exact custom-domain example
+// internal/transport/allowlist.go documents — is used as cc.Site here
+// specifically because it does *not* also match the generic *.atlassian.net
+// suffix rule every transport.Allowlist already allows regardless of
+// SiteHost; a plain acme.atlassian.net would pass either way and prove
+// nothing.
+func TestBitbucketOAuthTokenEndpointDoesNotAcceptTheContextsAtlassianSite(t *testing.T) {
+	writeConfig(t, "version: 1\ncontexts: {}\n")
+	old := bitbucketOAuthTokenURL
+	bitbucketOAuthTokenURL = "https://go.jira.acme.com/token"
+	t.Cleanup(func() { bitbucketOAuthTokenURL = old })
+	st := useFakeStore(t)
+
+	ctx := &config.Context{
+		Site: "go.jira.acme.com",
+		Products: map[string]*config.Product{
+			"bitbucket": {
+				CredentialKind: "bitbucket-oauth",
+				OAuth:          &config.OAuthSpec{ClientID: "bb-client-1"},
+			},
+		},
+	}
+	fp := store.Fingerprint("bb-client-1")
+	if err := st.Set(store.OAuthKey("acme", fp, store.KindRefresh), "bb-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Set(store.OAuthKey("acme", fp, store.KindClientSecret), "s3cr3t"); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := authenticatorFor(flagCmd(t, ""), "acme", ctx, product.Bitbucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://api.bitbucket.org/2.0/user", nil)
+	applyErr := a.Apply(req)
+	if applyErr == nil {
+		t.Fatal("a Bitbucket OAuth token endpoint under the context's own Atlassian site must not be accepted just because cc.Site names it")
+	}
+	if !strings.Contains(applyErr.Error(), "allowlist") {
+		t.Fatalf("got %q, want an allowlist rejection", applyErr.Error())
 	}
 }
 

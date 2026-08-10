@@ -561,10 +561,19 @@ func runBitbucketOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 
 	// Bitbucket's exchange authenticates with HTTP Basic auth, which the
 	// transport-level RoundTripper (internal/transport) checks against an
-	// allowlist for every request carrying an Authorization header — an
-	// empty transport.Options{} defaults to deny-all (denyAllHosts) and
-	// would refuse even the real bitbucket.org exchange, not just a test
-	// server (mirrors the same fix in newBitbucketOAuth, oauth.go).
+	// allowlist for every request carrying an Authorization header. What
+	// makes that check pass here is that allow, below, is a concrete
+	// transport.Allowlist{} value, not a nil HostChecker — transport.New
+	// treats a *nil* Allowlist field as deny-all (denyAllHosts,
+	// transport/client.go), whereas a zero-value transport.Allowlist{}
+	// still allows every fixedHosts entry, bitbucket.org included, however
+	// its own SiteHost field is left (fix round 2, N-4: an earlier version
+	// of this comment conflated "transport.Options{} left empty" with "a
+	// nil HostChecker", which happen to coincide for Options{}'s own
+	// zero-valued Allowlist field but are not the same claim — the
+	// distinction is exactly what makes the concrete value below correct
+	// and a bare transport.Options{} wrong). Matches the same fallback in
+	// newBitbucketOAuth, oauth.go.
 	allow := bitbucketOAuthTokenHosts
 	if allow == nil {
 		allow = transport.Allowlist{}
