@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/ufelmann/atlassian-cli/internal/auth"
+	"github.com/ufelmann/atlassian-cli/internal/auth/store"
 	"github.com/ufelmann/atlassian-cli/internal/config"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
 	"github.com/ufelmann/atlassian-cli/internal/product"
@@ -493,6 +494,88 @@ func TestAuthenticatorFor_OAuthWithCredentialExec_UsesBearer_NoTokenEndpointCall
 	}
 	if n := tokenEndpointCalls.Load(); n != 0 {
 		t.Fatalf("token endpoint was called %d times, want 0: an exec-sourced OAuth credential must never rotate or refresh", n)
+	}
+}
+
+// TestAuthenticatorFor_BitbucketOAuth_IsReachable is fix round 1's C-1
+// regression test: before this round, authenticatorFor's kindBitbucketOAuth
+// arm unconditionally returned "this build cannot apply yet" — a
+// credential_kind that config.go's own validator accepted, and every
+// `atl bitbucket` command using it failed with exit 1 no matter what was
+// stored. This proves a bitbucket-oauth context now yields a real Bearer
+// header instead of that error.
+func TestAuthenticatorFor_BitbucketOAuth_IsReachable(t *testing.T) {
+	// The context has to actually exist in config.yml, not just in the
+	// in-memory *config.Context passed to authenticatorFor: the real
+	// rotation path calls configOAuthState.Record, which loads the config
+	// file itself to write the new expiry back (spec §4.4) and errors if
+	// the context named is not there — resolveTarget's normal path always
+	// satisfies that because it loads ctx from the same file first.
+	writeConfig(t, bitbucketOAuthConfig)
+	var calls atomic.Int64
+	fakeBitbucketTokenEndpoint(t, &calls)
+	st := useFakeStore(t)
+
+	ctx := &config.Context{
+		BitbucketWorkspace: "ws",
+		Store:              "insecure",
+		Products: map[string]*config.Product{
+			"bitbucket": {
+				CredentialKind: "bitbucket-oauth",
+				OAuth:          &config.OAuthSpec{ClientID: "bb-client-1"},
+			},
+		},
+	}
+	keyFP := store.Fingerprint("bb-client-1")
+	if err := st.Set(store.OAuthKey("acme", keyFP, store.KindRefresh), "bb-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Set(store.OAuthKey("acme", keyFP, store.KindClientSecret), "s3cr3t"); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := authenticatorFor(flagCmd(t, ""), "acme", ctx, product.Bitbucket)
+	if err != nil {
+		t.Fatalf("authenticatorFor: %v, want a reachable Bitbucket OAuth authenticator", err)
+	}
+	if got := a.Kind(); got != "bitbucket-oauth" {
+		t.Fatalf("Kind() = %q, want %q", got, "bitbucket-oauth")
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://api.bitbucket.org/2.0/user", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply(req); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got, want := req.Header.Get("Authorization"), "Bearer bb-access-1"; got != want {
+		t.Fatalf("Authorization = %q, want %q", got, want)
+	}
+}
+
+// TestAuthenticatorFor_BitbucketOAuthForNonBitbucketProductIsAnError checks
+// the symmetric guard newBitbucketOAuth adds to match newAtlassianOAuth's
+// rejection of Bitbucket: credential_kind bitbucket-oauth configured on any
+// product other than bitbucket cannot work (Bitbucket OAuth only ever
+// authenticates bitbucket) and must fail loudly rather than silently
+// building an authenticator that signs requests for the wrong API.
+func TestAuthenticatorFor_BitbucketOAuthForNonBitbucketProductIsAnError(t *testing.T) {
+	writeConfig(t, "version: 1\ncontexts: {}\n")
+	ctx := &config.Context{
+		Site: "acme.atlassian.net",
+		Products: map[string]*config.Product{
+			"jira": {
+				CredentialKind: "bitbucket-oauth",
+				OAuth:          &config.OAuthSpec{ClientID: "bb-client-1"},
+			},
+		},
+	}
+	_, err := authenticatorFor(flagCmd(t, ""), "acme", ctx, product.Jira)
+	if err == nil {
+		t.Fatal("bitbucket-oauth on a non-bitbucket product must be rejected")
+	}
+	if code := exitcode.From(err); code != exitcode.Error {
+		t.Fatalf("exit %d, want 1", code)
 	}
 }
 

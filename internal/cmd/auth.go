@@ -146,8 +146,22 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 
 	// --renew takes everything from the context, including *which kind* of
 	// credential it holds: renewing an OAuth context must not silently ask
-	// for an API token (spec §3.5).
-	if f.oauth || (f.renew && contextUsesOAuth(cfg, contextName(cmd, cfg))) {
+	// for an API token (spec §3.5). Bitbucket OAuth is a separate system
+	// from Atlassian 3LO (spec §2.1) with its own route: --oauth alone
+	// means Atlassian 3LO (the interactive default oauthProducts falls
+	// back to is Jira+Confluence), so reaching Bitbucket's flow needs
+	// --oauth --product bitbucket, spelled with the flag that already
+	// exists rather than a new one invented for this. --renew reads the
+	// same distinction off the existing context instead of asking again.
+	name := contextName(cmd, cfg)
+	switch {
+	case f.oauth && oauthTargetsBitbucketOnly(f):
+		return runBitbucketOAuthLogin(cmd, f)
+	case f.oauth:
+		return runOAuthLogin(cmd, f)
+	case f.renew && contextUsesBitbucketOAuth(cfg, name):
+		return runBitbucketOAuthLogin(cmd, f)
+	case f.renew && contextUsesOAuth(cfg, name):
 		return runOAuthLogin(cmd, f)
 	}
 
@@ -330,6 +344,42 @@ func contextUsesOAuth(cfg *config.File, name string) bool {
 		}
 	}
 	return false
+}
+
+// contextUsesBitbucketOAuth is contextUsesOAuth's Bitbucket counterpart:
+// --renew reads which of the two OAuth systems (spec §2.1) an existing
+// context uses from the recorded credential_kind, the same way it already
+// does for Atlassian 3LO, rather than asking again.
+func contextUsesBitbucketOAuth(cfg *config.File, name string) bool {
+	cc := cfg.Contexts[name]
+	if cc == nil {
+		return false
+	}
+	// productConfig, not a direct map index: an unconfigured bitbucket
+	// product is a nil map entry, and indexing straight into cc.Products
+	// the way contextUsesOAuth's loop does is only safe there because
+	// productsOf already filtered out the nils.
+	return productConfig(cc, product.Bitbucket).CredentialKind == kindBitbucketOAuth
+}
+
+// oauthTargetsBitbucketOnly reports whether --oauth was combined with
+// --product bitbucket and nothing else. That is the only signal that picks
+// the Bitbucket OAuth route over the Atlassian 3LO one: Bitbucket OAuth is
+// a separate system (spec §2.1) that authenticates a different product
+// than the two --oauth already covers, and --product is the flag the spec
+// already lists (§3.1) rather than a provider-selector flag invented for
+// this. A mix of bitbucket with jira/confluence is rejected downstream by
+// oauthProducts precisely because one --oauth invocation cannot mean both
+// systems at once.
+func oauthTargetsBitbucketOnly(f *loginFlags) bool {
+	if len(f.products) == 0 {
+		return false
+	}
+	ps, err := parseProducts(f.products)
+	if err != nil || len(ps) != 1 {
+		return false
+	}
+	return ps[0] == product.Bitbucket
 }
 
 // storeUndo records what a sequence of store writes replaced, so a failure

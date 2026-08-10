@@ -36,6 +36,16 @@ var (
 	// (§4.5). nil means the fixed allowlist — auth.atlassian.com — which
 	// is what ships; a test replaces it only together with oauthTokenURL.
 	oauthTokenHosts transport.HostChecker
+
+	// bitbucketOAuthTokenURL, bitbucketOAuthAuthorizeURL and
+	// bitbucketOAuthTokenHosts are Bitbucket OAuth's own endpoints and
+	// allowlist, indirected for the same reason and in the same way as the
+	// Atlassian trio above: a test points them at an httptest server,
+	// nothing in the shipped CLI ever changes them, and there is
+	// deliberately no flag or environment variable that does.
+	bitbucketOAuthTokenURL     = auth.BitbucketTokenURL
+	bitbucketOAuthAuthorizeURL = auth.BitbucketAuthorizeURL
+	bitbucketOAuthTokenHosts   transport.HostChecker
 )
 
 // configOAuthState stores the two pieces of OAuth bookkeeping that are not
@@ -102,17 +112,33 @@ func (s configOAuthState) Record(accessExpiresAt, rotatedAt time.Time) error {
 
 // credentialKeyFor names the store entry holding kind for product p of
 // context name. There are two shapes and the credential kind decides
-// which: an API token is product-scoped, while a 3LO grant is scoped to
-// the app and shared by every product it covers (store.OAuthKey). Every
-// command that reaches into the store for a product — status, logout,
-// refresh — has to ask this rather than assume, or it reports and deletes
-// keys nothing ever wrote.
+// which: an API token is product-scoped, while an OAuth grant — Atlassian
+// 3LO or Bitbucket OAuth alike — is scoped to the app (store.OAuthKey).
+// Every command that reaches into the store for a product — status,
+// logout, refresh — has to ask this rather than assume, or it reports and
+// deletes keys nothing ever wrote.
+//
+// Both OAuth kinds share this condition, not just kindAtlassianOAuth: a
+// bitbucket-oauth context's authenticator (auth.NewBitbucketOAuth) reads
+// and writes store.OAuthKey exactly like the Atlassian one does (its own
+// doc comment says so), so a status/logout/refresh path that only checked
+// kindAtlassianOAuth would look at the wrong key — atl auth status would
+// report "stored: false" for a grant that is really sitting in the
+// keyring, and a refresh/delete would touch a product-scoped key nothing
+// ever wrote (fix round 1, I-3).
 func credentialKeyFor(name string, cc *config.Context, p product.Product, kind store.Kind) string {
 	pc := productConfig(cc, p)
-	if pc.CredentialKind == kindAtlassianOAuth && pc.OAuth != nil && pc.OAuth.ClientID != "" {
+	if isOAuthKind(pc.CredentialKind) && pc.OAuth != nil && pc.OAuth.ClientID != "" {
 		return store.OAuthKey(name, store.Fingerprint(pc.OAuth.ClientID), kind)
 	}
 	return store.Key(name, string(p), kind)
+}
+
+// isOAuthKind reports whether kind uses the grant-scoped store.OAuthKey
+// layout rather than the product-scoped one — true for both OAuth
+// providers atl ships (spec §4.4).
+func isOAuthKind(kind string) bool {
+	return kind == kindAtlassianOAuth || kind == kindBitbucketOAuth
 }
 
 // newAtlassianOAuth builds the 3LO authenticator for one product of one
@@ -153,6 +179,69 @@ func newAtlassianOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 		TokenURL:  oauthTokenURL,
 		Allowlist: oauthTokenHosts,
 		Client:    transport.New(transport.Options{Allowlist: transport.Allowlist{SiteHost: cc.Site}}),
+		Stderr:    errStream(cmd),
+	})
+}
+
+// newBitbucketOAuth builds the Bitbucket OAuth authenticator for one
+// context, mirroring newAtlassianOAuth above. There is no per-product
+// dispatch inside it the way the Atlassian one has: Bitbucket OAuth only
+// ever authenticates the bitbucket product, so p is checked once, up
+// front, rather than threaded through.
+func newBitbucketOAuth(cmd *cobra.Command, name string, cc *config.Context, p product.Product) (auth.Authenticator, error) {
+	if p != product.Bitbucket {
+		// Symmetric with newAtlassianOAuth's rejection of Bitbucket: a
+		// context that configured credential_kind: bitbucket-oauth on any
+		// product other than bitbucket asked for something that does not
+		// exist, and failing loudly here is better than a silent no-op.
+		return nil, exitcode.NewError(fmt.Errorf("context %q uses Bitbucket OAuth for %s, but Bitbucket OAuth only ever authenticates bitbucket", name, p))
+	}
+	pc := productConfig(cc, product.Bitbucket)
+	if pc.OAuth == nil || pc.OAuth.ClientID == "" {
+		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no Bitbucket OAuth client id recorded: run `atl login --oauth --bitbucket-workspace <workspace>`", name))
+	}
+	st, err := openStoreFor(cmd, cc)
+	if err != nil {
+		return nil, exitcode.NewError(err)
+	}
+	path, err := config.Path()
+	if err != nil {
+		return nil, exitcode.NewError(fmt.Errorf("locating the config file: %w", err))
+	}
+	dir := filepath.Dir(path)
+
+	// allow has to satisfy two independent checks with the *same* verdict:
+	// auth.bitbucketExchange's own checkTokenEndpointHost (the Allowlist
+	// field below), and internal/transport's own hostCheckingTransport,
+	// which inspects every request this Client makes that carries an
+	// Authorization header. Unlike the Atlassian 3LO exchange — a JSON
+	// body with no Authorization header at all, so the transport-level
+	// check never fires for it — Bitbucket's exchange authenticates with
+	// HTTP Basic auth (oauth_bitbucket.go), which *does* carry one. A
+	// client built from cc.Site the way newAtlassianOAuth's is (cc.Site is
+	// frequently empty for a Bitbucket-only context in the first place)
+	// would let checkTokenEndpointHost approve the request and then have
+	// the transport's own layer refuse to send it — the exact failure a
+	// test with a loopback token server caught. Falling back to
+	// transport.Allowlist{SiteHost: cc.Site} when no test override is set
+	// keeps production unchanged: bitbucket.org is a fixed host
+	// (internal/transport/allowlist.go) regardless of SiteHost.
+	allow := bitbucketOAuthTokenHosts
+	if allow == nil {
+		allow = transport.Allowlist{SiteHost: cc.Site}
+	}
+
+	return auth.NewBitbucketOAuth(auth.BitbucketOAuthOptions{
+		Context:  name,
+		ClientID: pc.OAuth.ClientID,
+		Store:    st,
+		State:    configOAuthState{path: path, context: name, product: string(product.Bitbucket)},
+		Lock: func() (func(), error) {
+			return config.LockTimeout(dir, rotationLockTimeout)
+		},
+		TokenURL:  bitbucketOAuthTokenURL,
+		Allowlist: allow,
+		Client:    transport.New(transport.Options{Allowlist: allow}),
 		Stderr:    errStream(cmd),
 	})
 }

@@ -246,9 +246,21 @@ func TestOAuthLoginWithoutRefreshTokenFailsLoudly(t *testing.T) {
 	assertNothingStored(t)
 }
 
-func TestOAuthLoginRefusesBitbucket(t *testing.T) {
+// TestOAuthLoginRefusesMixedBitbucketAndAtlassianProducts is fix round 1's
+// updated form of what used to be TestOAuthLoginRefusesBitbucket: `atl
+// login --oauth --product bitbucket` used to always mean Atlassian 3LO,
+// which does not authenticate against Bitbucket at all, so the whole
+// combination was rejected. Since C-1 wired a real Bitbucket OAuth route
+// (runBitbucketOAuthLogin, dispatched by oauthTargetsBitbucketOnly), a pure
+// `--product bitbucket` request now succeeds via that route instead — see
+// TestBitbucketOAuthLoginWritesWhatItLearned below. What must still be
+// rejected is a *mixed* request: one --oauth invocation cannot mean both
+// OAuth systems (spec §2.1) at once, so Bitbucket combined with an
+// Atlassian product still falls through to the Atlassian 3LO path and is
+// refused there by oauthProducts.
+func TestOAuthLoginRefusesMixedBitbucketAndAtlassianProducts(t *testing.T) {
 	_, port := setupOAuthLogin(t)
-	args := append(oauthLoginArgs(t, port), "--product", "bitbucket")
+	args := append(oauthLoginArgs(t, port), "--product", "jira", "--product", "bitbucket")
 	root, _, _ := loginCmd(t, "s3cr3t", args...)
 	err := root.Execute()
 	if err == nil {
@@ -256,6 +268,145 @@ func TestOAuthLoginRefusesBitbucket(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "Bitbucket") {
 		t.Fatalf("got %q", err.Error())
+	}
+}
+
+// bitbucketOAuthLoginArgs mirrors oauthLoginArgs for the Bitbucket route:
+// no --site or --cloud-id (Bitbucket OAuth needs neither), and
+// --bitbucket-workspace instead, matching the flag the error messages in
+// oauth_bitbucket.go actually point at (fix round 1, I-2).
+func bitbucketOAuthLoginArgs(t *testing.T, port string) []string {
+	t.Helper()
+	return []string{
+		"--oauth",
+		"--context", "acme",
+		"--product", "bitbucket",
+		"--bitbucket-workspace", "ws",
+		"--client-id", "bb-client-1",
+		"--client-secret-stdin",
+		"--redirect-uri", "http://127.0.0.1:" + port + "/callback",
+	}
+}
+
+func setupBitbucketOAuthLogin(t *testing.T) (calls *atomic.Int64, port string) {
+	t.Helper()
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_STORE", "insecure")
+	t.Setenv("ATL_STORE_FILE", filepath.Join(configDir(t), "credentials.json"))
+	calls = &atomic.Int64{}
+	fakeBitbucketTokenEndpoint(t, calls)
+	return calls, freePort(t)
+}
+
+// TestBitbucketOAuthLoginWritesWhatItLearned is C-1's end-to-end proof that
+// `atl login --oauth --product bitbucket` — the exact flag combination the
+// error messages in oauth_bitbucket.go now point at (fix round 1, I-2) —
+// reaches a real, working Bitbucket OAuth login rather than the Atlassian
+// 3LO flow (which would reject Bitbucket outright) or a hang waiting on a
+// redirect nothing sends. Without the dispatch fix in runLogin, this exact
+// invocation used to reach runOAuthLogin's browser flow against
+// auth.atlassian.com endpoints that were never faked for Bitbucket here,
+// and hung until browserFlowTimeout.
+func TestBitbucketOAuthLoginWritesWhatItLearned(t *testing.T) {
+	_, port := setupBitbucketOAuthLogin(t)
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+
+	root, out, _ := loginCmd(t, "s3cr3t", bitbucketOAuthLoginArgs(t, port)...)
+	if err := root.Execute(); err != nil {
+		t.Fatalf("bitbucket oauth login: %v", err)
+	}
+
+	path, err := config.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc := cfg.Contexts["acme"]
+	if cc == nil {
+		t.Fatal("context acme was not created")
+	}
+	if cc.BitbucketWorkspace != "ws" {
+		t.Fatalf("bitbucket_workspace = %q, want ws", cc.BitbucketWorkspace)
+	}
+	pc := cc.Products["bitbucket"]
+	if pc == nil || pc.CredentialKind != kindBitbucketOAuth {
+		t.Fatalf("products.bitbucket.credential_kind = %+v, want %q", pc, kindBitbucketOAuth)
+	}
+	if pc.OAuth == nil || pc.OAuth.ClientID != "bb-client-1" {
+		t.Fatalf("OAuth client id not recorded: %+v", pc.OAuth)
+	}
+	if pc.AccessTokenExpiresAt == nil {
+		t.Fatal("the access token expiry must be recorded, or every later invocation rotates again")
+	}
+	if pc.LastRotationAt == nil {
+		t.Fatal("the rotation time must be recorded")
+	}
+
+	st, err := store.Open(store.Selection{Mode: "insecure", Path: filepath.Join(configDir(t), "credentials.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := store.Fingerprint("bb-client-1")
+	if got, _ := st.Get(store.OAuthKey("acme", fp, store.KindRefresh)); got != "bb-refresh-1" {
+		t.Fatalf("refresh token = %q", got)
+	}
+	if got, _ := st.Get(store.OAuthKey("acme", fp, store.KindClientSecret)); got != "s3cr3t" {
+		t.Fatalf("client secret = %q", got)
+	}
+	if !strings.Contains(out.String(), "Bitbucket OAuth") {
+		t.Fatalf("stdout must confirm the Bitbucket route was used, got %q", out.String())
+	}
+}
+
+// TestLoginRenewKeepsABitbucketOAuthContextOnTheBitbucketPath is
+// TestLoginRenewKeepsAnOAuthContextOnTheOAuthPath's Bitbucket counterpart:
+// `atl login --renew` on an existing bitbucket-oauth context must stay on
+// the Bitbucket route (contextUsesBitbucketOAuth) without --oauth or
+// --product bitbucket repeated. If it fell through to the API-token path
+// it would ask for a token and quietly turn a working Bitbucket OAuth
+// context into a broken Basic-auth one; if it fell through to
+// runOAuthLogin (Atlassian 3LO) it would be refused outright, since 3LO
+// does not authenticate against Bitbucket at all.
+func TestLoginRenewKeepsABitbucketOAuthContextOnTheBitbucketPath(t *testing.T) {
+	_, port := setupBitbucketOAuthLogin(t)
+	writeConfigInPlace(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    bitbucket_workspace: ws
+    store: insecure
+    products:
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`)
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+
+	root, out, _ := loginCmd(t, "s3cr3t", "--renew", "--context", "acme", "--client-secret-stdin", "--redirect-uri", "http://127.0.0.1:"+port+"/callback")
+	if err := root.Execute(); err != nil {
+		t.Fatalf("--renew: %v", err)
+	}
+	if !strings.Contains(out.String(), "Bitbucket OAuth") {
+		t.Fatalf("--renew must have taken the Bitbucket route, got stdout %q", out.String())
+	}
+
+	st, err := store.Open(store.Selection{Mode: "insecure", Path: filepath.Join(configDir(t), "credentials.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := store.Fingerprint("bb-client-1")
+	if got, _ := st.Get(store.OAuthKey("acme", fp, store.KindRefresh)); got != "bb-refresh-1" {
+		t.Fatalf("refresh token = %q, want the rotated grant from the renewed Bitbucket login", got)
 	}
 }
 

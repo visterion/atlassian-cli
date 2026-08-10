@@ -180,10 +180,13 @@ var probeCredentialKind = auth.Probe
 // The atlassian-oauth arm below arrives with Task 9, in the same commit
 // that teaches authenticatorFor to build that authenticator — before it,
 // the arm was unreachable in every build that could get here, dead code
-// that looked like coverage. The bitbucket-oauth arm is still absent for
-// exactly that reason: authenticatorFor rejects that kind, so an arm for
-// it here could not be reached and could not be tested (it belongs to
-// Task 12).
+// that looked like coverage. bitbucket-oauth needs no arm of its own here:
+// it falls into the same "Bitbucket has a single base" branch below as
+// every other Bitbucket credential kind, because — unlike the Atlassian
+// gateway split — Bitbucket OAuth's base is api.bitbucket.org exactly like
+// a Bitbucket API token's (spec §2.2's base-URL table). authenticatorFor
+// builds the bitbucket-oauth authenticator itself (Task 12,
+// newBitbucketOAuth in oauth.go).
 func baseKind(ctx context.Context, client *http.Client, name string, cc *config.Context, p product.Product, a auth.Authenticator) (product.CredentialKind, error) {
 	pc := productConfig(cc, p)
 
@@ -269,7 +272,14 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 		// environment token is an api-token context.
 		return newAtlassianOAuth(cmd, name, ctx, p)
 	case kindBitbucketOAuth:
-		return nil, exitcode.NewError(fmt.Errorf("context %q uses %s for %s, which this build cannot apply yet: use an API token for now", name, kind, p))
+		if ctx.CredentialExec != nil {
+			// Same reasoning as the Atlassian arm above: an exec-sourced
+			// credential is a bare access token, not a refresh grant, so
+			// this bypasses newBitbucketOAuth (and with it the §4.4 store
+			// and the §4.6 cross-process lock) entirely.
+			return newExecAuthenticator(cmd, ctx.CredentialExec, auth.ExecBearer, kindBitbucketOAuth, "")
+		}
+		return newBitbucketOAuth(cmd, name, ctx, p)
 	default:
 		return nil, exitcode.NewError(fmt.Errorf("context %q: unknown credential_kind %q for %s: expected %q, %q or %q", name, kind, p, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth))
 	}

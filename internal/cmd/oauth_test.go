@@ -61,6 +61,54 @@ func fakeTokenEndpoint(t *testing.T, calls *atomic.Int64) string {
 	return srv.URL
 }
 
+const bitbucketOAuthConfig = `version: 1
+current-context: acme
+contexts:
+  acme:
+    bitbucket_workspace: ws
+    store: insecure
+    products:
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`
+
+// fakeBitbucketTokenEndpoint stands in for
+// bitbucket.org/site/oauth2/access_token. Unlike fakeTokenEndpoint above it
+// checks HTTP Basic auth (client_id:secret) instead of a JSON body — that
+// is how Bitbucket's endpoint actually authenticates the client
+// (internal/auth/oauth_bitbucket.go, verified against
+// developer.atlassian.com/cloud/bitbucket/oauth-2/ and
+// support.atlassian.com's "Use OAuth on Bitbucket Cloud").
+func fakeBitbucketTokenEndpoint(t *testing.T, calls *atomic.Int64) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/token" || r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if user, pass, ok := r.BasicAuth(); !ok || user != "bb-client-1" || pass != "s3cr3t" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":"invalid_client"}`)
+			return
+		}
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"access_token":"bb-access-%d","refresh_token":"bb-refresh-%d","expires_in":7200,"token_type":"bearer"}`, n, n)
+	}))
+	t.Cleanup(srv.Close)
+	oldURL, oldHosts := bitbucketOAuthTokenURL, bitbucketOAuthTokenHosts
+	bitbucketOAuthTokenURL = srv.URL + "/token"
+	// The endpoint and the hosts it is allowed to live on are replaced
+	// together, exactly like fakeTokenEndpoint does for the Atlassian
+	// pair: production overrides neither.
+	bitbucketOAuthTokenHosts = transport.Allowlist{SiteHost: "127.0.0.1"}
+	t.Cleanup(func() { bitbucketOAuthTokenURL, bitbucketOAuthTokenHosts = oldURL, oldHosts })
+	return srv.URL
+}
+
 func configDir(t *testing.T) string {
 	t.Helper()
 	path, err := config.Path()
@@ -165,6 +213,131 @@ func TestResolveTargetOAuthRotatesAndRecordsWhatItLearned(t *testing.T) {
 	}
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("%d token endpoint calls across two invocations, want 1", n)
+	}
+}
+
+// TestResolveTargetBitbucketOAuthRotatesAndUsesTheGrantScopedKey is C-1's
+// end-to-end proof for the Bitbucket provider, mirroring
+// TestResolveTargetOAuthRotatesAndRecordsWhatItLearned above: the
+// authenticator is reachable from resolveTarget, produces a bearer header,
+// rotates the refresh token, and caches the access token — and (I-3) does
+// all of that under the grant-scoped store.OAuthKey, never the
+// product-scoped store.Key a stale credentialKeyFor check would have used.
+func TestResolveTargetBitbucketOAuthRotatesAndUsesTheGrantScopedKey(t *testing.T) {
+	writeConfig(t, bitbucketOAuthConfig)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_STORE", "")
+	var calls atomic.Int64
+	fakeBitbucketTokenEndpoint(t, &calls)
+
+	st := openInsecureStore(t)
+	fp := store.Fingerprint("bb-client-1")
+	if err := st.Set(store.OAuthKey("acme", fp, store.KindRefresh), "bb-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Set(store.OAuthKey("acme", fp, store.KindClientSecret), "s3cr3t"); err != nil {
+		t.Fatal(err)
+	}
+
+	target, err := resolveTarget(flagCmd(t, ""), product.Bitbucket)
+	if err != nil {
+		t.Fatalf("resolveTarget: %v", err)
+	}
+	if target.BaseURL != "https://api.bitbucket.org" {
+		t.Fatalf("base URL %q, want the single Bitbucket base (spec §2.2)", target.BaseURL)
+	}
+	if target.Auth.Kind() != "bitbucket-oauth" {
+		t.Fatalf("authenticator kind %q", target.Auth.Kind())
+	}
+
+	req, err := http.NewRequest(http.MethodGet, target.BaseURL+"/2.0/user", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Auth.Apply(req); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got := req.Header.Get("Authorization"); got != "Bearer bb-access-1" {
+		t.Fatalf("Authorization = %q, want the bearer access token", got)
+	}
+
+	// I-3: the rotated refresh token must land under the grant-scoped key
+	// this authenticator actually reads and writes, and must never also
+	// appear under the product-scoped key credentialKeyFor used to return
+	// before it learned about bitbucket-oauth.
+	if got, _ := st.Get(store.OAuthKey("acme", fp, store.KindRefresh)); got != "bb-refresh-1" {
+		t.Fatalf("the store holds refresh token %q under the grant-scoped key, want the rotated one", got)
+	}
+	if got, _ := st.Get(store.OAuthKey("acme", fp, store.KindAccess)); got != "bb-access-1" {
+		t.Fatalf("the store holds access token %q under the grant-scoped key, want it cached", got)
+	}
+	if _, err := st.Get(store.Key("acme", "bitbucket", store.KindRefresh)); err == nil {
+		t.Fatal("the credential must not also land under the product-scoped key: two keys for one rotating grant is the Task 9 C-1 bug")
+	}
+
+	path, err := config.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := cfg.Contexts["acme"].Products["bitbucket"]
+	if pc.AccessTokenExpiresAt == nil {
+		t.Fatal("the access token expiry must be recorded, or every later invocation rotates again")
+	}
+	if d := time.Until(*pc.AccessTokenExpiresAt); d < 115*time.Minute || d > 2*time.Hour+time.Minute {
+		t.Fatalf("recorded expiry is %v away, want about two hours", d)
+	}
+	if pc.LastRotationAt == nil {
+		t.Fatal("the rotation time must be recorded")
+	}
+
+	// A second invocation must not call the endpoint again (spec §4.4's
+	// access-token cache).
+	target2, err := resolveTarget(flagCmd(t, ""), product.Bitbucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2, _ := http.NewRequest(http.MethodGet, target2.BaseURL, nil)
+	if err := target2.Auth.Apply(req2); err != nil {
+		t.Fatal(err)
+	}
+	if got := req2.Header.Get("Authorization"); got != "Bearer bb-access-1" {
+		t.Fatalf("second invocation got %q, want the cached access token", got)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d token endpoint calls across two invocations, want 1", n)
+	}
+}
+
+// TestAuthStatusReportsTheBitbucketOAuthGrantAsStored is I-3's regression
+// test for `atl auth status` specifically: before credentialKeyFor learned
+// about bitbucket-oauth, status looked for the credential under the
+// product-scoped key nothing ever wrote and reported credential_stored:
+// false for a grant that was sitting in the keyring the whole time.
+func TestAuthStatusReportsTheBitbucketOAuthGrantAsStored(t *testing.T) {
+	writeConfig(t, bitbucketOAuthConfig)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	st := openInsecureStore(t)
+	fp := store.Fingerprint("bb-client-1")
+	if err := st.Set(store.OAuthKey("acme", fp, store.KindRefresh), "bb-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+
+	root := newTestRoot()
+	var out, errBuf strings.Builder
+	root.SetOut(&out)
+	root.SetErr(&errBuf)
+	root.SetArgs([]string{"auth", "status", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("auth status: %v (stderr %q)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"credential_stored":true`) {
+		t.Fatalf(`status must report the Bitbucket OAuth grant as stored, got:%s`, out.String())
 	}
 }
 

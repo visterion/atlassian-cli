@@ -120,10 +120,19 @@ type bitbucketOAuth struct {
 	// is. The store key layout is grant-scoped exactly like the Atlassian
 	// 3LO one (spec §4.4): atl:{context}:oauth:{fingerprint}:{kind}. There
 	// is only one product behind it (Bitbucket), so unlike the Atlassian
-	// authenticator there is no multi-product sharing to reason about —
-	// but reusing the identical key shape means atl auth status and atl
-	// context delete --orphans (§4.4b), which only know about "oauth"
-	// keys, work for this provider without change.
+	// authenticator there is no multi-product sharing to reason about.
+	//
+	// Reusing the identical key shape only pays off if the cmd-layer
+	// callers that pick between the product-scoped and grant-scoped shape
+	// (internal/cmd/oauth.go's credentialKeyFor, used by `atl auth
+	// status`, `atl auth refresh` and `atl context delete --orphans`) know
+	// to route bitbucket-oauth through it too — that check originally
+	// tested only kindAtlassianOAuth, which made those commands look at
+	// atl:{ctx}:bitbucket:{kind} (product-scoped) while this authenticator
+	// reads and writes atl:{ctx}:oauth:{fp}:{kind}, so status reported
+	// "stored: false" for a grant that was sitting in the keyring the
+	// whole time (fix round 1, I-3). credentialKeyFor now checks both
+	// OAuth kinds (isOAuthKind).
 	fingerprint string
 
 	mu sync.Mutex
@@ -147,7 +156,7 @@ func NewBitbucketOAuth(o BitbucketOAuthOptions) (Authenticator, error) {
 		return nil, exitcode.NewError(errors.New("a Bitbucket OAuth authenticator needs the cross-process lock: rotating a refresh token unlocked can revoke the whole grant"))
 	}
 	if o.ClientID == "" {
-		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no Bitbucket OAuth client id: run `atl login --oauth --bitbucket`", o.Context))
+		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no Bitbucket OAuth client id: run `atl login --oauth --product bitbucket`", o.Context))
 	}
 	if o.Client == nil {
 		o.Client = http.DefaultClient
@@ -278,7 +287,7 @@ func (a *bitbucketOAuth) persist(res *TokenResponse) error {
 	now := a.opts.Now()
 	if res.RefreshToken != "" {
 		if err := a.opts.Store.Set(a.key(store.KindRefresh), res.RefreshToken); err != nil {
-			return exitcode.NewError(fmt.Errorf("the Bitbucket token endpoint issued a new refresh token for context %q but it could not be stored (%w); the previous one is now disabled, so run `atl login --oauth --bitbucket --renew`", a.opts.Context, err))
+			return exitcode.NewError(fmt.Errorf("the Bitbucket token endpoint issued a new refresh token for context %q but it could not be stored (%w); the previous one is now disabled, so run `atl login --renew --context %[1]s`", a.opts.Context, err))
 		}
 	}
 
@@ -313,9 +322,9 @@ func (a *bitbucketOAuth) mustGet(kind store.Kind, what string) (string, error) {
 	case err == nil && v != "":
 		return v, nil
 	case err == nil:
-		return "", exitcode.NewAuth(fmt.Errorf("the stored Bitbucket %s for context %q is empty: run `atl login --oauth --bitbucket`", what, a.opts.Context))
+		return "", exitcode.NewAuth(fmt.Errorf("the stored Bitbucket %s for context %q is empty: run `atl login --oauth --product bitbucket`", what, a.opts.Context))
 	case errors.Is(err, store.ErrNotFound):
-		return "", exitcode.NewAuth(fmt.Errorf("no Bitbucket %s stored for context %q: run `atl login --oauth --bitbucket`", what, a.opts.Context))
+		return "", exitcode.NewAuth(fmt.Errorf("no Bitbucket %s stored for context %q: run `atl login --oauth --product bitbucket`", what, a.opts.Context))
 	default:
 		return "", exitcode.NewError(fmt.Errorf("reading the stored Bitbucket %s for context %q: %w (this is a store failure, not a missing credential)", what, a.opts.Context, err))
 	}

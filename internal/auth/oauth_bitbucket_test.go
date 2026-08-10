@@ -336,6 +336,59 @@ func TestBitbucketOAuthExpiredAccessTokenRotatesAndPersistsBoth(t *testing.T) {
 	}
 }
 
+// TestBitbucketOAuthAccessTokenWithinSkewIsNotReused ports
+// TestOAuthAccessTokenWithinSkewIsNotReused (oauth_atlassian_test.go) to
+// this provider: a cached access token with less than accessTokenSkew left
+// must be treated as unusable and refreshed, not handed out to expire
+// mid-request. Without this test, dropping -accessTokenSkew from cached()'s
+// comparisons compiles and every other Bitbucket test still passes.
+func TestBitbucketOAuthAccessTokenWithinSkewIsNotReused(t *testing.T) {
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	st := store.NewFake()
+	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t")
+	if err := st.Set(bitbucketOAuthKey(store.KindAccess), "stale"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
+	// 30 seconds left: inside the 60-second skew, so it must not be used.
+	state := &memState{expiry: now.Add(30 * time.Second)}
+	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
+		Context: "acme", ClientID: "bb-cid",
+		Store: st, State: state, Lock: (&countingLock{}).acquire,
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := applyOnceBitbucket(t, a); got != "Bearer bb-access-1" {
+		t.Fatalf("a token expiring inside the skew must be refreshed, got %q", got)
+	}
+
+	// And a token with more than the skew left is used as it is.
+	srv2 := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	st2 := store.NewFake()
+	seedBitbucketStore(t, st2, "bb-refresh-0", "s3cr3t")
+	if err := st2.Set(bitbucketOAuthKey(store.KindAccess), "fresh"); err != nil {
+		t.Fatal(err)
+	}
+	a2, err := NewBitbucketOAuth(BitbucketOAuthOptions{
+		Context: "acme", ClientID: "bb-cid",
+		Store: st2, State: &memState{expiry: now.Add(90 * time.Second)}, Lock: (&countingLock{}).acquire,
+		Client: srv2.Client(), TokenURL: srv2.tokenURL(), Allowlist: loopbackAllowed,
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := applyOnceBitbucket(t, a2); got != "Bearer fresh" {
+		t.Fatalf("a token outside the skew must be reused, got %q", got)
+	}
+	if srv2.calls.Load() != 0 {
+		t.Fatal("reusing a valid access token must not call the token endpoint")
+	}
+}
+
 func TestBitbucketOAuthInvalidGrantIsExit4AndNamesTheWayBack(t *testing.T) {
 	srv := newBitbucketTokenServer(t, "some-other-token", "bb-cid", "s3cr3t")
 	st := store.NewFake()
@@ -373,7 +426,7 @@ func TestBitbucketOAuthTokenEndpointUnreachableIsExit1NotExit4(t *testing.T) {
 	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
 		Context: "acme", ClientID: "bb-cid",
 		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
-		Client: &http.Client{Timeout: 5 * time.Second}, TokenURL: url,
+		Client: &http.Client{Timeout: 5 * time.Second}, TokenURL: url, Allowlist: loopbackAllowed,
 	})
 	if err != nil {
 		t.Fatal(err)

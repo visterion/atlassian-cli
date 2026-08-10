@@ -124,7 +124,9 @@ func runOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 		}
 	}
 
-	code, err := authorizeInBrowser(cmd, clientID, scopes, redirectURI, f.noBrowser)
+	code, err := authorizeInBrowser(cmd, redirectURI, f.noBrowser, func(state string) string {
+		return auth.AuthorizeURL(oauthAuthorizeURL, clientID, scopes, redirectURI, state)
+	})
 	if err != nil {
 		return err
 	}
@@ -355,10 +357,19 @@ func readClientSecret(cmd *cobra.Command, f *loginFlags) (string, error) {
 // code. The redirect comes back to a loopback listener this process owns,
 // which is the only part of the flow that does not need the user to paste
 // anything.
-func authorizeInBrowser(cmd *cobra.Command, clientID string, scopes []string, redirectURI string, noBrowser bool) (string, error) {
+//
+// buildAuthURL turns the CSRF state this function generates into the full
+// consent-screen URL. It is a callback rather than clientID/scopes
+// parameters because the two OAuth systems atl speaks build that URL
+// differently — auth.AuthorizeURL adds an "audience" parameter that is an
+// Atlassian 3LO concept Bitbucket's authorize endpoint does not document
+// (auth.BuildBitbucketAuthorizeURL, oauth_bitbucket.go) — while everything
+// else in this function (the loopback listener, the redirect handling, the
+// state check) is identical for both and lives here exactly once.
+func authorizeInBrowser(cmd *cobra.Command, redirectURI string, noBrowser bool, buildAuthURL func(state string) string) (string, error) {
 	u, err := url.Parse(redirectURI)
 	if err != nil || u.Scheme != "http" || u.Hostname() == "" {
-		return "", exitcode.NewError(fmt.Errorf("--redirect-uri %q must be an http URL on localhost, registered identically in the Developer Console", redirectURI))
+		return "", exitcode.NewError(fmt.Errorf("--redirect-uri %q must be an http URL on localhost, registered identically wherever the consumer/app was registered", redirectURI))
 	}
 	// Loopback only, and only the two forms this function then listens on.
 	// This is the single thing keeping the authorisation code on this
@@ -384,7 +395,7 @@ func authorizeInBrowser(cmd *cobra.Command, clientID string, scopes []string, re
 	if err != nil {
 		return "", exitcode.NewError(err)
 	}
-	authURL := auth.AuthorizeURL(oauthAuthorizeURL, clientID, scopes, redirectURI, state)
+	authURL := buildAuthURL(state)
 
 	errOut := cmd.ErrOrStderr()
 	fmt.Fprintf(errOut, "Open this URL to authorise atl:\n\n  %s\n\n", authURL)
@@ -471,6 +482,205 @@ func randomState() (string, error) {
 		return "", fmt.Errorf("generating the OAuth state parameter: %w", err)
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+// runBitbucketOAuthLogin performs the Bitbucket OAuth authorization-code
+// flow and writes down everything it learns, mirroring runOAuthLogin
+// above. Bitbucket OAuth is a separate system from Atlassian 3LO (spec
+// §2.1): the consumer is registered in a Bitbucket workspace's own
+// OAuth-consumer settings, not the Atlassian Developer Console, and it has
+// its own token/authorize endpoints (internal/auth/oauth_bitbucket.go).
+//
+// There is no offline_access-equivalent scope to add: verified against
+// support.atlassian.com/bitbucket-cloud/docs/use-oauth-on-bitbucket-cloud/,
+// Bitbucket issues a refresh token on every authorization_code and
+// refresh_token grant response by default, with no scope required to ask
+// for one.
+func runBitbucketOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
+	cfg, _, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	name, existing, err := loginContext(cmd, cfg, f)
+	if err != nil {
+		return err
+	}
+	sel, err := storeSelection(cmd, contextStoreMode(existing))
+	if err != nil {
+		return exitcode.NewError(err)
+	}
+
+	workspace := firstNonEmpty(f.workspace, contextWorkspace(existing))
+	if workspace == "" && stdinIsTerminal() {
+		workspace, err = promptFor(cmd, "Bitbucket workspace (e.g. acme), empty to configure it later: ")
+		if err != nil {
+			return err
+		}
+	}
+
+	clientID := firstNonEmpty(f.clientID, existingBitbucketClientID(existing))
+	if clientID == "" && stdinIsTerminal() {
+		clientID, err = promptFor(cmd, "Bitbucket OAuth consumer key (from the workspace's OAuth consumer settings): ")
+		if err != nil {
+			return err
+		}
+	}
+	if clientID == "" {
+		return exitcode.NewError(errors.New("Bitbucket OAuth is bring-your-own-app: pass --client-id (the consumer's key, from the workspace's own OAuth consumer settings — not the Atlassian Developer Console)"))
+	}
+
+	scopes := f.scopes
+	if len(scopes) == 0 {
+		scopes = existingBitbucketScopes(existing)
+	}
+	redirectURI := f.redirectURI
+	if redirectURI == "" {
+		redirectURI = defaultRedirectURI
+	}
+
+	// Open the store before asking for anything, for the same reason both
+	// other login paths do: a machine without a usable keyring must fail
+	// with the two documented ways out (spec §4.4), not after the user has
+	// clicked through a browser flow.
+	st, err := openStore(sel)
+	if err != nil {
+		return exitcode.NewError(err)
+	}
+
+	secret, err := readClientSecret(cmd, f)
+	if err != nil {
+		return err
+	}
+
+	code, err := authorizeInBrowser(cmd, redirectURI, f.noBrowser, func(state string) string {
+		return auth.BuildBitbucketAuthorizeURL(bitbucketOAuthAuthorizeURL, clientID, scopes, redirectURI, state)
+	})
+	if err != nil {
+		return err
+	}
+
+	// Bitbucket's exchange authenticates with HTTP Basic auth, which the
+	// transport-level RoundTripper (internal/transport) checks against an
+	// allowlist for every request carrying an Authorization header — an
+	// empty transport.Options{} defaults to deny-all (denyAllHosts) and
+	// would refuse even the real bitbucket.org exchange, not just a test
+	// server (mirrors the same fix in newBitbucketOAuth, oauth.go).
+	allow := bitbucketOAuthTokenHosts
+	if allow == nil {
+		allow = transport.Allowlist{}
+	}
+	client := transport.New(transport.Options{Allowlist: allow})
+	res, err := auth.ExchangeBitbucketAuthorizationCode(cmd.Context(), client, bitbucketOAuthTokenURL, allow, clientID, secret, code, redirectURI)
+	if err != nil {
+		return err
+	}
+	if res.RefreshToken == "" {
+		// Bitbucket documents a refresh token on every authorization_code
+		// exchange; failing here, browser still open, is the kinder answer
+		// to the rare case it did not arrive (mirrors runOAuthLogin's
+		// offline_access check above).
+		return exitcode.NewError(errors.New("the token endpoint returned no refresh token, though Bitbucket normally issues one on every authorization_code exchange"))
+	}
+
+	now := timeNow()
+	accessExpiry := now.Add(time.Duration(res.ExpiresIn) * time.Second).UTC()
+
+	fingerprint := store.Fingerprint(clientID)
+	var undo storeUndo
+	cachedAccess := true
+	if err := undo.set(st, store.OAuthKey(name, fingerprint, store.KindRefresh), res.RefreshToken); err != nil {
+		undo.rollback(st)
+		return exitcode.NewError(fmt.Errorf("storing the refresh token: %w", err))
+	}
+	if err := undo.set(st, store.OAuthKey(name, fingerprint, store.KindClientSecret), secret); err != nil {
+		undo.rollback(st)
+		return exitcode.NewError(fmt.Errorf("storing the OAuth client secret: %w", err))
+	}
+	// V-1 (spec §9): same degrade-to-memory-only fallback as the Atlassian
+	// path — a failure here is reported and the login still succeeds.
+	if err := undo.set(st, store.OAuthKey(name, fingerprint, store.KindAccess), res.AccessToken); err != nil {
+		cachedAccess = false
+		fmt.Fprintf(cmd.ErrOrStderr(), "atl: the access token could not be cached (%v); every invocation will refresh instead\n", err)
+	}
+
+	err = withConfig(func(cfg *config.File, _ string) error {
+		cc := cfg.Contexts[name]
+		if cc == nil {
+			cc = &config.Context{}
+			cfg.Contexts[name] = cc
+		}
+		cc.Store = sel.Mode
+		if workspace != "" {
+			cc.BitbucketWorkspace = workspace
+		}
+		if cc.Products == nil {
+			cc.Products = map[string]*config.Product{}
+		}
+		pc := cc.Products[string(product.Bitbucket)]
+		if pc == nil {
+			pc = &config.Product{}
+			cc.Products[string(product.Bitbucket)] = pc
+		}
+		pc.CredentialKind = kindBitbucketOAuth
+		// Bitbucket has a single base URL whatever the credential kind
+		// (spec §2.2), so token_base does not apply here any more than it
+		// does to the Atlassian 3LO arm above.
+		pc.TokenBase = ""
+		pc.OAuth = &config.OAuthSpec{ClientID: clientID, Scopes: scopes}
+		pc.TokenExpiresAt = nil
+		if cachedAccess {
+			e := accessExpiry
+			pc.AccessTokenExpiresAt = &e
+		} else {
+			pc.AccessTokenExpiresAt = nil
+		}
+		r := now.UTC()
+		pc.LastRotationAt = &r
+		if cfg.CurrentContext == "" {
+			cfg.CurrentContext = name
+		}
+		return nil
+	})
+	if err != nil {
+		undo.rollback(st)
+		return err
+	}
+
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "Logged in to context %q via Bitbucket OAuth.\n", name)
+	if workspace != "" {
+		fmt.Fprintf(out, "Bitbucket workspace: %s\n", workspace)
+	} else {
+		fmt.Fprintln(out, "No Bitbucket workspace recorded; `atl bitbucket` commands need one — set it with `atl login --renew --bitbucket-workspace <workspace>` or `atl context set <context> bitbucket_workspace <workspace>`.")
+	}
+	fmt.Fprintln(out, "The access token expires in two hours and refreshes automatically in the background; unlike Atlassian 3LO there is no separate expiry warning for it (spec §3.5).")
+	return nil
+}
+
+// existingBitbucketClientID mirrors existingClientID for the single
+// Bitbucket product, so --renew and a prompt fallback both find a
+// previously registered consumer key without the caller repeating it.
+func existingBitbucketClientID(cc *config.Context) string {
+	if cc == nil {
+		return ""
+	}
+	if pc := cc.Products[string(product.Bitbucket)]; pc != nil && pc.OAuth != nil {
+		return pc.OAuth.ClientID
+	}
+	return ""
+}
+
+// existingBitbucketScopes mirrors oauthScopes' "otherwise what the context
+// already used" half for the single Bitbucket product, so --renew asks for
+// no less than before when --scope is not repeated.
+func existingBitbucketScopes(cc *config.Context) []string {
+	if cc == nil {
+		return nil
+	}
+	if pc := cc.Products[string(product.Bitbucket)]; pc != nil && pc.OAuth != nil {
+		return pc.OAuth.Scopes
+	}
+	return nil
 }
 
 // openBrowser is a best-effort launcher. It deliberately adds no
