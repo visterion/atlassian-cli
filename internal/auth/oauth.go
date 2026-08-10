@@ -109,7 +109,18 @@ func exchange(ctx context.Context, c *http.Client, tokenURL string, allow transp
 	if err != nil {
 		return nil, exitcode.NewError(fmt.Errorf("reading the token endpoint response: %w", err))
 	}
+	return parseTokenExchangeResponse(tokenURL, resp.StatusCode, raw)
+}
 
+// parseTokenExchangeResponse turns a token endpoint's raw HTTP response into
+// a TokenResponse or a classified error. It is shared by every provider's
+// exchange function — Atlassian 3LO posts a JSON body, Bitbucket OAuth posts
+// an application/x-www-form-urlencoded body authenticated with HTTP Basic
+// auth (oauth_bitbucket.go) — because the parsing and the exit-code
+// classification do not depend on how the request was authenticated: the
+// "error" field, never the status, is what decides (spec §6 rule 2:
+// Atlassian answers 400 or 403 here, Bitbucket answers 400).
+func parseTokenExchangeResponse(tokenURL string, statusCode int, raw []byte) (*TokenResponse, error) {
 	// The error field decides first, whatever the status was.
 	var fail struct {
 		Error       string `json:"error"`
@@ -130,8 +141,8 @@ func exchange(ctx context.Context, c *http.Client, tokenURL string, allow transp
 		return nil, exitcode.NewError(fmt.Errorf("the token endpoint refused the request (%s)", msg))
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, exitcode.NewError(fmt.Errorf("the token endpoint %s answered %d with no error field", tokenURL, resp.StatusCode))
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, exitcode.NewError(fmt.Errorf("the token endpoint %s answered %d with no error field", tokenURL, statusCode))
 	}
 
 	var out TokenResponse
@@ -139,7 +150,7 @@ func exchange(ctx context.Context, c *http.Client, tokenURL string, allow transp
 		return nil, exitcode.NewError(fmt.Errorf("parsing the token endpoint response: %w", err))
 	}
 	if out.AccessToken == "" {
-		return nil, exitcode.NewError(fmt.Errorf("the token endpoint answered %d without an access token", resp.StatusCode))
+		return nil, exitcode.NewError(fmt.Errorf("the token endpoint answered %d without an access token", statusCode))
 	}
 	return &out, nil
 }
