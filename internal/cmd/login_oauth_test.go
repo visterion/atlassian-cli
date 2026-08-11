@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -879,15 +880,7 @@ contexts:
 	if !strings.Contains(err.Error(), "jira") {
 		t.Fatalf("the error must name the product that cannot be renewed here, got %q", err.Error())
 	}
-	// The way out it offers has to be a command that works on *this*
-	// context: a Bitbucket-only context has neither site nor email, and an
-	// API-token login refuses without both, so `atl login --product jira`
-	// on its own would be advice that cannot work.
-	for _, want := range []string{"--context acme", "--product jira", "--site ", "--email "} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("the way out must carry %q for a context with no site and no email, got %q", want, err.Error())
-		}
-	}
+	refusal := err.Error()
 	if strings.Contains(out.String(), "Logged in") {
 		t.Fatalf("nothing may report a successful login here, got %q", out.String())
 	}
@@ -904,6 +897,40 @@ contexts:
 	}
 	if _, exists := cfg.Contexts["acme"].Products["jira"]; exists {
 		t.Fatal("--renew must not enrol a product the context never had")
+	}
+
+	// The way out it offers has to be a command that works on *this*
+	// context: a Bitbucket-only context has neither site nor email, and an
+	// API-token login refuses without both, so `atl login --product jira`
+	// on its own would be advice that cannot work. Extracted and run rather
+	// than substring-matched (fix round 5): a substring check only ever
+	// confirms the test's own expectations, and this class has come back
+	// four times.
+	var advised string
+	for _, c := range backtickedCommands(refusal) {
+		if strings.HasPrefix(c, "atl login") {
+			advised = c
+		}
+	}
+	if advised == "" {
+		t.Fatalf("the refusal must name a way out, got %q", refusal)
+	}
+	filled := strings.NewReplacer("<host>", "acme.atlassian.net", "<you@example.com>", "me@example.com").Replace(advised)
+	args := strings.Fields(filled)
+	if len(args) < 2 || args[0] != "atl" || args[1] != "login" {
+		t.Fatalf("advice %q is not an atl login", advised)
+	}
+	args = args[1:] // loginCmd prepends "login" itself
+	stubProbe(t, product.KindScopedToken, nil)
+	prevFetch := fetchCloudID
+	fetchCloudID = func(context.Context, *http.Client, string) (string, error) { return "cid-1", nil }
+	t.Cleanup(func() { fetchCloudID = prevFetch })
+	enrol, _, _ := loginCmd(t, "new-token\n", append(args[1:], "--token-stdin")...)
+	if err := enrol.Execute(); err != nil {
+		t.Fatalf("the advised command %q does not work: %v", advised, err)
+	}
+	if pc := loadWrittenConfig(t).Contexts["acme"].Products["jira"]; pc == nil || pc.CredentialKind != kindAPIToken {
+		t.Fatalf("the advised command ran but enrolled nothing: products.jira = %+v", pc)
 	}
 }
 
