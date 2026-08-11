@@ -489,6 +489,18 @@ func renewSelectionKind(cfg *config.File, name string, f *loginFlags) (string, e
 		if kind == "" {
 			kind = kindAPIToken
 		}
+		// The config is not only written by `atl config set`, which now
+		// refuses this pairing (fix round 5, NEW-3) — the file is meant to
+		// be editable by hand (spec §4.2). A hand-written `jira:
+		// credential_kind: bitbucket-oauth` would otherwise route
+		// `--renew --product jira --client-secret-stdin` into the
+		// Bitbucket flow, which authenticates Bitbucket whatever
+		// --product says, and post that secret to bitbucket.org as HTTP
+		// Basic auth. Checked here rather than trusted, because this is
+		// the line that turns the recorded kind into a provider.
+		if err := checkKindForProduct(string(p), kind); err != nil {
+			return "", exitcode.NewError(fmt.Errorf("context %q records %s for %s, which cannot be right: %w", name, kind, p, err))
+		}
 		if !containsString(kinds, kind) {
 			kinds = append(kinds, kind)
 		}

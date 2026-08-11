@@ -144,6 +144,51 @@ func TestConfigSetCredentialKindExecIsRejectedWithGuidance(t *testing.T) {
 	}
 }
 
+// TestConfigSetRefusesACredentialKindTheProductCannotHave is fix round 5's
+// NEW-3 regression test. The kind list was validated but never paired with
+// the product, so `credential_kind: bitbucket-oauth` on jira was accepted.
+// Since round 4 the renew routing reads credential_kind, which turned that
+// nonsensical config into a live cross-provider secret disclosure:
+// `atl login --renew --product jira --client-secret-stdin` took the
+// Bitbucket route, which ignores --product entirely, and posted the
+// Atlassian client secret to bitbucket.org as HTTP Basic auth. The
+// pairing, not the exit code, is the point — so the test also proves the
+// legal pairings still go through.
+func TestConfigSetRefusesACredentialKindTheProductCannotHave(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+
+	illegal := [][]string{
+		{"contexts.acme.products.jira.credential_kind", kindBitbucketOAuth},
+		{"contexts.acme.products.confluence.credential_kind", kindBitbucketOAuth},
+		{"contexts.acme.products.bitbucket.credential_kind", kindAtlassianOAuth},
+	}
+	for _, kv := range illegal {
+		_, stderr, err := runCommand(t, testRoot(t, NewConfigCommand()), "", "config", "set", kv[0], kv[1])
+		if exitcode.From(err) != exitcode.Error {
+			t.Fatalf("%v: exit %d, want 1", kv, exitcode.From(err))
+		}
+		if msg := err.Error() + stderr; !strings.Contains(msg, kv[1]) {
+			t.Fatalf("%v: the refusal must name the kind it rejected, got %q", kv, msg)
+		}
+	}
+	if got := loadWrittenConfig(t).Contexts["acme"].Products["jira"].CredentialKind; got != kindAPIToken {
+		t.Fatalf("credential_kind = %q despite the rejection", got)
+	}
+
+	legal := [][]string{
+		{"contexts.acme.products.jira.credential_kind", kindAtlassianOAuth},
+		{"contexts.acme.products.bitbucket.credential_kind", kindBitbucketOAuth},
+		{"contexts.acme.products.bitbucket.credential_kind", kindAPIToken},
+		{"contexts.acme.products.jira.credential_kind", kindAPIToken},
+	}
+	for _, kv := range legal {
+		if _, _, err := runCommand(t, testRoot(t, NewConfigCommand()), "", "config", "set", kv[0], kv[1]); err != nil {
+			t.Fatalf("%v must be accepted: %v", kv, err)
+		}
+	}
+}
+
 func TestConfigListNamesEveryKnownKey(t *testing.T) {
 	writeConfig(t, twoContexts)
 	t.Setenv("ATL_CONTEXT", "")

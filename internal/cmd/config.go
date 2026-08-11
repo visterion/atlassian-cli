@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/ufelmann/atlassian-cli/internal/config"
 	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/ufelmann/atlassian-cli/internal/product"
 	"github.com/ufelmann/atlassian-cli/internal/render"
 )
 
@@ -173,6 +174,20 @@ func writeKey(cfg *config.File, ref keyRef, value string) error {
 		if value != "" && !contains([]string{kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth}, value) {
 			return exitcode.NewError(fmt.Errorf("credential_kind %q is not one of %s, %s, %s", value, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth))
 		}
+		// The two OAuth kinds are two different systems (spec §2.1) and
+		// each authenticates only its own products: Atlassian 3LO never
+		// authenticates against Bitbucket, and a Bitbucket consumer never
+		// against a site. Accepting the wrong pairing here is not a
+		// harmless typo (fix round 5, NEW-3): since round 4 the renew
+		// routing reads credential_kind, so `credential_kind:
+		// bitbucket-oauth` on jira sends `atl login --renew --product jira
+		// --client-secret-stdin` into the Bitbucket flow, which ignores
+		// --product entirely and posts that secret to bitbucket.org as
+		// HTTP Basic auth — round 2's cross-provider disclosure, reached
+		// through the config instead of the flags.
+		if err := checkKindForProduct(ref.product, value); err != nil {
+			return exitcode.NewError(err)
+		}
 		pc.CredentialKind = value
 	case "token_base":
 		if value != "" && value != tokenBaseSite && value != tokenBaseGateway {
@@ -189,6 +204,24 @@ func writeKey(cfg *config.File, ref keyRef, value string) error {
 			return exitcode.NewError(err)
 		}
 		pc.TokenExpiresAt = &t
+	}
+	return nil
+}
+
+// checkKindForProduct rejects a credential kind the named product cannot
+// have. Only the OAuth kinds are product-specific: an API token works for
+// all three products (§2.2), Bitbucket OAuth authenticates Bitbucket alone,
+// and Atlassian 3LO everything except Bitbucket.
+func checkKindForProduct(prod, kind string) error {
+	switch kind {
+	case kindBitbucketOAuth:
+		if prod != string(product.Bitbucket) {
+			return fmt.Errorf("credential_kind %s is Bitbucket's own OAuth system and does not authenticate %s: use %s or %s", kindBitbucketOAuth, prod, kindAPIToken, kindAtlassianOAuth)
+		}
+	case kindAtlassianOAuth:
+		if prod == string(product.Bitbucket) {
+			return fmt.Errorf("credential_kind %s is Atlassian 3LO, which does not authenticate bitbucket at all: use %s, or %s for a Bitbucket OAuth consumer", kindAtlassianOAuth, kindAPIToken, kindBitbucketOAuth)
+		}
 	}
 	return nil
 }

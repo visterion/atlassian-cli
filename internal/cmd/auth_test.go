@@ -789,6 +789,46 @@ contexts:
 	}
 }
 
+// TestLoginRenewRefusesAHandWrittenImpossibleCredentialKind is NEW-3's
+// second half: `atl config set` now refuses to pair bitbucket-oauth with
+// jira, but the config file is meant to be editable by hand (spec §4.2),
+// and the routing is where a recorded kind becomes a provider. Without the
+// check there, this config sends the piped Atlassian client secret to
+// bitbucket.org as HTTP Basic auth — round 2's cross-provider disclosure.
+// The Bitbucket token endpoint points at a closed port, so a reappearing
+// bug fails loudly here rather than reaching the real bitbucket.org.
+func TestLoginRenewRefusesAHandWrittenImpossibleCredentialKind(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: client-1
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	useFakeStore(t)
+	noProbe(t)
+	oldBBURL := bitbucketOAuthTokenURL
+	bitbucketOAuthTokenURL = "http://127.0.0.1:1/token"
+	t.Cleanup(func() { bitbucketOAuthTokenURL = oldBBURL })
+
+	_, _, err := runCommand(t, testRoot(t, NewLoginCommand()), "s3cr3t\n",
+		"login", "--renew", "--context", "acme", "--product", "jira", "--client-secret-stdin")
+	if err == nil {
+		t.Fatal("a credential kind that cannot authenticate the named product must be refused, not routed")
+	}
+	if !strings.Contains(err.Error(), kindBitbucketOAuth) || !strings.Contains(err.Error(), "jira") {
+		t.Fatalf("the error must name the impossible pairing it found, got %q", err.Error())
+	}
+}
+
 // TestLoginNeverAcceptsATokenAsAnArgument pins §4.7 at the flag level: no
 // flag exists that would put a secret in argv, where /proc/<pid>/cmdline
 // makes it readable by any process of the same user.
