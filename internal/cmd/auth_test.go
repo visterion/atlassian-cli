@@ -702,6 +702,54 @@ contexts:
 	}
 }
 
+// TestLoginRenewRejectsAProductNameItCannotParse is fix round 5's NEW-1
+// regression test. renewSelectionKind's `ps, err := parseProducts(...)`
+// had no test at all: mutating it to discard the error left the suite
+// green while the mutant *panicked* on kinds[0] for this input. Before
+// round 4 the same input was worse than a panic — oauthTargetsBitbucketOnly
+// swallowed the parse error, so `--renew --product jiraa` on a
+// Bitbucket-OAuth context renewed Bitbucket and exited 0 with the typo
+// silently discarded.
+func TestLoginRenewRejectsAProductNameItCannotParse(t *testing.T) {
+	for _, name := range []string{"jiraa", "", "JIRA "} {
+		t.Run(name, func(t *testing.T) {
+			writeConfig(t, `version: 1
+current-context: bb
+contexts:
+  bb:
+    bitbucket_workspace: ws
+    products:
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`)
+			t.Setenv("ATL_CONTEXT", "")
+			t.Setenv("ATL_STORE", "")
+			fake := useFakeStore(t)
+			bbKey := store.OAuthKey("bb", store.Fingerprint("bb-client-1"), store.KindRefresh)
+			if err := fake.Set(bbKey, "bb-refresh-0"); err != nil {
+				t.Fatal(err)
+			}
+			noProbe(t)
+
+			_, _, err := runCommand(t, testRoot(t, NewLoginCommand()), "", "login", "--renew", "--context", "bb", "--product", name)
+			if err == nil {
+				t.Fatal("a product name atl cannot parse must not be silently discarded")
+			}
+			if code := exitcode.From(err); code != exitcode.Error {
+				t.Fatalf("exit %d, want 1", code)
+			}
+			if !strings.Contains(err.Error(), name) {
+				t.Fatalf("the error must quote what it could not parse (%q), got %q", name, err.Error())
+			}
+			if got, _ := fake.Get(bbKey); got != "bb-refresh-0" {
+				t.Fatalf("the Bitbucket grant rotated to %q on a run that never named a valid product", got)
+			}
+		})
+	}
+}
+
 // TestLoginNeverAcceptsATokenAsAnArgument pins §4.7 at the flag level: no
 // flag exists that would put a secret in argv, where /proc/<pid>/cmdline
 // makes it readable by any process of the same user.
