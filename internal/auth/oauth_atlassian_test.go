@@ -404,6 +404,14 @@ func TestOAuthInvalidGrantIsExit4AndNamesTheWayBack(t *testing.T) {
 	if !strings.Contains(applyErr.Error(), "atl login --oauth") {
 		t.Fatalf("a dead grant must name the way back, got %q", applyErr.Error())
 	}
+	// Fix round 3, NEW-3: the Atlassian hint must be exactly the
+	// Atlassian command, not the Bitbucket one accidentally threaded
+	// through parseTokenExchangeResponse's shared reloginHint parameter —
+	// "atl login --oauth" alone is a substring of both, so it does not by
+	// itself prove the right one was used.
+	if strings.Contains(applyErr.Error(), "--product bitbucket") {
+		t.Fatalf("a dead Atlassian 3LO grant must not point at the Bitbucket re-login command, got %q", applyErr.Error())
+	}
 	// The old refresh token must still be there: nothing was learned that
 	// justifies destroying it, and a keyring the user can still export is
 	// better than an empty one.

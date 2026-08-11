@@ -109,8 +109,19 @@ func exchange(ctx context.Context, c *http.Client, tokenURL string, allow transp
 	if err != nil {
 		return nil, exitcode.NewError(fmt.Errorf("reading the token endpoint response: %w", err))
 	}
-	return parseTokenExchangeResponse(tokenURL, resp.StatusCode, raw)
+	// atlassianReloginHint (not Bitbucket's) because exchange is the
+	// Atlassian 3LO request-builder exclusively — oauth_bitbucket.go's
+	// bitbucketExchange is the Bitbucket one, and passes its own hint (fix
+	// round 3, NEW-3: this used to be hard-coded inside
+	// parseTokenExchangeResponse itself, so a Bitbucket credential
+	// rejection advised `atl login --oauth`, which routes straight to
+	// Atlassian 3LO and can never re-authorise a Bitbucket consumer).
+	return parseTokenExchangeResponse(tokenURL, resp.StatusCode, raw, atlassianReloginHint)
 }
+
+// atlassianReloginHint is the command exchange's own credential-rejection
+// message points at (spec §2.1: this is the Atlassian 3LO exchange).
+const atlassianReloginHint = "atl login --oauth"
 
 // parseTokenExchangeResponse turns a token endpoint's raw HTTP response into
 // a TokenResponse or a classified error. It is shared by every provider's
@@ -120,7 +131,16 @@ func exchange(ctx context.Context, c *http.Client, tokenURL string, allow transp
 // classification do not depend on how the request was authenticated: the
 // "error" field, never the status, is what decides (spec §6 rule 2:
 // Atlassian answers 400 or 403 here, Bitbucket answers 400).
-func parseTokenExchangeResponse(tokenURL string, statusCode int, raw []byte) (*TokenResponse, error) {
+//
+// reloginHint is the command the credential-rejection message names, and it
+// has to come from the caller: the two OAuth systems atl speaks have
+// different login commands (`atl login --oauth` for Atlassian 3LO,
+// `atl login --oauth --product bitbucket` for Bitbucket), and this function
+// has no way to tell which token endpoint answered from the response body
+// alone (fix round 3, NEW-3 — this was previously hard-coded to the
+// Atlassian command, so a rejected Bitbucket credential told the user to
+// run a command that reaches the wrong provider entirely).
+func parseTokenExchangeResponse(tokenURL string, statusCode int, raw []byte, reloginHint string) (*TokenResponse, error) {
 	// The error field decides first, whatever the status was.
 	var fail struct {
 		Error       string `json:"error"`
@@ -136,7 +156,7 @@ func parseTokenExchangeResponse(tokenURL string, statusCode int, raw []byte) (*T
 		}
 		msg = transport.Redact(msg)
 		if IsTokenEndpointCredentialError(fail.Error) {
-			return nil, exitcode.NewAuth(fmt.Errorf("the token endpoint rejected the stored credentials (%s); the OAuth grant is gone or was revoked: run `atl login --oauth` to authorise atl again", msg))
+			return nil, exitcode.NewAuth(fmt.Errorf("the token endpoint rejected the stored credentials (%s); the OAuth grant is gone or was revoked: run `%s` to authorise atl again", msg, reloginHint))
 		}
 		return nil, exitcode.NewError(fmt.Errorf("the token endpoint refused the request (%s)", msg))
 	}

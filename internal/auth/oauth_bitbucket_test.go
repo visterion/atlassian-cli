@@ -409,8 +409,13 @@ func TestBitbucketOAuthInvalidGrantIsExit4AndNamesTheWayBack(t *testing.T) {
 	if code := exitcode.From(applyErr); code != exitcode.Auth {
 		t.Fatalf("invalid_grant mapped to exit %d, want 4", code)
 	}
-	if !strings.Contains(applyErr.Error(), "atl login") {
-		t.Fatalf("a dead grant must name the way back, got %q", applyErr.Error())
+	// Fix round 3, NEW-3: this used to be the shared, hard-coded Atlassian
+	// hint ("atl login --oauth"), which "atl login" alone would not have
+	// caught — that string is a substring of both providers' commands and
+	// discriminates nothing. A Bitbucket credential rejection must name
+	// the command that actually reaches Bitbucket's own OAuth route.
+	if !strings.Contains(applyErr.Error(), "atl login --oauth --product bitbucket") {
+		t.Fatalf("a dead Bitbucket grant must name the Bitbucket re-login command, got %q", applyErr.Error())
 	}
 	if got, _ := st.Get(bitbucketOAuthKey(store.KindRefresh)); got != "stale-refresh" {
 		t.Fatalf("a rejected exchange must not delete the stored refresh token, store holds %q", got)

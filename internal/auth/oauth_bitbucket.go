@@ -379,8 +379,17 @@ func bitbucketExchange(ctx context.Context, c *http.Client, tokenURL string, all
 	if err != nil {
 		return nil, exitcode.NewError(fmt.Errorf("reading the token endpoint response: %w", err))
 	}
-	return parseTokenExchangeResponse(tokenURL, resp.StatusCode, raw)
+	// bitbucketReloginHint, not Atlassian's: a rejected Bitbucket
+	// credential must point at the command that actually reaches
+	// Bitbucket's own OAuth route (fix round 3, NEW-3).
+	return parseTokenExchangeResponse(tokenURL, resp.StatusCode, raw, bitbucketReloginHint)
 }
+
+// bitbucketReloginHint is the command bitbucketExchange's own
+// credential-rejection message points at: `atl login --oauth` alone
+// reaches Atlassian 3LO (internal/cmd/auth.go's dispatch), never this
+// provider, so the hint has to spell out --product bitbucket too.
+const bitbucketReloginHint = "atl login --oauth --product bitbucket"
 
 // ExchangeBitbucketAuthorizationCode turns the code from the browser
 // redirect into the first token pair — the login half of the same endpoint
