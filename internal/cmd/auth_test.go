@@ -750,6 +750,45 @@ contexts:
 	}
 }
 
+// TestLoginRenewTreatsAnUnrecordedCredentialKindAsAnAPIToken is fix round
+// 5's NEW-2 discriminator. renewSelectionKind normalises an empty
+// credential_kind to api-token, the same reading allAPIToken makes;
+// deleting that normalisation left the suite green. It is load-bearing:
+// a product section written by hand, or by an older atl, can carry no
+// credential_kind at all, and without the normalisation this context
+// reports two kinds — the spurious "different credential kinds ( and
+// api-token)" — for two products that are both plain API tokens.
+func TestLoginRenewTreatsAnUnrecordedCredentialKindAsAnAPIToken(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        token_base: site
+      bitbucket:
+        credential_kind: api-token
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	stubProbe(t, product.KindClassicToken, nil)
+
+	_, _, err := runCommand(t, testRoot(t, NewLoginCommand()), "new-token\n",
+		"login", "--renew", "--context", "acme", "--product", "jira", "--product", "bitbucket", "--token-stdin")
+	if err != nil {
+		t.Fatalf("a product with no recorded credential_kind is an API token, not a third kind: %v", err)
+	}
+	for _, p := range []string{"jira", "bitbucket"} {
+		if got, err := fake.Get(store.Key("acme", p, store.KindRefresh)); err != nil || got != "new-token" {
+			t.Fatalf("%s credential = %q, %v; both products are API tokens and both must be renewed", p, got, err)
+		}
+	}
+}
+
 // TestLoginNeverAcceptsATokenAsAnArgument pins §4.7 at the flag level: no
 // flag exists that would put a secret in argv, where /proc/<pid>/cmdline
 // makes it readable by any process of the same user.
