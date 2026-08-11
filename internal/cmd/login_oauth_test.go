@@ -596,6 +596,83 @@ contexts:
 	}
 }
 
+// TestLoginRenewProductJiraOnAMixedContextTakesTheAtlassianRoute is the
+// positive half of R3-1's rule, and the discriminator for its
+// kindAtlassianOAuth arm: on a mixed context, naming the 3LO product must
+// reach runOAuthLogin. Without that arm the run would fall out of the
+// switch into the API-token path and quietly turn a working 3LO product
+// into a Basic-auth one — the same harm
+// TestLoginRenewKeepsAnOAuthContextOnTheOAuthPath guards for bare --renew.
+// The Bitbucket token endpoint points at a closed port, so taking the
+// Bitbucket route instead fails immediately rather than hanging.
+func TestLoginRenewProductJiraOnAMixedContextTakesTheAtlassianRoute(t *testing.T) {
+	_, port := setupOAuthLogin(t)
+	oldBBURL := bitbucketOAuthTokenURL
+	bitbucketOAuthTokenURL = "http://127.0.0.1:1/token"
+	t.Cleanup(func() { bitbucketOAuthTokenURL = oldBBURL })
+
+	writeConfigInPlace(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    bitbucket_workspace: ws
+    store: insecure
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        token_base: site
+        oauth:
+          client_id: client-1
+          scopes: [read:jira-work, offline_access]
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`)
+	st := openInsecureStore(t)
+	bbFP := store.Fingerprint("bb-client-1")
+	if err := st.Set(store.OAuthKey("acme", bbFP, store.KindRefresh), "bb-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+
+	root, out, _ := loginCmd(t, "s3cr3t",
+		"--renew", "--context", "acme", "--product", "jira",
+		"--client-secret-stdin",
+		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
+	if err := root.Execute(); err != nil {
+		t.Fatalf("--renew --product jira on a mixed context: %v", err)
+	}
+	if !strings.Contains(out.String(), "Atlassian OAuth") {
+		t.Fatalf("--product jira must take the Atlassian 3LO route, got stdout %q", out.String())
+	}
+	jiraFP := store.Fingerprint("client-1")
+	if got, err := st.Get(store.OAuthKey("acme", jiraFP, store.KindRefresh)); err != nil || got == "" {
+		t.Fatalf("the Jira grant did not rotate (err=%v, got=%q): the renew never reached the Atlassian route", err, got)
+	}
+	if got, _ := st.Get(store.OAuthKey("acme", bbFP, store.KindRefresh)); got != "bb-refresh-0" {
+		t.Fatalf("the Bitbucket grant rotated to %q on a --product jira renew", got)
+	}
+	pc := func() *config.Product {
+		path, err := config.Path()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Contexts["acme"].Products["jira"]
+	}()
+	if pc == nil || pc.CredentialKind != kindAtlassianOAuth {
+		t.Fatalf("products.jira.credential_kind = %+v, want %q: the renew must not switch the credential kind", pc, kindAtlassianOAuth)
+	}
+}
+
 // TestLoginRenewOnAMixedContextStaysOnAtlassian3LO is fix round 2's N-1
 // regression test. A context legitimately serving Jira over Atlassian 3LO
 // *and* Bitbucket over its own OAuth (spec: "Ein Kontext darf Jira per 3LO
@@ -677,6 +754,145 @@ contexts:
 	jiraFP := store.Fingerprint("client-1")
 	if got, err := st.Get(store.OAuthKey("acme", jiraFP, store.KindRefresh)); err != nil || got == "" {
 		t.Fatalf("the Jira/Atlassian refresh token was not stored (err=%v, got=%q): the renew did not reach the Atlassian route", err, got)
+	}
+}
+
+// TestLoginRenewProductJiraOnABitbucketOAuthContextIsRefused is fix round
+// 4's R3-1 regression test. `atl login --renew --product jira` on a
+// Bitbucket-OAuth-only context used to reach
+// `case f.renew && contextUsesBitbucketOAuth(...)` — a case that never
+// consulted --product at all — rotate the Bitbucket grant, print
+// "Logged in to context \"acme\" via Bitbucket OAuth" and exit 0. The user
+// asked to renew Jira, atl renewed Bitbucket, said nothing about --product
+// jira being unsatisfiable, and the truth only surfaced at the first Jira
+// call. Note the asymmetry that hid it: the mirror case
+// (--renew --product bitbucket on a 3LO-only context) has always failed
+// loudly inside oauthProducts.
+//
+// A seeded refresh token makes "did the wrong provider get renewed?"
+// observable, and fakeBrowser is registered so a reappearing bug fails on
+// the assertions in milliseconds rather than hanging into
+// browserFlowTimeout.
+func TestLoginRenewProductJiraOnABitbucketOAuthContextIsRefused(t *testing.T) {
+	_, port := setupBitbucketOAuthLogin(t)
+	writeConfigInPlace(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    bitbucket_workspace: ws
+    store: insecure
+    products:
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`)
+	st := openInsecureStore(t)
+	bbFP := store.Fingerprint("bb-client-1")
+	if err := st.Set(store.OAuthKey("acme", bbFP, store.KindRefresh), "bb-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+
+	root, out, _ := loginCmd(t, "s3cr3t",
+		"--renew", "--context", "acme", "--product", "jira",
+		"--client-secret-stdin",
+		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
+	err := root.Execute()
+	if err == nil {
+		t.Fatalf("--renew --product jira on a Bitbucket-OAuth context must not succeed; stdout was %q", out.String())
+	}
+	if code := exitcode.From(err); code != exitcode.Error {
+		t.Fatalf("exit %d, want 1", code)
+	}
+	if !strings.Contains(err.Error(), "jira") {
+		t.Fatalf("the error must name the product that cannot be renewed here, got %q", err.Error())
+	}
+	// The way out it offers has to be a command that works on *this*
+	// context: a Bitbucket-only context has neither site nor email, and an
+	// API-token login refuses without both, so `atl login --product jira`
+	// on its own would be advice that cannot work.
+	for _, want := range []string{"--context acme", "--product jira", "--site ", "--email "} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the way out must carry %q for a context with no site and no email, got %q", want, err.Error())
+		}
+	}
+	if strings.Contains(out.String(), "Logged in") {
+		t.Fatalf("nothing may report a successful login here, got %q", out.String())
+	}
+	if got, _ := st.Get(store.OAuthKey("acme", bbFP, store.KindRefresh)); got != "bb-refresh-0" {
+		t.Fatalf("the Bitbucket refresh token rotated to %q: a --product jira renew must not touch the Bitbucket grant", got)
+	}
+	path, err := config.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := cfg.Contexts["acme"].Products["jira"]; exists {
+		t.Fatal("--renew must not enrol a product the context never had")
+	}
+}
+
+// TestLoginRenewTwoProductsOfDifferentKindsIsRefused pins the other half of
+// R3-1's rule: on a mixed context, naming a 3LO product and a Bitbucket
+// OAuth product in one --renew asks for two separate credentials to be
+// renewed by one run. Before fix round 4 this combination silently took
+// the Atlassian branch (oauthTargetsBitbucketOnly is false for two
+// products, so the explicit-selection case did not fire) and reported
+// success while the Bitbucket grant kept ageing.
+func TestLoginRenewTwoProductsOfDifferentKindsIsRefused(t *testing.T) {
+	_, port := setupOAuthLogin(t)
+	oldBBURL := bitbucketOAuthTokenURL
+	bitbucketOAuthTokenURL = "http://127.0.0.1:1/token"
+	t.Cleanup(func() { bitbucketOAuthTokenURL = oldBBURL })
+
+	writeConfigInPlace(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    bitbucket_workspace: ws
+    store: insecure
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        token_base: site
+        oauth:
+          client_id: client-1
+          scopes: [read:jira-work, offline_access]
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`)
+	st := openInsecureStore(t)
+	bbFP := store.Fingerprint("bb-client-1")
+	if err := st.Set(store.OAuthKey("acme", bbFP, store.KindRefresh), "bb-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+
+	root, out, _ := loginCmd(t, "s3cr3t",
+		"--renew", "--context", "acme", "--product", "jira", "--product", "bitbucket",
+		"--client-secret-stdin",
+		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
+	err := root.Execute()
+	if err == nil {
+		t.Fatalf("one --renew cannot renew two different credential kinds; stdout was %q", out.String())
+	}
+	if !strings.Contains(err.Error(), kindAtlassianOAuth) || !strings.Contains(err.Error(), kindBitbucketOAuth) {
+		t.Fatalf("the error must name both kinds it cannot renew at once, got %q", err.Error())
+	}
+	if got, _ := st.Get(store.OAuthKey("acme", bbFP, store.KindRefresh)); got != "bb-refresh-0" {
+		t.Fatalf("nothing may rotate on a refused renew, got %q", got)
 	}
 }
 

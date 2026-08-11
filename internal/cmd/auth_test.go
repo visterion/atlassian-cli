@@ -646,6 +646,62 @@ contexts:
 	}
 }
 
+// TestLoginRenewProductBitbucketOnAMixed3LOAndAPITokenContextRenewsTheToken
+// is fix round 4's NEW-1-residual regression test. Spec line 424 blesses a
+// context that serves Jira over Atlassian 3LO and Bitbucket over a plain
+// API token. On exactly that shape, `--renew --product bitbucket` used to
+// hit `case f.renew && contextUsesOAuth(...)` — which fires on any context
+// holding a 3LO product and never looked at --product — and be refused by
+// oauthProducts ("Atlassian OAuth (3LO) does not authenticate against
+// Bitbucket"). Loud, but it left that Bitbucket API token with no way to
+// be renewed at all, against §3.5's "--renew übernimmt alles aus dem
+// bestehenden Kontext". The routing now reads the named product's recorded
+// credential_kind, so this lands on the ordinary API-token path.
+func TestLoginRenewProductBitbucketOnAMixed3LOAndAPITokenContextRenewsTheToken(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    store: insecure
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        token_base: site
+        oauth:
+          client_id: client-1
+      bitbucket:
+        credential_kind: api-token
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	if err := fake.Set(store.Key("acme", "bitbucket", store.KindRefresh), "old-token"); err != nil {
+		t.Fatal(err)
+	}
+	// Bitbucket is never probed (spec §4.3), so a probe here would mean
+	// the run went somewhere it had no business going.
+	stubProbe(t, product.KindClassicToken, errors.New("nothing may probe on a bitbucket-only renew"))
+
+	root := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, root, "new-token\n", "login", "--renew", "--product", "bitbucket", "--token-stdin"); err != nil {
+		t.Fatalf("--renew --product bitbucket on a 3LO+api-token context: %v", err)
+	}
+	if got, err := fake.Get(store.Key("acme", "bitbucket", store.KindRefresh)); err != nil || got != "new-token" {
+		t.Fatalf("bitbucket credential = %q, %v; want the renewed api token", got, err)
+	}
+	cc := loadWrittenConfig(t).Contexts["acme"]
+	if pc := cc.Products["bitbucket"]; pc == nil || pc.CredentialKind != kindAPIToken {
+		t.Fatalf("products.bitbucket.credential_kind = %+v, want %q", pc, kindAPIToken)
+	}
+	// The Jira 3LO grant is not what was asked for and must be untouched.
+	if pc := cc.Products["jira"]; pc == nil || pc.CredentialKind != kindAtlassianOAuth {
+		t.Fatalf("products.jira.credential_kind = %+v, want %q: a bitbucket renew must not rewrite the 3LO product", pc, kindAtlassianOAuth)
+	}
+}
+
 // TestLoginNeverAcceptsATokenAsAnArgument pins §4.7 at the flag level: no
 // flag exists that would put a secret in argv, where /proc/<pid>/cmdline
 // makes it readable by any process of the same user.

@@ -182,25 +182,63 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 	// Bitbucket branch without saying so explicitly.
 	//
 	// The explicit-selection case also has to consult the context, not
-	// just the flag (fix round 3, NEW-1): oauthTargetsBitbucketOnly is a
-	// flag-only predicate (it parses --product, nothing else), so without
-	// the contextUsesBitbucketOAuth conjunct here, --renew --product
-	// bitbucket on a context whose bitbucket product is a plain api-token
-	// — the documented default for Bitbucket (this file's own --oauth
-	// help) — was forced into the Bitbucket *OAuth* route regardless,
-	// demanding a consumer client id the user never registered and never
-	// asked for. --renew is supposed to take everything, including which
-	// kind of credential a product uses, from the context (spec §3.5:
-	// "atl login --renew übernimmt alles aus dem bestehenden Kontext");
-	// this predicate now actually reads that instead of overriding it.
+	// just the flag (fix round 3, NEW-1): a flag-only predicate over
+	// --product forced --renew --product bitbucket on a context whose
+	// bitbucket product is a plain api-token — the documented default for
+	// Bitbucket (this file's own --oauth help) — into the Bitbucket *OAuth*
+	// route regardless, demanding a consumer client id the user never
+	// registered and never asked for. --renew is supposed to take
+	// everything, including which kind of credential a product uses, from
+	// the context (spec §3.5: "atl login --renew übernimmt alles aus dem
+	// bestehenden Kontext").
+	//
+	// Fix round 4 (R3-1) makes that symmetric. Round 3 taught only the
+	// Bitbucket-selecting case to read the context; every other --renew
+	// case still ignored --product entirely, so on a Bitbucket-OAuth-only
+	// context `atl login --renew --product jira` printed "Logged in …
+	// via Bitbucket OAuth", rotated the Bitbucket grant and exited 0 —
+	// a flag no code reads, and a success line naming a provider the user
+	// did not ask for. The routing now derives the route from *what the
+	// context records for the products --product names*, which is the only
+	// reading of §3.5 under which the flag means anything:
+	//
+	//   - one credential kind across the named products → that kind's
+	//     route (bitbucket-oauth, atlassian-oauth, or the ordinary
+	//     API-token path below the switch);
+	//   - a named product this context does not have → a loud error, not
+	//     a silent creation: --renew renews, it does not enrol;
+	//   - named products of different kinds → a loud error, because one
+	//     invocation renews one credential.
+	//
+	// This also settles round 3's row 12 (NEW-1-residual): on the shape
+	// spec line 424 blesses — jira over 3LO, bitbucket over an api-token —
+	// `--renew --product bitbucket` used to hit the Atlassian case and be
+	// refused, leaving that Bitbucket token unrenewable; it now falls
+	// through to the API-token path that can actually renew it.
+	//
+	// Bare --renew (no --product) keeps the round-2 order below: a mixed
+	// context defaults to the Atlassian 3LO grant it used before Task 12
+	// could reach Bitbucket OAuth at all, and only a context with no 3LO
+	// product reaches the Bitbucket branch without saying so explicitly.
 	name := contextName(cmd, cfg)
 	switch {
 	case f.oauth && oauthTargetsBitbucketOnly(f):
 		return runBitbucketOAuthLogin(cmd, f)
 	case f.oauth:
 		return runOAuthLogin(cmd, f)
-	case f.renew && oauthTargetsBitbucketOnly(f) && contextUsesBitbucketOAuth(cfg, name):
-		return runBitbucketOAuthLogin(cmd, f)
+	case f.renew && len(f.products) > 0:
+		kind, err := renewSelectionKind(cfg, name, f)
+		if err != nil {
+			return err
+		}
+		switch kind {
+		case kindBitbucketOAuth:
+			return runBitbucketOAuthLogin(cmd, f)
+		case kindAtlassianOAuth:
+			return runOAuthLogin(cmd, f)
+		}
+		// kindAPIToken, or a context loginContext will reject anyway:
+		// fall out of the switch into the API-token path below.
 	case f.renew && contextUsesOAuth(cfg, name):
 		return runOAuthLogin(cmd, f)
 	case f.renew && contextUsesBitbucketOAuth(cfg, name):
@@ -402,6 +440,81 @@ func contextUsesBitbucketOAuth(cfg *config.File, name string) bool {
 	// the way contextUsesOAuth's loop does is only safe there because
 	// productsOf already filtered out the nils.
 	return productConfig(cc, product.Bitbucket).CredentialKind == kindBitbucketOAuth
+}
+
+// renewSelectionKind answers which credential kind `--renew --product …`
+// selected, by reading what the context records for the named products —
+// never by reading the flag alone (fix round 4, R3-1; fix round 3, NEW-1).
+// The caller routes the two OAuth kinds; every other answer — kindAPIToken,
+// or the empty string when there is no context to read — falls through to
+// the ordinary API-token path. An unrecorded credential_kind is read as an
+// API token, the same reading allAPIToken makes.
+//
+// It is only called with --renew and at least one --product.
+func renewSelectionKind(cfg *config.File, name string, f *loginFlags) (string, error) {
+	ps, err := parseProducts(f.products)
+	if err != nil {
+		return "", exitcode.NewError(err)
+	}
+	cc := cfg.Contexts[name]
+	if cc == nil {
+		// loginContext reports an unnamed or unknown context with the
+		// message that says what to do about it; there is nothing to
+		// decide from a context that does not exist.
+		return "", nil
+	}
+	var kinds []string
+	for _, p := range ps {
+		pc, ok := cc.Products[string(p)]
+		if !ok || pc == nil {
+			// Enrolling a new product is a login, not a renewal. Doing it
+			// silently is what let `--renew --product jira` on a
+			// Bitbucket-only context look like it had configured Jira.
+			return "", exitcode.NewError(fmt.Errorf("--renew renews what context %q already has, and it has no %s credential (it is configured for %s): run `%s` to add one", name, p, joinProducts(productsOf(cc)), enrolCommand(name, cc, p)))
+		}
+		kind := pc.CredentialKind
+		if kind == "" {
+			kind = kindAPIToken
+		}
+		if !containsString(kinds, kind) {
+			kinds = append(kinds, kind)
+		}
+	}
+	if len(kinds) > 1 {
+		// Two kinds means two separate credentials — a 3LO grant and a
+		// Bitbucket consumer, say — and one run renews one of them. Picking
+		// either silently would leave the other unrenewed while reporting
+		// success.
+		return "", exitcode.NewError(fmt.Errorf("context %q authenticates %s with different credential kinds (%s), and one --renew renews one credential: run it once per --product", name, joinProducts(ps), strings.Join(kinds, " and ")))
+	}
+	return kinds[0], nil
+}
+
+// enrolCommand spells the login that would add product p to context cc,
+// including the flags that login would otherwise stop on. Printing the bare
+// `atl login --product jira` would be advice that cannot work on the very
+// context this message is about: a Bitbucket-only context has no site and
+// often no email, and an API-token login refuses without both (§4.4's
+// headless recipe passes exactly these). The placeholders are the only
+// values atl cannot know.
+func enrolCommand(name string, cc *config.Context, p product.Product) string {
+	cmd := fmt.Sprintf("atl login --context %s --product %s", name, p)
+	if needsSite([]product.Product{p}) && contextSite(cc) == "" {
+		cmd += " --site <host>"
+	}
+	if contextEmail(cc) == "" {
+		cmd += " --email <you@example.com>"
+	}
+	return cmd
+}
+
+func containsString(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 // oauthTargetsBitbucketOnly reports whether --oauth was combined with
