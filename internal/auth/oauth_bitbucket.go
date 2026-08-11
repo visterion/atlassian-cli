@@ -287,7 +287,22 @@ func (a *bitbucketOAuth) persist(res *TokenResponse) error {
 	now := a.opts.Now()
 	if res.RefreshToken != "" {
 		if err := a.opts.Store.Set(a.key(store.KindRefresh), res.RefreshToken); err != nil {
-			return exitcode.NewError(fmt.Errorf("the Bitbucket token endpoint issued a new refresh token for context %q but it could not be stored (%w); the previous one is now disabled, so run `atl login --renew --context %[1]s`", a.opts.Context, err))
+			// --product bitbucket is not optional decoration here (fix
+			// round 4, R3-2): a context is allowed to serve Jira over
+			// Atlassian 3LO *and* Bitbucket over its own OAuth at once
+			// (spec line 424), and on such a mixed context a bare
+			// `atl login --renew --context X` takes internal/cmd's
+			// Atlassian case and renews the 3LO grant while leaving
+			// Bitbucket untouched — pinned by
+			// TestLoginRenewOnAMixedContextStaysOnAtlassian3LO. At the
+			// moment this message is printed the Bitbucket refresh token
+			// has already been disabled by the rotation, so advice that
+			// renews the wrong provider leaves the user locked out of
+			// Bitbucket with nothing to show for it. --product bitbucket
+			// selects the Bitbucket route on a mixed *and* on a pure
+			// Bitbucket-OAuth context (TestLoginRenewProductBitbucketOn-
+			// AMixedContextTakesBitbucketOAuthRoute).
+			return exitcode.NewError(fmt.Errorf("the Bitbucket token endpoint issued a new refresh token for context %q but it could not be stored (%w); the previous one is now disabled, so run `atl login --renew --context %[1]s --product bitbucket`", a.opts.Context, err))
 		}
 	}
 

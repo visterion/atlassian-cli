@@ -660,7 +660,24 @@ func runBitbucketOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 	if workspace != "" {
 		fmt.Fprintf(out, "Bitbucket workspace: %s\n", workspace)
 	} else {
-		fmt.Fprintln(out, "No Bitbucket workspace recorded; `atl bitbucket` commands need one — set it with `atl login --renew --bitbucket-workspace <workspace>` or `atl context set <context> bitbucket_workspace <workspace>`.")
+		// Both halves of this line were commands that cannot work (fix
+		// round 4, R3-2's own sweep for further sites of the class):
+		//
+		//   - `atl login --renew` without --product bitbucket: this line
+		//     is printed on a context that may also serve Jira over
+		//     Atlassian 3LO (spec line 424), and a bare --renew on such a
+		//     context takes runLogin's Atlassian case, which never writes
+		//     BitbucketWorkspace — so --bitbucket-workspace would be read
+		//     by nobody and the workspace would still be missing.
+		//   - `atl context set …`: there is no such subcommand at all.
+		//     `atl context` has list/use/show/create/delete/rename/
+		//     refresh-cloudid (context.go); the writable config keys live
+		//     under `atl config set contexts.<name>.bitbucket_workspace`
+		//     (config.go's contextFields).
+		//
+		// TestBitbucketOAuthLoginWithoutWorkspacePrintsCommandsThatWork
+		// runs both printed commands instead of matching their text.
+		fmt.Fprintf(out, "No Bitbucket workspace recorded; `atl bitbucket` commands need one — set it with `atl login --renew --context %s --product bitbucket --bitbucket-workspace <workspace>` or `atl config set contexts.%[1]s.bitbucket_workspace <workspace>`.\n", name)
 	}
 	fmt.Fprintln(out, "The access token expires in two hours and refreshes automatically in the background; unlike Atlassian 3LO there is no separate expiry warning for it (spec §3.5).")
 	return nil

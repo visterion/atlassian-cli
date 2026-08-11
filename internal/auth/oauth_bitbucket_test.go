@@ -599,8 +599,14 @@ func TestBitbucketOAuthRefreshTokenStoreFailureNamesTheRenewPath(t *testing.T) {
 	if code := exitcode.From(applyErr); code != exitcode.Error {
 		t.Fatalf("exit %d, want 1: a store failure is not an authentication verdict", code)
 	}
-	if !strings.Contains(applyErr.Error(), "atl login --renew --context acme") {
-		t.Fatalf("the message must name the --renew path, not a fresh --oauth login, got %q", applyErr.Error())
+	// The full command, not the "atl login --renew --context acme" prefix
+	// this test asserted before fix round 4: that prefix is a substring of
+	// both the correct hint and the wrong one, which is precisely how the
+	// wrong one shipped. On a mixed context (Jira 3LO + Bitbucket OAuth)
+	// the bare form renews Atlassian and leaves the just-disabled Bitbucket
+	// refresh token dead, so --product bitbucket is load-bearing (R3-2).
+	if !strings.Contains(applyErr.Error(), "atl login --renew --context acme --product bitbucket") {
+		t.Fatalf("the message must name the Bitbucket-selecting --renew command, got %q", applyErr.Error())
 	}
 }
 

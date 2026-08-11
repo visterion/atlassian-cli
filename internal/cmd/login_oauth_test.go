@@ -396,6 +396,105 @@ func TestBitbucketOAuthLoginWritesWhatItLearned(t *testing.T) {
 	}
 }
 
+// backtickedCommands returns every `…`-quoted command in s, so a test can
+// run the advice a message prints instead of matching its wording.
+func backtickedCommands(s string) []string {
+	var out []string
+	parts := strings.Split(s, "`")
+	for i := 1; i < len(parts); i += 2 {
+		out = append(out, parts[i])
+	}
+	return out
+}
+
+// TestBitbucketOAuthLoginWithoutWorkspacePrintsCommandsThatWork pins the
+// two commands runBitbucketOAuthLogin offers when no workspace was given.
+// Both were wrong before fix round 4 and neither was covered:
+//
+//   - `atl login --renew --bitbucket-workspace <workspace>` omitted
+//     --product bitbucket, so on a context that also serves Jira over
+//     Atlassian 3LO (spec line 424) it takes the Atlassian route, which
+//     never writes bitbucket_workspace — the flag would be read by nobody.
+//   - `atl context set <context> bitbucket_workspace <workspace>` names a
+//     subcommand that does not exist; `atl context` has no `set`.
+//
+// The test executes the printed config command rather than comparing its
+// text, so it fails on any command atl cannot actually run.
+func TestBitbucketOAuthLoginWithoutWorkspacePrintsCommandsThatWork(t *testing.T) {
+	_, port := setupBitbucketOAuthLogin(t)
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+
+	root, out, _ := loginCmd(t, "s3cr3t",
+		"--oauth", "--context", "acme", "--product", "bitbucket",
+		"--client-id", "bb-client-1", "--client-secret-stdin",
+		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
+	if err := root.Execute(); err != nil {
+		t.Fatalf("bitbucket oauth login: %v", err)
+	}
+	if !strings.Contains(out.String(), "No Bitbucket workspace recorded") {
+		t.Fatalf("a login without a workspace must say so, got %q", out.String())
+	}
+
+	// The alternative is picked structurally, not by the subcommand name:
+	// naming it here would let the message go back to a command atl does
+	// not have while this test still passed.
+	var renewCmd, configCmd string
+	for _, c := range backtickedCommands(out.String()) {
+		fields := strings.Fields(c)
+		switch {
+		case strings.HasPrefix(c, "atl login "):
+			renewCmd = c
+		case len(fields) >= 3 && fields[0] == "atl":
+			configCmd = c
+		}
+	}
+	if renewCmd == "" || configCmd == "" {
+		t.Fatalf("both ways to record the workspace must be offered, got %q", out.String())
+	}
+	// The renew half has to select the Bitbucket route explicitly; that it
+	// then reaches runBitbucketOAuthLogin on a mixed context is pinned by
+	// TestLoginRenewProductBitbucketOnAMixedContextTakesBitbucketOAuthRoute.
+	if !strings.Contains(renewCmd, "--product bitbucket") {
+		t.Fatalf("the --renew advice must select the Bitbucket route, got %q", renewCmd)
+	}
+	if !strings.Contains(renewCmd, "--context acme") {
+		t.Fatalf("the --renew advice must name the context it is about, got %q", renewCmd)
+	}
+
+	// Run the config half exactly as printed, with the placeholder filled
+	// in. A command atl does not have fails here.
+	args := strings.Fields(strings.Replace(configCmd, "<workspace>", "ws", 1))
+	if args[0] != "atl" {
+		t.Fatalf("advice %q does not start with atl", configCmd)
+	}
+	cfgRoot := &cobra.Command{Use: "atl", SilenceUsage: true, SilenceErrors: true}
+	cfgRoot.PersistentFlags().String("context", "", "")
+	cfgRoot.PersistentFlags().Bool("json", false, "")
+	RegisterStoreFlags(cfgRoot.PersistentFlags())
+	cfgRoot.AddCommand(NewConfigCommand(), NewContextCommand())
+	var cfgOut strings.Builder
+	cfgRoot.SetOut(&cfgOut)
+	cfgRoot.SetErr(&cfgOut)
+	cfgRoot.SetArgs(args[1:])
+	if err := cfgRoot.Execute(); err != nil {
+		t.Fatalf("the printed command %q does not work: %v (%s)", configCmd, err, cfgOut.String())
+	}
+
+	path, err := config.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Contexts["acme"].BitbucketWorkspace; got != "ws" {
+		t.Fatalf("bitbucket_workspace = %q after running the printed command, want ws", got)
+	}
+}
+
 // TestLoginRenewKeepsABitbucketOAuthContextOnTheBitbucketPath is
 // TestLoginRenewKeepsAnOAuthContextOnTheOAuthPath's Bitbucket counterpart:
 // `atl login --renew` on an existing bitbucket-oauth context must stay on
