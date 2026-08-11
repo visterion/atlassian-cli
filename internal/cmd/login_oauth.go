@@ -676,7 +676,13 @@ func runBitbucketOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 		//     (config.go's contextFields).
 		//
 		// TestBitbucketOAuthLoginWithoutWorkspacePrintsCommandsThatWork
-		// runs both printed commands instead of matching their text.
+		// extracts both printed commands and *runs* the config one
+		// instead of matching its text. The renew one is not run there —
+		// it would need a second browser flow — so that half is checked
+		// for the flags that make it select this provider, and the fact
+		// that those flags reach runBitbucketOAuthLogin on a mixed
+		// context is pinned separately by
+		// TestLoginRenewProductBitbucketOnAMixedContextTakesBitbucketOAuthRoute.
 		fmt.Fprintf(out, "No Bitbucket workspace recorded; `atl bitbucket` commands need one — set it with `atl login --renew --context %s --product bitbucket --bitbucket-workspace <workspace>` or `atl config set contexts.%[1]s.bitbucket_workspace <workspace>`.\n", name)
 	}
 	fmt.Fprintln(out, "The access token expires in two hours and refreshes automatically in the background; unlike Atlassian 3LO there is no separate expiry warning for it (spec §3.5).")
