@@ -598,6 +598,54 @@ func TestLoginRenewReusesTheContext(t *testing.T) {
 	}
 }
 
+// TestLoginRenewProductBitbucketOnAPITokenContextRenewsTheAPIToken is fix
+// round 3's NEW-1 regression test and NEW-2's negative discriminator for
+// auth.go's explicit-selection routing case
+// (f.renew && oauthTargetsBitbucketOnly(f) && contextUsesBitbucketOAuth(...)).
+//
+// oauthTargetsBitbucketOnly is a flag-only predicate: it parses --product
+// and never looks at the context's recorded credential_kind. Without the
+// contextUsesBitbucketOAuth conjunct, --renew --product bitbucket on a
+// context whose bitbucket product is a plain api-token — the documented
+// default for Bitbucket (this file's own --oauth help text) — was forced
+// into the Bitbucket *OAuth* route regardless, demanding a consumer client
+// id the user never registered. --renew is supposed to take everything,
+// including which kind of credential a product uses, from the context
+// (spec §3.5): this test proves an api-token Bitbucket context can still
+// be renewed the ordinary way with --product bitbucket named explicitly,
+// which is exactly the combination the bug broke.
+func TestLoginRenewProductBitbucketOnAPITokenContextRenewsTheAPIToken(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: bb
+contexts:
+  bb:
+    email: me@example.com
+    store: insecure
+    products:
+      bitbucket:
+        credential_kind: api-token
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	if err := fake.Set(store.Key("bb", "bitbucket", store.KindRefresh), "old-token"); err != nil {
+		t.Fatal(err)
+	}
+
+	root := testRoot(t, NewLoginCommand())
+	if _, _, err := runCommand(t, root, "new-token\n", "login", "--context", "bb", "--renew", "--product", "bitbucket", "--token-stdin"); err != nil {
+		t.Fatalf("--renew --product bitbucket on an api-token context: %v", err)
+	}
+	got, err := fake.Get(store.Key("bb", "bitbucket", store.KindRefresh))
+	if err != nil || got != "new-token" {
+		t.Fatalf("bitbucket credential = %q, %v; want the renewed api token — a route into Bitbucket OAuth would have failed on a missing --client-id instead", got, err)
+	}
+	pc := loadWrittenConfig(t).Contexts["bb"].Products["bitbucket"]
+	if pc == nil || pc.CredentialKind != kindAPIToken {
+		t.Fatalf("products.bitbucket.credential_kind = %+v, want %q: --renew must not silently switch the credential kind", pc, kindAPIToken)
+	}
+}
+
 // TestLoginNeverAcceptsATokenAsAnArgument pins §4.7 at the flag level: no
 // flag exists that would put a secret in argv, where /proc/<pid>/cmdline
 // makes it readable by any process of the same user.

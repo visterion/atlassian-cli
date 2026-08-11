@@ -180,13 +180,26 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 	// context's default --renew behaviour is unchanged by this feature.
 	// Only a context with no Atlassian 3LO product at all reaches the
 	// Bitbucket branch without saying so explicitly.
+	//
+	// The explicit-selection case also has to consult the context, not
+	// just the flag (fix round 3, NEW-1): oauthTargetsBitbucketOnly is a
+	// flag-only predicate (it parses --product, nothing else), so without
+	// the contextUsesBitbucketOAuth conjunct here, --renew --product
+	// bitbucket on a context whose bitbucket product is a plain api-token
+	// — the documented default for Bitbucket (this file's own --oauth
+	// help) — was forced into the Bitbucket *OAuth* route regardless,
+	// demanding a consumer client id the user never registered and never
+	// asked for. --renew is supposed to take everything, including which
+	// kind of credential a product uses, from the context (spec §3.5:
+	// "atl login --renew übernimmt alles aus dem bestehenden Kontext");
+	// this predicate now actually reads that instead of overriding it.
 	name := contextName(cmd, cfg)
 	switch {
 	case f.oauth && oauthTargetsBitbucketOnly(f):
 		return runBitbucketOAuthLogin(cmd, f)
 	case f.oauth:
 		return runOAuthLogin(cmd, f)
-	case f.renew && oauthTargetsBitbucketOnly(f):
+	case f.renew && oauthTargetsBitbucketOnly(f) && contextUsesBitbucketOAuth(cfg, name):
 		return runBitbucketOAuthLogin(cmd, f)
 	case f.renew && contextUsesOAuth(cfg, name):
 		return runOAuthLogin(cmd, f)
