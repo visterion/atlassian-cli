@@ -274,7 +274,13 @@ func (a *atlassianOAuth) persist(res *TokenResponse) error {
 	now := a.opts.Now()
 	if res.RefreshToken != "" {
 		if err := a.opts.Store.Set(a.key(store.KindRefresh), res.RefreshToken); err != nil {
-			return exitcode.NewError(fmt.Errorf("the token endpoint issued a new refresh token for %s but it could not be stored (%w); the previous one is now disabled, so retry within Atlassian's 10-minute reuse leeway or run `atl login --oauth --renew`", a.opts.Product, err))
+			// --context, because a.opts.Context is right here and the
+			// user's current context need not be the one whose grant just
+			// rotated (fix round 5, NEW-6); --product for the same reason
+			// the Bitbucket provider's counterpart carries it: a context
+			// may serve several products across two OAuth systems (spec
+			// line 424), and only the named product picks this grant.
+			return exitcode.NewError(fmt.Errorf("the token endpoint issued a new refresh token for %s but it could not be stored (%w); the previous one is now disabled, so retry within Atlassian's 10-minute reuse leeway or run `atl login --renew --context %s --product %[1]s`", a.opts.Product, err, a.opts.Context))
 		}
 	}
 

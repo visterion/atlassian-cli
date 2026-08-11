@@ -824,6 +824,129 @@ func TestResolveTargetWarnsBeforeAnApiTokenExpires(t *testing.T) {
 	}
 }
 
+// TestExpiryWarningAdvisesACommandThatRenewsTheRightProduct is fix round
+// 5's NEW-6 regression test, and it applies round 4's technique: the
+// command the warning prints is extracted from stderr and **run**, not
+// compared as text.
+//
+// The shape is the one that broke: `jira: api-token` (expiring, so the
+// warning fires) plus `bitbucket: bitbucket-oauth`. A bare
+// `atl login --renew` on it takes the Bitbucket OAuth route — nothing in
+// the context makes it prefer Jira — so a warning about an expiring *Jira*
+// API token used to advise a command that launches a *Bitbucket* browser
+// flow and dies on a missing --client-id. warnTokenExpiry knows the
+// context and the product; the command now names both.
+func TestExpiryWarningAdvisesACommandThatRenewsTheRightProduct(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+        token_expires_at: 2026-08-15T00:00:00Z
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	if err := fake.Set(store.Key("acme", "jira", store.KindRefresh), "old-token"); err != nil {
+		t.Fatal(err)
+	}
+	bbKey := store.OAuthKey("acme", store.Fingerprint("bb-client-1"), store.KindRefresh)
+	if err := fake.Set(bbKey, "bb-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+	prev := timeNow
+	timeNow = func() time.Time { return time.Date(2026, 8, 9, 0, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { timeNow = prev })
+	stubProbe(t, product.KindClassicToken, nil)
+
+	// `atl auth status` is one of the callers of warnTokenExpiry; the other
+	// is resolveTarget, on every credential-using command.
+	_, stderr, _ := runCommand(t, testRoot(t, newAuthStatusCommand()), "", "status")
+	if !strings.Contains(stderr, "expires in 6 days") {
+		t.Fatalf("stderr = %q, want the expiry warning", stderr)
+	}
+	var advised string
+	for _, c := range backtickedCommands(stderr) {
+		if strings.HasPrefix(c, "atl login") {
+			advised = c
+		}
+	}
+	if advised == "" {
+		t.Fatalf("the warning must name a way out, got %q", stderr)
+	}
+
+	// Run it. The only addition is --token-stdin: a terminal would prompt
+	// for the token, and a test has no terminal (§4.7 forbids passing it in
+	// argv either way).
+	args := strings.Fields(advised)
+	if args[0] != "atl" {
+		t.Fatalf("advice %q does not start with atl", advised)
+	}
+	args = append(args[1:], "--token-stdin")
+	if _, _, err := runCommand(t, testRoot(t, NewLoginCommand()), "new-token\n", args...); err != nil {
+		t.Fatalf("the advised command %q does not renew the token it warned about: %v", advised, err)
+	}
+	if got, err := fake.Get(store.Key("acme", "jira", store.KindRefresh)); err != nil || got != "new-token" {
+		t.Fatalf("jira credential = %q, %v; the advice must renew the product it warned about", got, err)
+	}
+	if got, _ := fake.Get(bbKey); got != "bb-refresh-0" {
+		t.Fatalf("the Bitbucket grant was touched (%q): a Jira token warning must not steer at Bitbucket", got)
+	}
+}
+
+// TestWhoamiRejectionAdvisesTheContextAndProductItIsAbout pins the same
+// class at runWhoami's 401/403 (fix round 5, NEW-6): the message already
+// names the context and the product, so the command it prints has to name
+// them too — a bare `atl login --renew` renews whatever the *current*
+// context's provider order picks, which on the shape above is a different
+// provider entirely. The command's form is executed for real in
+// TestExpiryWarningAdvisesACommandThatRenewsTheRightProduct; both call
+// renewCommand.
+func TestWhoamiRejectionAdvisesTheContextAndProductItIsAbout(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_STORE", "")
+	useFakeStore(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+
+	resolve := func(cmd *cobra.Command, p product.Product) (*apiTarget, error) {
+		return &apiTarget{Client: srv.Client(), BaseURL: srv.URL, Auth: auth.NewAPIToken("me@example.com", "tok"), Site: "acme.atlassian.net"}, nil
+	}
+	_, _, err := runCommand(t, testRoot(t, newWhoamiCommand(resolve)), "", "whoami")
+	if err == nil {
+		t.Fatal("a rejected credential must fail")
+	}
+	if !strings.Contains(err.Error(), renewCommand("acme", product.Jira)) {
+		t.Fatalf("the way back must name the context and product it just reported on, got %q", err.Error())
+	}
+}
+
 // TestResolveTargetInventsNoExpiryWarning is the same wiring seen from the
 // other side: the same context without a recorded validity is silent.
 func TestResolveTargetInventsNoExpiryWarning(t *testing.T) {

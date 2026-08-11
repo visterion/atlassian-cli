@@ -489,6 +489,38 @@ func TestOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts(t *testing.T) 
 	}
 }
 
+// TestOAuthRefreshTokenStoreFailureNamesTheContextAndProduct is fix round
+// 5's NEW-6 regression test, the Atlassian counterpart of
+// TestBitbucketOAuthRefreshTokenStoreFailureNamesTheRenewPath. The message
+// used to say `atl login --oauth --renew` with no --context, although
+// a.opts.Context is right here: on a machine with several contexts that
+// renews whichever one happens to be current, and on a context serving two
+// OAuth systems (spec line 424) it does not say which grant it means.
+func TestOAuthRefreshTokenStoreFailureNamesTheContextAndProduct(t *testing.T) {
+	srv := newTokenServer(t, "refresh-0")
+	base := store.NewFake()
+	seedStore(t, base, "acme", "jira", "refresh-0", "s3cr3t")
+	st := &failingStore{Store: base, setErr: map[string]error{
+		oauthKey(store.KindRefresh): errors.New("keyring is full"),
+	}}
+	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
+		Context: "acme", Product: "jira", ClientID: "cid",
+		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
+		Client: srv.Client(), TokenURL: srv.tokenURL(), Allowlist: loopbackAllowed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	applyErr := a.Apply(req)
+	if applyErr == nil {
+		t.Fatal("a refresh token the store refuses to hold must fail the call")
+	}
+	if !strings.Contains(applyErr.Error(), "atl login --renew --context acme --product jira") {
+		t.Fatalf("the way back must name the context and the product whose grant just rotated, got %q", applyErr.Error())
+	}
+}
+
 // V-1's documented fallback: if the access token does not fit the keyring
 // blob limit, it is kept in process memory and every invocation rotates.
 // The rotation itself must still succeed — the alternative would be a CLI

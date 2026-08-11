@@ -503,6 +503,17 @@ func renewSelectionKind(cfg *config.File, name string, f *loginFlags) (string, e
 	return kinds[0], nil
 }
 
+// renewCommand spells the renewal of one product's credential in one
+// context. Both callers used to print a bare `atl login --renew` (fix round
+// 5, NEW-6), which reads the *current* context and, without --product, the
+// context's providers in a fixed order: on `jira: api-token` +
+// `bitbucket: bitbucket-oauth` a warning about an expiring Jira API token
+// advised a command that launches a Bitbucket browser flow and fails on a
+// missing --client-id. Naming both is what round 4 made work.
+func renewCommand(ctxName string, p product.Product) string {
+	return fmt.Sprintf("atl login --renew --context %s --product %s", ctxName, p)
+}
+
 // enrolCommand spells the login that would add product p to context cc,
 // including the flags that login would otherwise stop on. Printing the bare
 // `atl login --product jira` would be advice that cannot work on the very
@@ -1277,7 +1288,11 @@ func runWhoami(cmd *cobra.Command, resolve targetResolver) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return exitcode.NewAuth(fmt.Errorf("context %q: the stored %s credential was rejected (%d): run atl login --renew", name, p, resp.StatusCode))
+		// The command names the context and the product it is about
+		// (fix round 5, NEW-6): this one already knew both, and a bare
+		// --renew would renew whatever the *current* context's first
+		// provider happens to be.
+		return exitcode.NewAuth(fmt.Errorf("context %q: the stored %s credential was rejected (%d): run `%s`", name, p, resp.StatusCode, renewCommand(name, p)))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return exitcode.NewError(fmt.Errorf("asking %s who you are: %s answered %d", p, target.BaseURL+path, resp.StatusCode))
@@ -1373,12 +1388,12 @@ func warnTokenExpiry(w io.Writer, ctxName string, p product.Product, pc *config.
 		return
 	}
 	if left < 0 {
-		fmt.Fprintf(w, "atl: the %s API token in context %q expired on %s; run `atl login --renew`\n",
-			p, ctxName, pc.TokenExpiresAt.Format("2006-01-02"))
+		fmt.Fprintf(w, "atl: the %s API token in context %q expired on %s; run `%s`\n",
+			p, ctxName, pc.TokenExpiresAt.Format("2006-01-02"), renewCommand(ctxName, p))
 		return
 	}
-	fmt.Fprintf(w, "atl: the %s API token in context %q expires in %d days (%s); run `atl login --renew`\n",
-		p, ctxName, int(left.Hours()/24), pc.TokenExpiresAt.Format("2006-01-02"))
+	fmt.Fprintf(w, "atl: the %s API token in context %q expires in %d days (%s); run `%s`\n",
+		p, ctxName, int(left.Hours()/24), pc.TokenExpiresAt.Format("2006-01-02"), renewCommand(ctxName, p))
 }
 
 // timeNow is indirected so expiry tests do not have to wait or use dates
