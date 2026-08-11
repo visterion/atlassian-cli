@@ -581,6 +581,89 @@ contexts:
 	}
 }
 
+// TestLoginRenewProductBitbucketOnAMixedContextTakesBitbucketOAuthRoute is
+// fix round 3's NEW-2 positive discriminator, complementing
+// TestLoginRenewOnAMixedContextStaysOnAtlassian3LO (the bare --renew case,
+// which correctly stays on Atlassian) and
+// TestLoginRenewProductBitbucketOnAPITokenContextRenewsTheAPIToken
+// (auth_test.go; the api-token case, which must never take this route at
+// all). On the exact same kind of mixed context — Jira over Atlassian
+// 3LO, Bitbucket over its own OAuth — an explicit --renew --product
+// bitbucket must steer at the Bitbucket grant instead of falling through
+// to contextUsesOAuth's Atlassian branch.
+//
+// This is what actually exercises runLogin's explicit-selection case
+// end to end with it evaluating true: without it (or with it deleted
+// outright), a mixed context has an Atlassian 3LO product, so
+// contextUsesOAuth would still win and this test would see the Atlassian
+// route instead — proving the case is reachable and needed, not just its
+// added contextUsesBitbucketOAuth conjunct (NEW-1's fix, pinned
+// separately).
+func TestLoginRenewProductBitbucketOnAMixedContextTakesBitbucketOAuthRoute(t *testing.T) {
+	writeConfig(t, "")
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_STORE", "insecure")
+	t.Setenv("ATL_STORE_FILE", filepath.Join(configDir(t), "credentials.json"))
+	var calls atomic.Int64
+	fakeBitbucketTokenEndpoint(t, &calls)
+	port := freePort(t)
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+
+	writeConfigInPlace(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    bitbucket_workspace: ws
+    store: insecure
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        oauth:
+          client_id: client-1
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`)
+	st := openInsecureStore(t)
+	bbFP := store.Fingerprint("bb-client-1")
+	if err := st.Set(store.OAuthKey("acme", bbFP, store.KindRefresh), "bb-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+	jiraFP := store.Fingerprint("client-1")
+	if err := st.Set(store.OAuthKey("acme", jiraFP, store.KindRefresh), "jira-refresh-0"); err != nil {
+		t.Fatal(err)
+	}
+
+	root, out, _ := loginCmd(t, "s3cr3t",
+		"--renew", "--context", "acme", "--product", "bitbucket",
+		"--client-secret-stdin",
+		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
+	if err := root.Execute(); err != nil {
+		t.Fatalf("--renew --product bitbucket on a mixed context: %v", err)
+	}
+	if !strings.Contains(out.String(), "Bitbucket OAuth") {
+		t.Fatalf("explicit --product bitbucket must take the Bitbucket route, got stdout %q", out.String())
+	}
+	if strings.Contains(out.String(), "Atlassian OAuth") {
+		t.Fatal("explicit --product bitbucket must not take the Atlassian route instead")
+	}
+
+	// The Bitbucket grant rotated; the Jira grant, untouched by this
+	// invocation, did not.
+	if got, _ := st.Get(store.OAuthKey("acme", bbFP, store.KindRefresh)); got != "bb-refresh-1" {
+		t.Fatalf("the Bitbucket refresh token = %q, want the rotated one: the renew did not reach the Bitbucket route", got)
+	}
+	if got, _ := st.Get(store.OAuthKey("acme", jiraFP, store.KindRefresh)); got != "jira-refresh-0" {
+		t.Fatalf("the Jira refresh token changed to %q: a Bitbucket-scoped renew must not touch it", got)
+	}
+}
+
 // TestLoginHelpDoesNotClaimAtlassianOAuthCoversBitbucket is fix round 2's
 // N-5(c) regression test. Before this round, `atl login`'s Long text said
 // an API token is the way to go "for Bitbucket, which Atlassian OAuth does
