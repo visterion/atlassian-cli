@@ -220,7 +220,20 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 	// context defaults to the Atlassian 3LO grant it used before Task 12
 	// could reach Bitbucket OAuth at all, and only a context with no 3LO
 	// product reaches the Bitbucket branch without saying so explicitly.
-	name := contextName(cmd, cfg)
+	//
+	// The name is resolved with loginContext's own derivation, not with a
+	// bare contextName (fix round 5, NEW-5). They used to differ: the
+	// switch read only --context and current-context, while loginContext
+	// also derives the name from --site. With no current context,
+	// `atl login --renew --site acme.atlassian.net --token-stdin` therefore
+	// saw name == "", every f.renew predicate below was false, and the run
+	// landed on the API-token path with a fully resolved 3LO context —
+	// silently rewriting credential_kind to api-token and reporting
+	// success. That is exactly the harm
+	// TestLoginRenewKeepsAnOAuthContextOnTheOAuthPath exists to prevent,
+	// walked around through a second name-resolution path, so there is now
+	// only one.
+	name := loginContextName(cmd, cfg, f)
 	switch {
 	case f.oauth && oauthTargetsBitbucketOnly(f):
 		return runBitbucketOAuthLogin(cmd, f)
@@ -623,10 +636,7 @@ func (u *storeUndo) rollback(st store.Store) {
 // existing entry, if any. --renew insists the context already exists,
 // because its whole purpose is to reuse what is recorded there (§3.5).
 func loginContext(cmd *cobra.Command, cfg *config.File, f *loginFlags) (string, *config.Context, error) {
-	name := contextName(cmd, cfg)
-	if name == "" && f.site != "" {
-		name = deriveContextName(f.site)
-	}
+	name := loginContextName(cmd, cfg, f)
 	if f.renew && name == "" {
 		return "", nil, exitcode.NewError(errors.New("--renew needs an existing context: pass --context NAME or set a current context"))
 	}
@@ -641,6 +651,19 @@ func loginContext(cmd *cobra.Command, cfg *config.File, f *loginFlags) (string, 
 		return "", nil, exitcode.NewError(fmt.Errorf("--renew: no context %q to renew; run atl login without --renew first", name))
 	}
 	return name, existing, nil
+}
+
+// loginContextName is the one place a login resolves which context it is
+// about: --context or the current context, and otherwise the name --site
+// implies. Both runLogin's routing switch and loginContext call it, because
+// when they each had their own answer the switch routed a --site-named
+// context as if it did not exist (fix round 5, NEW-5).
+func loginContextName(cmd *cobra.Command, cfg *config.File, f *loginFlags) string {
+	name := contextName(cmd, cfg)
+	if name == "" && f.site != "" {
+		name = deriveContextName(f.site)
+	}
+	return name
 }
 
 // deriveContextName turns a site host into a context name: the first label

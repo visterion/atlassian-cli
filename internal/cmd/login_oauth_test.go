@@ -596,6 +596,75 @@ contexts:
 	}
 }
 
+// TestLoginRenewNamingTheContextByItsSiteStaysOnTheOAuthPath is fix round
+// 5's NEW-5 regression test. runLogin's routing switch resolved the context
+// name with contextName (--context or current-context only), while
+// loginContext *also* derives it from --site. With no current context,
+// `atl login --renew --site acme.atlassian.net --token-stdin` therefore saw
+// name == "" in the switch — every f.renew predicate false — and landed on
+// the API-token path with a fully resolved 3LO context, rewriting
+// credential_kind to api-token and exiting 0 with a success line. Same harm
+// as TestLoginRenewKeepsAnOAuthContextOnTheOAuthPath, reached through the
+// second name-resolution path rather than the first; both now share
+// loginContextName.
+//
+// The fixture has an empty current-context, which is what made the two
+// resolutions disagree.
+func TestLoginRenewNamingTheContextByItsSiteStaysOnTheOAuthPath(t *testing.T) {
+	_, port := setupOAuthLogin(t)
+	writeConfigInPlace(t, `version: 1
+current-context: ""
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    store: insecure
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        token_base: site
+        oauth:
+          client_id: client-1
+          scopes: [read:jira-work, offline_access]
+`)
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+	// The context carries an email, so the API-token path would run to
+	// completion rather than stopping on a missing flag: the bug's full
+	// harm — a silently rewritten credential_kind and exit 0 — is what the
+	// assertions below have to catch. A probe is the API-token path's
+	// fingerprint (§4.3), so it must stay at zero.
+	probes := stubProbe(t, product.KindScopedToken, nil)
+
+	root, out, _ := loginCmd(t, "s3cr3t",
+		"--renew", "--site", "acme.atlassian.net",
+		"--client-secret-stdin",
+		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
+	if err := root.Execute(); err != nil {
+		t.Fatalf("--renew --site on a 3LO context: %v", err)
+	}
+	if !strings.Contains(out.String(), "Atlassian OAuth") {
+		t.Fatalf("--renew --site must take the Atlassian 3LO route, got stdout %q", out.String())
+	}
+	if *probes != 0 {
+		t.Fatalf("the credential was probed %d times: only the API-token path probes, so this renew went the wrong way", *probes)
+	}
+	path, _ := config.Path()
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := cfg.Contexts["acme"].Products["jira"]
+	if pc.CredentialKind != kindAtlassianOAuth {
+		t.Fatalf("credential_kind became %q: naming the context by its site must not downgrade a 3LO context to an API token", pc.CredentialKind)
+	}
+	if _, err := openInsecureStore(t).Get(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh)); err != nil {
+		t.Fatalf("the renewed refresh token was not stored: %v", err)
+	}
+}
+
 // TestLoginRenewProductJiraOnAMixedContextTakesTheAtlassianRoute is the
 // positive half of R3-1's rule, and the discriminator for its
 // kindAtlassianOAuth arm: on a mixed context, naming the 3LO product must
