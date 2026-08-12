@@ -1380,7 +1380,7 @@ func TestWhoamiReportsAccountAndContext(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"accountId":"5b10a","displayName":"Vic","emailAddress":"me@example.com"}`))
+		_, _ = w.Write([]byte(`{"accountId":"5b10a","displayName":"Ada","emailAddress":"me@example.com"}`))
 	}))
 	defer srv.Close()
 
@@ -1405,7 +1405,7 @@ func TestWhoamiReportsAccountAndContext(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &info); err != nil {
 		t.Fatalf("whoami output is not JSON: %v\n%s", err, out)
 	}
-	if info.Context != "acme" || info.AccountID != "5b10a" || info.DisplayName != "Vic" {
+	if info.Context != "acme" || info.AccountID != "5b10a" || info.DisplayName != "Ada" {
 		t.Fatalf("whoami = %+v", info)
 	}
 }

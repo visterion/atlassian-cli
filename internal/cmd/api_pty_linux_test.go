@@ -41,7 +41,7 @@ func TestApiOutputIsJSONEvenAtTty(t *testing.T) {
 	// test exercises that path instead of hanging in less.
 	t.Setenv("PAGER", "cat")
 
-	const payload = `{"accountId":"a","displayName":"Viktor"}`
+	const payload = `{"accountId":"a","displayName":"Ada"}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, payload)

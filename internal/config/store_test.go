@@ -15,7 +15,7 @@ current-context: acme
 contexts:
   acme:
     site: acme.atlassian.net
-    email: viktor@example.com
+    email: user@example.com
     future_field_from_a_newer_atl: keep-me
     products:
       jira:
@@ -49,7 +49,7 @@ current-context: acme
 contexts:
   acme:
     site: acme.atlassian.net
-    email: viktor@example.com
+    email: user@example.com
     future_field_from_a_newer_atl: keep-me
     products:
       jira:
@@ -103,7 +103,7 @@ func TestSavePrunesRemovals(t *testing.T) {
 	if strings.Contains(s, "beta") {
 		t.Fatalf("deleted context 'beta' is still on disk after Save; Save is append-only:\n%s", s)
 	}
-	if strings.Contains(s, "viktor@example.com") {
+	if strings.Contains(s, "user@example.com") {
 		t.Fatalf("cleared email is still on disk after Save; Save is append-only:\n%s", s)
 	}
 	if strings.Contains(s, "--old-secret-flag") {
