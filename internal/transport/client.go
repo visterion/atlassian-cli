@@ -74,10 +74,15 @@ func New(opts Options) *http.Client {
 	// on the single path to the network (spec §4.1 invariant, §4.5 Retry and
 	// Rate-Limit). The nesting order is retry-outside on purpose -- a retried
 	// attempt is then host-checked again instead of inheriting the first
-	// attempt's verdict -- but note that the two orders are not
-	// distinguishable by test today, because the URL never changes between
-	// attempts and the allowlist is stateless. What *is* guarded is that both
-	// layers are present (client_test.go, retry_transport_test.go).
+	// attempt's verdict -- and the order is pinned, not merely intended:
+	// retryTransport re-enters its base once per attempt, so a counting
+	// HostChecker sees one check per attempt here and exactly one check for
+	// the whole request if the layers were swapped (4 vs 1 on the retry
+	// budget). TestEveryRetryAttemptIsHostCheckedAgain measures it. An
+	// earlier version of this comment claimed the two orders were "not
+	// distinguishable by test today"; that confused "the verdict is the
+	// same every time" (true -- the URL does not change and the allowlist
+	// is stateless) with "the check is invisible" (false).
 	return &http.Client{
 		Timeout:       opts.Timeout,
 		Transport:     newRetryTransport(&hostCheckingTransport{base: base, allowlist: allowlist}),

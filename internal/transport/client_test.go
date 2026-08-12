@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -209,4 +210,76 @@ func TestCheckRedirectToIDAtlassianComYieldsAuthError(t *testing.T) {
 	if exitErr.Code != exitcode.Auth {
 		t.Fatalf("code = %v, want Auth (exit 4)", exitErr.Code)
 	}
+}
+
+// countingAllowlist records how often it was consulted, which is what makes
+// the retry/host-check nesting observable at all.
+type countingAllowlist struct {
+	allow bool
+	calls int
+}
+
+func (c *countingAllowlist) Allows(string) bool {
+	c.calls++
+	return c.allow
+}
+
+// TestEveryRetryAttemptIsHostCheckedAgain pins the nesting order New builds:
+// retry outside, host check inside, so a retried attempt is checked again
+// rather than inheriting the first attempt's verdict.
+//
+// client.go used to claim the two orders were "not distinguishable by test
+// today". They are: retryTransport re-enters its base transport once per
+// attempt, so a *counting* allowlist sees one check per attempt as shipped,
+// and exactly one check for the whole request if the layers were swapped.
+// The URL staying the same is why a stateless allowlist gives the same
+// verdict every time -- not a reason the calls are invisible.
+func TestEveryRetryAttemptIsHostCheckedAgain(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	allowlist := &countingAllowlist{allow: true}
+	client := New(Options{Allowlist: allowlist})
+	rt := retryLayer(client.Transport)
+	if rt == nil {
+		t.Fatalf("New's transport %T contains no retry layer at all", client.Transport)
+	}
+	rt.sleep = func(context.Context, time.Duration) error { return nil } // no real backoff
+	rt.jitter = func(d time.Duration) time.Duration { return d }
+	rt.warnf = func(string, ...any) {}
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Basic dXNlcjp0b2tlbg==")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if hits < 2 {
+		t.Fatalf("the server was hit %d time(s); this fixture must retry for the nesting to be observable", hits)
+	}
+	if allowlist.calls != hits {
+		t.Fatalf("allowlist consulted %d time(s) for %d attempt(s): a retried attempt must be host-checked again, not inherit the first attempt's verdict", allowlist.calls, hits)
+	}
+}
+
+// retryLayer finds the retry transport wherever it sits in the stack, so
+// the test above measures the *number of host checks* under either nesting
+// instead of failing on a type assertion -- the count is the evidence.
+func retryLayer(rt http.RoundTripper) *retryTransport {
+	switch v := rt.(type) {
+	case *retryTransport:
+		return v
+	case *hostCheckingTransport:
+		return retryLayer(v.base)
+	}
+	return nil
 }
