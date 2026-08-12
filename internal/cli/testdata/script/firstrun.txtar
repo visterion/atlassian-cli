@@ -66,11 +66,18 @@ exec atl config get current-context
 stdout '^acme$'
 
 # A context without a stored credential is still exit 4, and still names
-# atl login rather than reporting the absence as a config problem.
+# the login that fixes it rather than reporting the absence as a config
+# problem. The command it names carries --context and --product (final
+# review X-3): a bare `atl login` renews whatever the current context's
+# provider order happens to pick.
 ! exec atl api jira /rest/api/3/myself
-stderr 'run atl login'
+stderr 'no jira credential stored for context "acme": run `atl login --context acme --product jira`'
 status api2-code.txt atl api jira /rest/api/3/myself
 cmp api2-code.txt want-auth-code.txt
+
+# The printed command is executed for real (not merely matched) in
+# TestMissingCredentialAdvisesALoginThatWorks, which can stub the probe
+# this login would otherwise make against the network.
 
 # An invalid context name is refused up front: the name is part of the
 # keyring key (spec §4.4) and a ':' in it would make the key ambiguous.

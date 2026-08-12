@@ -552,6 +552,32 @@ func enrolCommand(name string, cc *config.Context, p product.Product) string {
 	return cmd
 }
 
+// loginCommandFor spells the one login that gives context `name` a working
+// credential for product p, chosen from what the context actually records
+// (final review X-3, X-5). It is the single answer to "the credential is
+// missing or was rejected, what do I run?", and it exists because the two
+// halves of that answer were being picked by hand at each site and picked
+// wrong:
+//
+//   - On an OAuth context, `atl login` without --oauth takes the API-token
+//     path, exits 0, and rewrites credential_kind to api-token — stranding
+//     the recorded oauth.client_id and making the refresh token in the
+//     store unreachable. --renew reads the kind off the context instead of
+//     being told, so it stays on the provider the context is already on and
+//     reuses the recorded client id.
+//   - On an api-token context, --renew is refused outright when the product
+//     has no section in the config yet ("it has no jira credential"), which
+//     is exactly the shape `atl context create` leaves behind. enrolCommand
+//     is the form that works there, placeholders included.
+//
+// Every message that prints it is covered by a test that runs the result.
+func loginCommandFor(name string, cc *config.Context, p product.Product) string {
+	if isOAuthKind(productConfig(cc, p).CredentialKind) {
+		return renewCommand(name, p)
+	}
+	return enrolCommand(name, cc, p)
+}
+
 func containsString(xs []string, s string) bool {
 	for _, x := range xs {
 		if x == s {

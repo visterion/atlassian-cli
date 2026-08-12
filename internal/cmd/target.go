@@ -377,9 +377,9 @@ func tokenFromStore(cmd *cobra.Command, name string, cc *config.Context, p produ
 	switch {
 	case err == nil && token != "":
 	case err == nil:
-		return "", exitcode.NewAuth(fmt.Errorf("the stored %s credential for context %q is empty: run `%s`", p, name, renewCommand(name, p)))
+		return "", exitcode.NewAuth(fmt.Errorf("the stored %s credential for context %q is empty: run `%s`", p, name, loginCommandFor(name, cc, p)))
 	case errors.Is(err, store.ErrNotFound):
-		return "", exitcode.NewAuth(fmt.Errorf("no %s credential stored for context %q: run `%s`", p, name, renewCommand(name, p)))
+		return "", exitcode.NewAuth(fmt.Errorf("no %s credential stored for context %q: run `%s`", p, name, loginCommandFor(name, cc, p)))
 	default:
 		return "", exitcode.NewError(fmt.Errorf("reading the stored %s credential for context %q: %w (this is a store failure, not a missing credential — do not assume you are logged out)", p, name, err))
 	}
