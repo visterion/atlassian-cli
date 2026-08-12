@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -175,5 +176,44 @@ func TestProbeAcceptsExecSourcedAPIToken(t *testing.T) {
 	}
 	if kind != product.KindClassicToken {
 		t.Fatalf("kind = %q, want classic-token (the site candidate answered 200 first)", kind)
+	}
+}
+
+// applyFailingAuth is an Authenticator that reports "api-token" (so the
+// probe accepts it) but cannot produce a credential, the way a failing
+// credential_exec does.
+type applyFailingAuth struct{ err error }
+
+func (a applyFailingAuth) Kind() string              { return "api-token" }
+func (a applyFailingAuth) Apply(*http.Request) error { return a.err }
+
+// TestProbeKeepsTheExitCodeOfAFailingAuthenticator pins final review X-2.
+// probeAgainst used to wrap Apply's error in exitcode.NewError, which
+// exitcode.From matches ahead of the inner code. Because cmd.baseKind only
+// reaches the probe when products.*.token_base is absent, that made the
+// exit code of one and the same command depend on whether an earlier login
+// had happened to record the probe's answer in the config: exit 4 with the
+// field, exit 1 without it, on identical stderr.
+func TestProbeKeepsTheExitCodeOfAFailingAuthenticator(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	applyErr := exitcode.NewAuth(errors.New("credential_exec command failed: exit status 7"))
+	_, err := probeAgainst(context.Background(), srv.Client(), product.Jira,
+		[]candidate{{product.KindClassicToken, srv.URL}}, applyFailingAuth{err: applyErr})
+	if got := exitcode.From(err); got != exitcode.Auth {
+		t.Fatalf("exit code = %d, want 4: a credential that cannot be produced is an auth failure whether or not token_base happens to be recorded (%v)", got, err)
+	}
+
+	// The classification must come from the authenticator, not from a
+	// blanket "everything out of the probe is exit 4": a store outage
+	// carries exit 1 and has to keep it.
+	storeErr := exitcode.NewError(errors.New("keyring is locked"))
+	_, err = probeAgainst(context.Background(), srv.Client(), product.Jira,
+		[]candidate{{product.KindClassicToken, srv.URL}}, applyFailingAuth{err: storeErr})
+	if got := exitcode.From(err); got != exitcode.Error {
+		t.Fatalf("exit code = %d, want 1: a store failure is not an authentication verdict (%v)", got, err)
 	}
 }

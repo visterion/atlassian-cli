@@ -90,7 +90,16 @@ func probeAgainst(ctx context.Context, c *http.Client, p product.Product, candid
 			return "", exitcode.NewError(err)
 		}
 		if err := a.Apply(req); err != nil {
-			return "", exitcode.NewError(err)
+			// Returned untouched, like every other Apply call site (final
+			// review X-2). Apply's failures are already classified, and
+			// wrapping them in exitcode.NewError puts an outer *exitcode.Err
+			// in front of the inner code, which exitcode.From matches first.
+			// The probe is only reached when products.*.token_base is absent
+			// (cmd.baseKind), so the wrap made the *same command* answer 4 or
+			// 1 on the same failing credential depending on whether an
+			// earlier login happened to record the probe's answer. Nothing
+			// about a rejected credential changes with a cached config field.
+			return "", err
 		}
 		resp, err := c.Do(req)
 		if err != nil {
