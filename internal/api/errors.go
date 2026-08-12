@@ -20,9 +20,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/ufelmann/atlassian-cli/internal/auth"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/transport"
+	"github.com/visterion/atlassian-cli/internal/auth"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/transport"
 )
 
 // APIError is the normalised representation of a failed API call. Raw is

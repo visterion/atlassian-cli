@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ufelmann/atlassian-cli/internal/config"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/config"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 func configPath(t *testing.T) string {

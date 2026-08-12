@@ -5,7 +5,7 @@ package auth
 import (
 	"fmt"
 
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 // checkPathPermissions is the Windows half of the credential_exec

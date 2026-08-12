@@ -12,7 +12,7 @@ package cli_test
 import (
 	"testing"
 
-	"github.com/ufelmann/atlassian-cli/internal/cli"
+	"github.com/visterion/atlassian-cli/internal/cli"
 )
 
 func TestNewRootRegistersConvenienceCommands(t *testing.T) {

@@ -7,7 +7,7 @@ package main
 import (
 	"os"
 
-	"github.com/ufelmann/atlassian-cli/internal/cli"
+	"github.com/visterion/atlassian-cli/internal/cli"
 )
 
 func main() {

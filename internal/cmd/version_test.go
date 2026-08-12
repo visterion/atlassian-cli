@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ufelmann/atlassian-cli/internal/cli"
+	"github.com/visterion/atlassian-cli/internal/cli"
 )
 
 // TestVersionCommandRendersPipeShapedJSONWhenOutputIsRedirected pins the

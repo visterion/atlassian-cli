@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 // HostChecker is satisfied by Allowlist; the indirection keeps tests honest.

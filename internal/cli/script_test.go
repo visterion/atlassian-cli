@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/rogpeppe/go-internal/testscript"
-	"github.com/ufelmann/atlassian-cli/internal/cli"
+	"github.com/visterion/atlassian-cli/internal/cli"
 )
 
 // TestMain registers "atl" as an in-process command for the testscript

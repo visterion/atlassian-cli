@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/critical"
+	"github.com/visterion/atlassian-cli/internal/critical"
 )
 
 // testHooksEnabled reports whether ATL_TEST_HOOKS is set, gating the

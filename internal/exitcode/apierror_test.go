@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/ufelmann/atlassian-cli/internal/api"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/api"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 // TestFromRecognizesAPIError guards C-2: exitcode.From must reach exit 4 for

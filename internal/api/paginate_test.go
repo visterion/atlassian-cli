@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/transport"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/transport"
 )
 
 // ---------------------------------------------------------------------------

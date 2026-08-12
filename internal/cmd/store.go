@@ -9,8 +9,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	"github.com/ufelmann/atlassian-cli/internal/auth/store"
-	"github.com/ufelmann/atlassian-cli/internal/config"
+	"github.com/visterion/atlassian-cli/internal/auth/store"
+	"github.com/visterion/atlassian-cli/internal/config"
 )
 
 // openStore is store.Open, indirected so a test can substitute a fake

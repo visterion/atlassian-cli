@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 func TestBitbucketRepoListRequest(t *testing.T) {

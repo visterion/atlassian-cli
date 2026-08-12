@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 func TestRedirectDropsAuthorizationOnHostChange(t *testing.T) {

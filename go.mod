@@ -1,4 +1,4 @@
-module github.com/ufelmann/atlassian-cli
+module github.com/visterion/atlassian-cli
 
 go 1.25.0
 

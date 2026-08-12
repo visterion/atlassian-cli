@@ -20,8 +20,8 @@ builds:
       - -trimpath
     ldflags:
       - -s -w
-      - -X github.com/ufelmann/atlassian-cli/internal/cmd.Version={{ .Version }}
-      - -X github.com/ufelmann/atlassian-cli/internal/cmd.Commit={{ .ShortCommit }}
+      - -X github.com/visterion/atlassian-cli/internal/cmd.Version={{ .Version }}
+      - -X github.com/visterion/atlassian-cli/internal/cmd.Commit={{ .ShortCommit }}
     env:
       - CGO_ENABLED=0
     goos:

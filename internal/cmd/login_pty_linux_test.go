@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/cmd"
-	"github.com/ufelmann/atlassian-cli/internal/config"
+	"github.com/visterion/atlassian-cli/internal/cmd"
+	"github.com/visterion/atlassian-cli/internal/config"
 )
 
 // TestLoginAsksForTheTokenValidityAtATerminal drives `atl login` through a

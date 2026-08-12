@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/product"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/product"
 )
 
 // candidate pairs a base URL under test with the CredentialKind that base

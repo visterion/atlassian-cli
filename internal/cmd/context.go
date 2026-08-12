@@ -7,11 +7,11 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/auth/store"
-	"github.com/ufelmann/atlassian-cli/internal/config"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/render"
-	"github.com/ufelmann/atlassian-cli/internal/transport"
+	"github.com/visterion/atlassian-cli/internal/auth/store"
+	"github.com/visterion/atlassian-cli/internal/config"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/render"
+	"github.com/visterion/atlassian-cli/internal/transport"
 )
 
 // NewContextCommand builds `atl context`. Switching contexts is

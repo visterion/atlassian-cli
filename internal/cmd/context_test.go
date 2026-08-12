@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ufelmann/atlassian-cli/internal/auth/store"
-	"github.com/ufelmann/atlassian-cli/internal/config"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/auth/store"
+	"github.com/visterion/atlassian-cli/internal/config"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 // TestContextRenameRekeysKeyringEntries is §7 P1 #54. The context name is

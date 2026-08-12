@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/config"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/product"
-	"github.com/ufelmann/atlassian-cli/internal/render"
+	"github.com/visterion/atlassian-cli/internal/config"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/product"
+	"github.com/visterion/atlassian-cli/internal/render"
 )
 
 // NewConfigCommand builds `atl config`. Like `atl context`, it works on

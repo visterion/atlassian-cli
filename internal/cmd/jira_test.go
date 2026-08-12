@@ -12,9 +12,9 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/auth"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/product"
+	"github.com/visterion/atlassian-cli/internal/auth"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/product"
 )
 
 // TestJiraIssueListSendsExplicitFieldSet pins the behaviour the task calls

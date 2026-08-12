@@ -336,4 +336,4 @@ enterprise-configured site.
 
 ## License
 
-[MIT](LICENSE) © 2026 Viktor Ufelmann
+[MIT](LICENSE) © 2026 Visterion

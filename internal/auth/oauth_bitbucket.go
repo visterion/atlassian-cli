@@ -11,10 +11,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ufelmann/atlassian-cli/internal/auth/store"
-	"github.com/ufelmann/atlassian-cli/internal/critical"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/transport"
+	"github.com/visterion/atlassian-cli/internal/auth/store"
+	"github.com/visterion/atlassian-cli/internal/critical"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/transport"
 )
 
 // Bitbucket OAuth is a separate system from Atlassian 3LO (spec §2.1):

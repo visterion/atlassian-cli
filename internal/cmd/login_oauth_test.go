@@ -14,11 +14,11 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/auth/store"
-	"github.com/ufelmann/atlassian-cli/internal/config"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/product"
-	"github.com/ufelmann/atlassian-cli/internal/transport"
+	"github.com/visterion/atlassian-cli/internal/auth/store"
+	"github.com/visterion/atlassian-cli/internal/config"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/product"
+	"github.com/visterion/atlassian-cli/internal/transport"
 )
 
 // freePort returns a port nothing is listening on. The OAuth redirect URI

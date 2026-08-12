@@ -5,8 +5,8 @@ import (
 	"net/url"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/api"
-	"github.com/ufelmann/atlassian-cli/internal/product"
+	"github.com/visterion/atlassian-cli/internal/api"
+	"github.com/visterion/atlassian-cli/internal/product"
 )
 
 // NewJiraCommand builds `atl jira`, the convenience surface for Jira (spec

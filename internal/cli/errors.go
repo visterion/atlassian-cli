@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 // explicitCoder mirrors exitcode's own unexported "coder" interface so

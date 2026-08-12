@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 // TestMapErrorContextCanceledIsExitCancel pins spec §3.4: a Ctrl-C (surfaced

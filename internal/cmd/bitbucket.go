@@ -5,9 +5,9 @@ import (
 	"net/url"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/api"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/product"
+	"github.com/visterion/atlassian-cli/internal/api"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/product"
 )
 
 // NewBitbucketCommand builds `atl bitbucket`, the convenience surface for

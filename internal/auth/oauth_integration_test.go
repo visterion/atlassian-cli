@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ufelmann/atlassian-cli/internal/auth/store"
-	"github.com/ufelmann/atlassian-cli/internal/transport"
+	"github.com/visterion/atlassian-cli/internal/auth/store"
+	"github.com/visterion/atlassian-cli/internal/transport"
 )
 
 // V-1 (blocking for spec §4.4): do a real Atlassian 3LO refresh token, the

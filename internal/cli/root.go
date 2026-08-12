@@ -13,9 +13,9 @@ import (
 	"syscall"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/cmd"
-	"github.com/ufelmann/atlassian-cli/internal/critical"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/cmd"
+	"github.com/visterion/atlassian-cli/internal/critical"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 // NewRoot builds the `atl` root command with its global flags and the

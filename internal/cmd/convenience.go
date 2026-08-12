@@ -21,10 +21,10 @@ import (
 	"strconv"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/api"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/product"
-	"github.com/ufelmann/atlassian-cli/internal/render"
+	"github.com/visterion/atlassian-cli/internal/api"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/product"
+	"github.com/visterion/atlassian-cli/internal/render"
 )
 
 // listSpec describes one `… list` command: the request to build (through

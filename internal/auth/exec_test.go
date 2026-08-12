@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
 )
 
 // writeScript creates a real, executable shell script at dir/name and

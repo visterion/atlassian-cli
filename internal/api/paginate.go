@@ -10,9 +10,9 @@ import (
 	"net/url"
 	"os"
 
-	"github.com/ufelmann/atlassian-cli/internal/auth"
-	"github.com/ufelmann/atlassian-cli/internal/exitcode"
-	"github.com/ufelmann/atlassian-cli/internal/transport"
+	"github.com/visterion/atlassian-cli/internal/auth"
+	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/transport"
 )
 
 // DefaultMaxPages is the page limit that applies when --max-pages was not

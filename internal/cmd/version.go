@@ -8,13 +8,13 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/render"
+	"github.com/visterion/atlassian-cli/internal/render"
 )
 
 // Version and Commit are overridden at build time via
-// -ldflags "-X github.com/ufelmann/atlassian-cli/internal/cmd.Version=1.2.3
+// -ldflags "-X github.com/visterion/atlassian-cli/internal/cmd.Version=1.2.3
 //
-//	-X github.com/ufelmann/atlassian-cli/internal/cmd.Commit=abcdef".
+//	-X github.com/visterion/atlassian-cli/internal/cmd.Commit=abcdef".
 //
 // Unset builds (go run, go test, a plain go build) report "dev"/"none"
 // rather than an empty string, which would print as

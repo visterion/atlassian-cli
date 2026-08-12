@@ -15,8 +15,8 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
-	"github.com/ufelmann/atlassian-cli/internal/auth"
-	"github.com/ufelmann/atlassian-cli/internal/product"
+	"github.com/visterion/atlassian-cli/internal/auth"
+	"github.com/visterion/atlassian-cli/internal/product"
 	"golang.org/x/sys/unix"
 )
 
