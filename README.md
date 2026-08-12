@@ -21,7 +21,10 @@ go build -o atl ./cmd/atl
 
 Tagged releases are cross-compiled for `windows/amd64`, `windows/arm64`, `linux/amd64`
 and `linux/arm64` via [GoReleaser](.goreleaser.yaml) (see [Release process](#release-process)
-below). Requires Go 1.25+ to build from source (`go.mod` pins `go 1.25.0`).
+below). `go.mod` pins a floor of `go 1.25.0`, but build with **Go 1.26.5 or newer**:
+earlier 1.26.x patch releases carry stdlib CVEs (see [Development](#development)) that a
+plain 1.25.x toolchain doesn't have but that CI and releases specifically avoid by
+pinning 1.26.5 — match that if you're building a binary you intend to actually run.
 
 ## Quick start
 
@@ -265,10 +268,11 @@ go test ./... -count=1
 CI (`.github/workflows/ci.yml`) additionally runs `staticcheck`, `gosec` (with no
 blanket exclusion — every finding is either fixed in code or annotated individually with
 a `#nosec Gxxx -- reason` at its exact line) and `govulncheck` with pinned versions — see
-that file for exact command lines and rationale. Go is pinned to 1.26.5 specifically
-because an older go1.26.0/1.26.1 toolchain carries several stdlib CVEs that 1.26.5
-fixes; run `govulncheck ./...` yourself under whichever toolchain you have to see the
-current count for that version. Spec §8 also names Renovate for dependency updates;
+that file for exact command lines and rationale. As noted under [Install](#install), CI
+and releases pin Go 1.26.5 because earlier go1.26.0/1.26.1 toolchains carry several
+stdlib CVEs that 1.26.5 fixes; run `govulncheck ./...` yourself under whichever
+toolchain you have to see the current count for that version. Spec §8 also names
+Renovate for dependency updates;
 that is **not implemented** — it needs a `renovate.json` plus enabling the Renovate
 GitHub App on the repository, neither of which is a file this task's brief listed as a
 deliverable (`ci.yml`, `.goreleaser.yaml`, `README.md`, `LICENSE`), and it is a
