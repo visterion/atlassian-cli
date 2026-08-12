@@ -6,11 +6,12 @@ escape hatch identical in spirit to `gh api`, plus a handful of convenience comm
 the most common read paths, and it treats credential handling as a first-class security
 problem rather than an afterthought.
 
-The full design rationale — every API quirk it works around, every format it normalizes,
-every decision it deliberately did *not* copy from `gh` — lives in
-[`docs/superpowers/specs/2026-08-09-atl-cli-design.md`](docs/superpowers/specs/2026-08-09-atl-cli-design.md).
-This README is the practical entry point; that spec is the source of truth when the two
-disagree.
+Its design rests on API quirks that had to be worked around rather than assumed: Jira,
+Confluence and Bitbucket Cloud each paginate differently, each report errors in a
+different shape, and Atlassian's own OAuth (3LO, for Jira/Confluence) and Bitbucket's
+OAuth are two unrelated systems with separate app registrations and separate token
+lifetimes. This README states the decisions that follow from that directly, rather than
+pointing elsewhere for them, so it can stand on its own.
 
 ## Install
 
@@ -293,13 +294,11 @@ OIDC identity and so was not exercised outside CI.
 
 ## Open verification points
 
-Several behavioural claims in the spec are recorded as **open** because they need real
+Several behavioural claims below are recorded as **open** because they need real
 Atlassian/Bitbucket credentials to settle, not because they were skipped. They do not
 block anything already built — each was designed so that either answer deletes code
 rather than forcing a redesign — but a user or contributor relying on the affected
-behaviour should know it is not yet proven. Full detail and status are tracked in
-[`.superpowers/sdd/2026-08-09-atl-cli/progress.md`](.superpowers/sdd/2026-08-09-atl-cli/progress.md);
-summary:
+behaviour should know it is not yet proven:
 
 - **V-0** — Do **scoped** API tokens work against the site URL directly, or only against
   `api.atlassian.com/ex/…`? Both integration tests exist and run the real request when
