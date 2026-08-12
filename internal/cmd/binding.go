@@ -75,7 +75,12 @@ func verifySiteBinding(st store.Store, name string, cc *config.Context, p produc
 		if !required {
 			return nil
 		}
-		return exitcode.NewAuth(fmt.Errorf("context %q has a stored %s credential but no record of the site it was issued for, so atl cannot tell whether %s is that site: run `%s`",
+		// Deliberately does not claim a credential is stored: this check runs
+		// *before* the credential read, so an empty store reaches this line
+		// too and the old wording ("has a stored credential but no record of
+		// the site") asserted something unverified. The refusal and the exit
+		// code are right either way — only the sentence was wrong.
+		return exitcode.NewAuth(fmt.Errorf("context %q has no record of which site its %s credential was issued for, so atl cannot tell whether %s is that site: run `%s`",
 			name, p, boundSiteLabel(cc.Site), renewCommand(name, p)))
 	case err != nil:
 		// Reading the store failed for some other reason. Refusing is the

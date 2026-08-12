@@ -52,6 +52,20 @@ jobs:
       - name: go test
         run: go test ./... -count=1
 
+      # gofmt has no exit code of its own — it prints the offending files and
+      # succeeds. Without the explicit check this step would pass on an
+      # unformatted tree, which is how internal/auth/oauth_bitbucket.go stayed
+      # unformatted through thirteen tasks and two review rounds.
+      - name: gofmt
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "these files are not gofmt-clean:"
+            echo "$unformatted"
+            exit 1
+          fi
+
   staticcheck:
     name: staticcheck
     runs-on: ubuntu-latest
