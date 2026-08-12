@@ -70,9 +70,17 @@ func New(opts Options) *http.Client {
 	// answers cannot hang the request until the overall client Timeout.
 	base.ResponseHeaderTimeout = 15 * time.Second
 
+	// Retry wraps the host check rather than replacing it: both layers are
+	// on the single path to the network (spec §4.1 invariant, §4.5 Retry and
+	// Rate-Limit). The nesting order is retry-outside on purpose -- a retried
+	// attempt is then host-checked again instead of inheriting the first
+	// attempt's verdict -- but note that the two orders are not
+	// distinguishable by test today, because the URL never changes between
+	// attempts and the allowlist is stateless. What *is* guarded is that both
+	// layers are present (client_test.go, retry_transport_test.go).
 	return &http.Client{
 		Timeout:       opts.Timeout,
-		Transport:     &hostCheckingTransport{base: base, allowlist: allowlist},
+		Transport:     newRetryTransport(&hostCheckingTransport{base: base, allowlist: allowlist}),
 		CheckRedirect: checkRedirect,
 	}
 }

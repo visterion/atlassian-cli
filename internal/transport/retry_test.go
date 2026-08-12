@@ -25,7 +25,7 @@ func TestRetryAfterParsing(t *testing.T) {
 		if c.header != "" {
 			h.Set("Retry-After", c.header)
 		}
-		got, ok := parseRetryAfter(h, time.Now())
+		got, _, ok := parseRetryAfter(h, time.Now())
 		if ok != c.ok || (ok && got != c.want) {
 			t.Errorf("parseRetryAfter(%q) = %v,%v want %v,%v", c.header, got, ok, c.want, c.ok)
 		}
@@ -36,7 +36,7 @@ func TestRetryAfterHTTPDate(t *testing.T) {
 	now := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
 	h := http.Header{}
 	h.Set("Retry-After", now.Add(30*time.Second).Format(http.TimeFormat))
-	got, ok := parseRetryAfter(h, now)
+	got, _, ok := parseRetryAfter(h, now)
 	if !ok || got < 29*time.Second || got > 31*time.Second {
 		t.Fatalf("HTTP-date form not handled: %v %v", got, ok)
 	}
@@ -48,7 +48,7 @@ func TestRetryAfterPastHTTPDate(t *testing.T) {
 	now := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
 	h := http.Header{}
 	h.Set("Retry-After", now.Add(-1*time.Hour).Format(http.TimeFormat))
-	got, ok := parseRetryAfter(h, now)
+	got, _, ok := parseRetryAfter(h, now)
 	if !ok || got != 0 {
 		t.Fatalf("a past HTTP-date must clamp to 0: got %v,%v", got, ok)
 	}
@@ -61,7 +61,7 @@ func TestRetryAfterFarFutureHTTPDate(t *testing.T) {
 	now := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
 	h := http.Header{}
 	h.Set("Retry-After", now.Add(24*time.Hour).Format(http.TimeFormat))
-	got, ok := parseRetryAfter(h, now)
+	got, _, ok := parseRetryAfter(h, now)
 	if !ok || got != maxRetryAfter {
 		t.Fatalf("a far-future HTTP-date must be capped at maxRetryAfter: got %v,%v", got, ok)
 	}
