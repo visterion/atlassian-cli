@@ -585,3 +585,75 @@ contexts:
         oauth:
           client_id: bb-client-1
 `
+
+// TestSiteBindingIgnoresOnlyCase pins the one normalisation
+// siteBindingValue performs. Hostnames are case-insensitive, so a config
+// that spells the site differently from the login that issued the
+// credential must still work -- and dropping strings.ToLower turns that
+// into a lockout nobody would connect to a "security" change. (The
+// *absence* of every other normalisation is already pinned by the
+// mismatch tests: a different port or spelling is a different site.)
+func TestSiteBindingIgnoresOnlyCase(t *testing.T) {
+	writeConfig(t, strings.Replace(boundContext, "site: acme.atlassian.net", "site: ACME.Atlassian.NET", 1))
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	if err := fake.Set(store.Key("acme", "jira", store.KindRefresh), "SUPERSECRETTOKEN"); err != nil {
+		t.Fatal(err)
+	}
+	// Recorded the way the login that issued it spelled the host.
+	bindSite(t, fake, store.Key("acme", "jira", store.KindSiteBinding), "acme.atlassian.net")
+
+	if _, err := resolveTarget(flagCmd(t, ""), product.Jira); err != nil {
+		t.Fatalf("the same host in a different case is the same host: %v", err)
+	}
+}
+
+// storeWithoutNotFound is a store that answers a missing key with an empty
+// value instead of ErrNotFound. Not hypothetical hygiene: it is what a
+// store someone has emptied looks like from here, and it is the reason
+// noSiteBinding is a sentinel rather than "".
+type storeWithoutNotFound struct {
+	store.Store
+}
+
+func (s storeWithoutNotFound) Get(k string) (string, error) {
+	v, err := s.Store.Get(k)
+	if errors.Is(err, store.ErrNotFound) {
+		return "", nil
+	}
+	return v, err
+}
+
+// TestNoSiteBindingIsASentinelNotTheEmptyString pins what the constant's
+// own comment claims: "issued for no site" and "no binding was ever
+// recorded" have to stay distinguishable, because the second one is what a
+// tampered store looks like. With noSiteBinding == "" the two collapse, and
+// a store that hands back an empty value for a key it does not have
+// silently vouches for every site-less context.
+func TestNoSiteBindingIsASentinelNotTheEmptyString(t *testing.T) {
+	writeConfig(t, bitbucketOnlyContext)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_STORE", "")
+	inner := store.NewFake()
+	if err := inner.Set(store.Key("acme", "bitbucket", store.KindRefresh), "SUPERSECRETTOKEN"); err != nil {
+		t.Fatal(err)
+	}
+	// The control: with the binding a real login writes, this context works.
+	bindSite(t, inner, store.Key("acme", "bitbucket", store.KindSiteBinding), "")
+	useStore(t, storeWithoutNotFound{Store: inner})
+	if _, err := resolveTarget(flagCmd(t, ""), product.Bitbucket); err != nil {
+		t.Fatalf("a Bitbucket-only context with its binding recorded must work: %v", err)
+	}
+
+	// And with nothing recorded, the same empty answer must not pass for
+	// "issued for no site".
+	if err := inner.Delete(store.Key("acme", "bitbucket", store.KindSiteBinding)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveTarget(flagCmd(t, ""), product.Bitbucket); err == nil {
+		t.Fatal("an empty answer from a store that has no such key must not vouch for the credential")
+	}
+}
