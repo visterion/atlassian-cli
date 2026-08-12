@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -815,4 +816,79 @@ func TestAuthenticatorFor_UnknownCredentialKindExecIsRejected(t *testing.T) {
 	if !strings.Contains(err.Error(), "api-token") || !strings.Contains(err.Error(), "atlassian-oauth") {
 		t.Fatalf("message must point at the correct shape (credential_kind + credential_exec), got %q", err.Error())
 	}
+}
+
+// getFailingStore fails every Get with an error that is not
+// store.ErrNotFound — a locked keyring, a D-Bus outage, a corrupt file.
+// Set and the rest pass through, so the credential is genuinely there and
+// only the read is broken.
+type getFailingStore struct {
+	store.Store
+	err error
+}
+
+func (g *getFailingStore) Get(k string) (string, error) {
+	if strings.HasSuffix(k, ":"+string(store.KindRefresh)) {
+		return "", g.err
+	}
+	return g.Store.Get(k)
+}
+
+// TestTokenFromStoreKeepsAbsentAndUnreadableApart pins final review X-3.
+// tokenFromStore used to drop the store's error entirely and report every
+// failure as "no credential stored: run atl login" at exit 4. That is the
+// mistake atlassianOAuth.mustGet and bitbucketOAuth.mustGet each carry a
+// doc comment against ("this is a store failure, not a missing credential
+// — do not assume you are logged out"), and it is destructive here in a
+// way it is nowhere else: logging in again overwrites a credential that
+// was only unreadable.
+func TestTokenFromStoreKeepsAbsentAndUnreadableApart(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_JIRA_TOKEN", "")
+
+	inner := store.NewFake()
+	seed(t, inner, "acme", "jira")
+	broken := &getFailingStore{Store: inner, err: errors.New("the keyring is locked")}
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return broken, nil }
+	t.Cleanup(func() { openStore = prev })
+
+	cfg := loadConfigFile(t)
+	_, err := tokenFromStore(flagCmd(t, "acme"), "acme", cfg.Contexts["acme"], product.Jira)
+	if err == nil {
+		t.Fatal("an unreadable store must not look like a successful read")
+	}
+	if got := exitcode.From(err); got != exitcode.Error {
+		t.Fatalf("exit %d, want 1: an unreadable store is not an authentication verdict (%v)", got, err)
+	}
+	if strings.Contains(err.Error(), "no jira credential stored") {
+		t.Fatalf("an unreadable store must not be reported as an absent credential: %v", err)
+	}
+	if !strings.Contains(err.Error(), "the keyring is locked") {
+		t.Fatalf("the store's own error must survive so the user can act on it: %v", err)
+	}
+
+	// The genuinely absent credential keeps its exit 4 and its advice.
+	empty := store.NewFake()
+	openStore = func(store.Selection) (store.Store, error) { return empty, nil }
+	_, err = tokenFromStore(flagCmd(t, "acme"), "acme", cfg.Contexts["acme"], product.Jira)
+	if got := exitcode.From(err); got != exitcode.Auth {
+		t.Fatalf("exit %d, want 4 for a genuinely missing credential: %v", got, err)
+	}
+}
+
+// loadConfigFile reads back the config writeConfig just wrote.
+func loadConfigFile(t *testing.T) *config.File {
+	t.Helper()
+	path, err := config.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }

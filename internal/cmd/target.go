@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -362,9 +363,25 @@ func tokenFromStore(cmd *cobra.Command, name string, cc *config.Context, p produ
 	if err != nil {
 		return "", exitcode.NewError(err)
 	}
+	// "Absent" and "unreadable" are kept apart here for the same reason
+	// atlassianOAuth.mustGet and bitbucketOAuth.mustGet keep them apart
+	// (final review X-3, and see their doc comments): this used to drop err
+	// entirely and report every store failure as "no credential stored: run
+	// atl login". A locked or broken keyring therefore told an API-token
+	// user to log in again — the one action that overwrites a credential
+	// that was merely unreadable — and it did so at exit 4, contradicting
+	// `atl auth status`, which reports the same store as unreadable rather
+	// than empty. Only an answer from a store that worked can justify
+	// exitcode.Auth.
 	token, err := st.Get(store.Key(name, string(p), store.KindRefresh))
-	if err != nil {
-		return "", exitcode.NewAuth(fmt.Errorf("no %s credential stored for context %q: run atl login", p, name))
+	switch {
+	case err == nil && token != "":
+	case err == nil:
+		return "", exitcode.NewAuth(fmt.Errorf("the stored %s credential for context %q is empty: run `%s`", p, name, renewCommand(name, p)))
+	case errors.Is(err, store.ErrNotFound):
+		return "", exitcode.NewAuth(fmt.Errorf("no %s credential stored for context %q: run `%s`", p, name, renewCommand(name, p)))
+	default:
+		return "", exitcode.NewError(fmt.Errorf("reading the stored %s credential for context %q: %w (this is a store failure, not a missing credential — do not assume you are logged out)", p, name, err))
 	}
 	// Registered the moment it leaves the store (spec §4.5, final review
 	// I-1): everything downstream -- error messages, the exec command's
