@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -453,3 +454,134 @@ func TestBindingRefusalAdviceRepairsACredentialExecContext(t *testing.T) {
 		t.Fatalf("the repaired context must work: %v", err)
 	}
 }
+
+// erroringOnBindings is a store that works for everything except the site
+// binding, which it reports as unreadable. That is the shape that matters:
+// a store which failed for *every* key would be caught by the credential
+// read a line later, so only a selective failure can tell whether the
+// binding's own error arm does anything.
+type erroringOnBindings struct {
+	store.Store
+	err error
+}
+
+func (e erroringOnBindings) Get(k string) (string, error) {
+	if strings.HasSuffix(k, string(store.KindSiteBinding)) {
+		return "", e.err
+	}
+	return e.Store.Get(k)
+}
+
+// useStore points every command at st for the duration of the test.
+func useStore(t *testing.T, st store.Store) {
+	t.Helper()
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return st, nil }
+	t.Cleanup(func() { openStore = prev })
+}
+
+// TestAnUnreadableBindingIsRefusedRatherThanSkipped is the discriminating
+// test the fail-closed arm never had: replacing its body with `return nil`
+// used to leave the whole suite green, though the credential then travels
+// with the binding unchecked -- and on the OAuth paths the check runs
+// *before* the credential read, so a store that errors only on the binding
+// key would hand out the grant with the guard skipped entirely.
+func TestAnUnreadableBindingIsRefusedRatherThanSkipped(t *testing.T) {
+	cases := []struct {
+		name    string
+		config  string
+		product product.Product
+		seed    func(t *testing.T, st store.Store)
+	}{
+		{
+			name:    "api token",
+			config:  boundContext,
+			product: product.Jira,
+			seed: func(t *testing.T, st store.Store) {
+				if err := st.Set(store.Key("acme", "jira", store.KindRefresh), "SUPERSECRETTOKEN"); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:    "atlassian 3LO",
+			config:  oauthBoundContext,
+			product: product.Jira,
+			seed: func(t *testing.T, st store.Store) {
+				if err := st.Set(store.Key("acme", "jira", store.KindRefresh), "SUPERSECRETREFRESH"); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:    "bitbucket oauth",
+			config:  bitbucketOAuthBoundContext,
+			product: product.Bitbucket,
+			seed: func(t *testing.T, st store.Store) {
+				if err := st.Set(store.Key("acme", "bitbucket", store.KindRefresh), "SUPERSECRETREFRESH"); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeConfig(t, tc.config)
+			t.Setenv("ATL_CONTEXT", "")
+			t.Setenv("ATL_TOKEN", "")
+			t.Setenv("ATL_STORE", "")
+			inner := store.NewFake()
+			tc.seed(t, inner)
+			// The control: with a readable binding this very fixture
+			// produces a usable credential, so the refusal below is the
+			// binding's doing and not the fixture's.
+			bindSite(t, inner, siteBindingKey("acme", loadConfigFile(t).Contexts["acme"], tc.product), "acme.atlassian.net")
+			useStore(t, inner)
+			if _, err := resolveTarget(flagCmd(t, ""), tc.product); err != nil {
+				t.Fatalf("the readable fixture must work, otherwise this proves nothing: %v", err)
+			}
+
+			useStore(t, erroringOnBindings{Store: inner, err: errors.New("keyring is locked")})
+			_, err := resolveTarget(flagCmd(t, ""), tc.product)
+			if err == nil {
+				t.Fatal("a binding that cannot be read must not be treated as one that matches")
+			}
+			if exitcode.From(err) != exitcode.Error {
+				t.Fatalf("exit %d: an unreadable store is not an authentication verdict (spec §3.4)", exitcode.From(err))
+			}
+			if !strings.Contains(err.Error(), "keyring is locked") {
+				t.Fatalf("the refusal must carry the store's own failure, got %q", err)
+			}
+		})
+	}
+}
+
+const oauthBoundContext = `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: user@example.com
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        oauth:
+          client_id: client-1
+          scopes: [read:jira-work, offline_access]
+`
+
+const bitbucketOAuthBoundContext = `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: user@example.com
+    bitbucket_workspace: ws
+    products:
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`
