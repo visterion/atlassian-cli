@@ -35,6 +35,14 @@ type apiTarget struct {
 	// their own (spec §3.1's flag table lists none), so it is threaded
 	// through the target instead.
 	BitbucketWorkspace string
+
+	// LoginCommand is the login that re-authenticates this context and
+	// product, spelled from what the context records (loginCommandFor).
+	// It is carried on the target because the layer that reports a
+	// rejected credential -- internal/api's normaliser -- knows neither
+	// the context nor the provider, and a hint that guesses either is
+	// advice that cannot work (final review X-5).
+	LoginCommand string
 }
 
 // targetResolver is the seam that lets a test drive a command against an
@@ -113,6 +121,7 @@ func resolveTarget(cmd *cobra.Command, p product.Product) (*apiTarget, error) {
 		Auth:               authenticator,
 		Allowlist:          transport.Allowlist{SiteHost: ctx.Site},
 		BitbucketWorkspace: ctx.BitbucketWorkspace,
+		LoginCommand:       loginCommandFor(name, ctx, p),
 	}, nil
 }
 

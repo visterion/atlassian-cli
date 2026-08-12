@@ -123,6 +123,7 @@ func runAPI(cmd *cobra.Command, args []string, f *apiFlags, resolve targetResolv
 			Product:          string(p),
 			Allowlist:        target.Allowlist,
 			Auth:             target.Auth,
+			LoginCommand:     target.LoginCommand,
 			MaxPages:         f.maxPages,
 			MaxPagesExplicit: cmd.Flags().Changed("max-pages"),
 			Slurp:            f.slurp,
@@ -342,7 +343,7 @@ func doSingle(cmd *cobra.Command, target *apiTarget, req *http.Request, f *apiFl
 		return err
 	}
 	if resp.StatusCode >= 400 {
-		return api.NormalizeError(productName, resp, body)
+		return api.NormalizeError(productName, resp, body).ApplyLoginHint(target.LoginCommand)
 	}
 
 	if f.include {

@@ -41,6 +41,49 @@ type APIError struct {
 	// status code alone would not reveal (the OAuth token-endpoint shapes,
 	// spec §6 rule 2). Status 401/403 is handled separately in ExitCode.
 	isAuth bool
+
+	// credentialRejected marks the one failure whose hint has to name a
+	// login: an RFC 6749 credential error from a token endpoint. See
+	// ApplyLoginHint.
+	credentialRejected bool
+}
+
+// tokenEndpointHint is the hint NormalizeError can write on its own for a
+// rejected credential. It names no login on purpose. An RFC 6749 credential
+// error can only come from a token endpoint, i.e. only from an OAuth
+// context, and this package knows neither which context nor which of the
+// two unrelated OAuth providers (Atlassian 3LO, Bitbucket) that is — so any
+// login it spelled would be a guess. The guess it used to make was
+// `atl auth login`, with neither --oauth nor --context: on the very context
+// that provokes this error that takes the API-token path, exits 0, and
+// rewrites credential_kind to api-token, stranding the recorded
+// oauth.client_id and making the stored refresh token unreachable (final
+// review X-5, the eleventh instance of advice that cannot work).
+//
+// `atl auth status` is the one command that is always safe to name: it is
+// read-only, needs no credential, and prints the context and provider the
+// caller needs in order to pick the right login.
+const tokenEndpointHint = "credentials were rejected by the token endpoint; run `atl auth status` to see which context and provider this credential belongs to"
+
+// CredentialRejected reports whether this error is a token endpoint
+// rejecting the credential itself (spec §6 rule 2), which is the failure
+// whose hint has to point at a login.
+func (e *APIError) CredentialRejected() bool {
+	return e != nil && e.credentialRejected
+}
+
+// ApplyLoginHint replaces the provider-agnostic hint above with one naming
+// the login that actually re-authenticates this credential. Only the caller
+// knows that: it resolved the context and therefore knows which provider
+// the credential came from and what has to be repeated to renew it
+// (cmd.loginCommandFor). An empty command leaves the safe hint in place, so
+// a caller that has nothing better to say cannot make the message worse.
+func (e *APIError) ApplyLoginHint(loginCommand string) *APIError {
+	if e == nil || !e.credentialRejected || loginCommand == "" {
+		return e
+	}
+	e.Hint = fmt.Sprintf("credentials were rejected by the token endpoint; run `%s` to re-authenticate", loginCommand)
+	return e
 }
 
 // Error implements the error interface. The rendered message is always
@@ -160,7 +203,8 @@ func NormalizeError(product string, resp *http.Response, body []byte) *APIError 
 			if tok.ErrorDescription != "" {
 				e.Messages = append(e.Messages, tok.ErrorDescription)
 			}
-			e.Hint = "credentials were rejected by the token endpoint; run `atl auth login` to re-authenticate"
+			e.credentialRejected = true
+			e.Hint = tokenEndpointHint
 			e.Raw = redactedRaw(body)
 			return e
 		}

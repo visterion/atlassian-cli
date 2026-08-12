@@ -37,6 +37,11 @@ type PaginateOptions struct {
 	Allowlist transport.HostChecker
 	// Auth signs every request, including the follow-ups.
 	Auth auth.Authenticator
+	// LoginCommand is the login that re-authenticates this context and
+	// product, passed to APIError.ApplyLoginHint. Only the caller knows
+	// which provider the credential came from, so only the caller can
+	// spell it (final review X-5).
+	LoginCommand string
 
 	// MaxPages caps the number of pages fetched; 0 means DefaultMaxPages.
 	// MaxPagesExplicit records whether the user chose the value, which
@@ -144,7 +149,7 @@ func paginateInto(ctx context.Context, opts PaginateOptions, out emitter) error 
 			return err
 		}
 		if resp.StatusCode >= 400 {
-			return NormalizeError(opts.Product, resp, body)
+			return NormalizeError(opts.Product, resp, body).ApplyLoginHint(opts.LoginCommand)
 		}
 
 		if page == 1 {

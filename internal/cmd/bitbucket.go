@@ -161,7 +161,33 @@ func bitbucketPRPairs(item map[string]any) [][2]string {
 // rather than a request to a malformed "/2.0/repositories/" path.
 func requireBitbucketWorkspace(target *apiTarget) (string, error) {
 	if target.BitbucketWorkspace == "" {
-		return "", exitcode.NewError(fmt.Errorf("context %q has no bitbucket_workspace: run atl context create --bitbucket-workspace or atl login --bitbucket-workspace", target.ContextName))
+		// Both commands this used to name were advice that cannot work
+		// (final review X-5):
+		//
+		//   - `atl context create --bitbucket-workspace` always fails
+		//     here: the context this message is about exists, and create
+		//     refuses an existing name.
+		//   - `atl login --bitbucket-workspace` exits 0 and, on a
+		//     bitbucket-oauth context, rewrites credential_kind to
+		//     api-token — stranding the recorded oauth.client_id and
+		//     making the stored refresh token unreachable. The one place
+		//     that prints workspace advice correctly, the tail of
+		//     runBitbucketOAuthLogin, names `atl config set` for exactly
+		//     this reason, so both now share setWorkspaceCommand.
+		//
+		// The config route is the only one that is right on every context
+		// shape, because recording a workspace is a config edit and not a
+		// login at all — nothing about the credential changes.
+		return "", exitcode.NewError(fmt.Errorf("context %q has no bitbucket_workspace, which `atl bitbucket` commands need: run `%s`", target.ContextName, setWorkspaceCommand(target.ContextName, "<workspace>")))
 	}
 	return target.BitbucketWorkspace, nil
+}
+
+// setWorkspaceCommand spells the one command that records a Bitbucket
+// workspace on an existing context. It is a config edit, not a login: no
+// credential changes, so no provider can be downgraded by running it. Both
+// sites that offer it call this rather than spelling it themselves (final
+// review X-5).
+func setWorkspaceCommand(name, workspace string) string {
+	return fmt.Sprintf("atl config set contexts.%s.bitbucket_workspace %s", name, workspace)
 }

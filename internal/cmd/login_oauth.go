@@ -726,7 +726,7 @@ func runBitbucketOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 		// that those flags reach runBitbucketOAuthLogin on a mixed
 		// context is pinned separately by
 		// TestLoginRenewProductBitbucketOnAMixedContextTakesBitbucketOAuthRoute.
-		fmt.Fprintf(out, "No Bitbucket workspace recorded; `atl bitbucket` commands need one — set it with `atl login --renew --context %s --product bitbucket --bitbucket-workspace <workspace>` or `atl config set contexts.%[1]s.bitbucket_workspace <workspace>`.\n", name)
+		fmt.Fprintf(out, "No Bitbucket workspace recorded; `atl bitbucket` commands need one — set it with `atl login --renew --context %s --product bitbucket --bitbucket-workspace <workspace>` or `%s`.\n", name, setWorkspaceCommand(name, "<workspace>"))
 	}
 	fmt.Fprintln(out, "The access token expires in two hours and refreshes automatically in the background; unlike Atlassian 3LO there is no separate expiry warning for it (spec §3.5).")
 	return nil

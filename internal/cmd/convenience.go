@@ -83,14 +83,15 @@ func runList(cmd *cobra.Command, resolve targetResolver, spec listSpec) error {
 
 	var buf bytes.Buffer
 	paginateErr := api.Paginate(cmd.Context(), api.PaginateOptions{
-		Client:    target.Client,
-		Request:   req,
-		BaseURL:   target.BaseURL,
-		Product:   string(spec.product),
-		Allowlist: target.Allowlist,
-		Auth:      target.Auth,
-		Out:       &buf,
-		Warnf:     func(format string, args ...any) { fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", args...) },
+		Client:       target.Client,
+		Request:      req,
+		BaseURL:      target.BaseURL,
+		Product:      string(spec.product),
+		Allowlist:    target.Allowlist,
+		Auth:         target.Auth,
+		LoginCommand: target.LoginCommand,
+		Out:          &buf,
+		Warnf:        func(format string, args ...any) { fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", args...) },
 		// These commands have no --max-pages flag of their own, so the
 		// default "pass --max-pages to raise it" message would send a user
 		// to a flag that does not exist here (task 11 review, I-3).
@@ -197,7 +198,7 @@ func runView(cmd *cobra.Command, resolve targetResolver, spec viewSpec) error {
 		return err
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
-		return api.NormalizeError(string(spec.product), resp, body)
+		return api.NormalizeError(string(spec.product), resp, body).ApplyLoginHint(target.LoginCommand)
 	}
 
 	opts := render.DetectOptions(render.AsFile(cmd.OutOrStdout()), render.AsFile(cmd.ErrOrStderr()), forceJSON(cmd), "", "")

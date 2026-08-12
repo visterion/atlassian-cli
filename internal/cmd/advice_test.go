@@ -1,10 +1,13 @@
 package cmd
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/visterion/atlassian-cli/internal/auth"
 	"github.com/visterion/atlassian-cli/internal/auth/store"
 	"github.com/visterion/atlassian-cli/internal/product"
 )
@@ -45,6 +48,20 @@ func adviceRoot(t *testing.T, stdin string) (*cobra.Command, *strings.Builder) {
 	return root, &out
 }
 
+// isLoginAdvice reports whether the advice runs `atl login` (in either of
+// its two registrations, top-level or under `atl auth`).
+func isLoginAdvice(args []string) bool {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			return false
+		}
+		if a == "login" {
+			return true
+		}
+	}
+	return false
+}
+
 // runAdvice executes the command string a message printed, after filling
 // in the <placeholders> atl cannot know. It returns the command's own
 // output and error so a caller can assert on both.
@@ -60,8 +77,19 @@ func runAdvice(t *testing.T, advice, stdin string, subst map[string]string, extr
 	if rest := strings.Join(fields, " "); strings.Contains(rest, "<") {
 		t.Fatalf("advice %q still carries an unfilled placeholder", advice)
 	}
+	// A login is given --token-stdin automatically. §4.7 forbids a token
+	// in argv, so no hint can name a command that supplies one, and
+	// without it every login fails on "no terminal to prompt on" — which
+	// would mask the far worse failure a login-shaped hint really has:
+	// succeeding, and downgrading the context's credential_kind on the
+	// way. Selected structurally (the subcommand is `login`), not by
+	// matching the wording of any particular hint.
+	args := append(fields[1:], extra...)
+	if isLoginAdvice(args) && !containsString(args, "--token-stdin") {
+		args = append(args, "--token-stdin")
+	}
 	root, out := adviceRoot(t, stdin)
-	root.SetArgs(append(fields[1:], extra...))
+	root.SetArgs(args)
 	err := root.Execute()
 	return out.String(), err
 }
@@ -174,14 +202,10 @@ contexts:
 				t.Fatalf("advice %q does not name the context it is about", advice[0])
 			}
 
-			// --token-stdin is appended rather than expected in the
-			// message: §4.7 forbids a token in argv, so no hint can name
-			// a command that supplies one, and this is the flag §4.4's
-			// own headless recipe adds. It is inert on the OAuth route.
 			out, runErr := runAdvice(t, advice[0], "a-fixture-api-token-long-enough\n", map[string]string{
 				"<host>":            "acme.atlassian.net",
 				"<you@example.com>": "me@example.com",
-			}, "--token-stdin")
+			})
 
 			if tc.oauth {
 				// An OAuth login cannot complete without a browser here,
@@ -202,5 +226,221 @@ contexts:
 				t.Fatalf("the advice ran but stored no %s credential for acme: %v", tc.product, err)
 			}
 		})
+	}
+}
+
+// TestMissingWorkspaceAdvisesACommandThatWorks pins final review X-5's
+// first item. requireBitbucketWorkspace named two commands and both were
+// wrong on the context the message is about:
+//
+//   - `atl context create --bitbucket-workspace` always fails, because
+//     the context exists — that is how the message got printed at all.
+//   - `atl login --bitbucket-workspace` exits 0 and rewrites
+//     credential_kind to api-token on a bitbucket-oauth context, stranding
+//     oauth.client_id and making the stored refresh token unreachable.
+//
+// So the assertion is not only that the advice runs, but that running it
+// leaves the credential alone: recording a workspace is a config edit.
+func TestMissingWorkspaceAdvisesACommandThatWorks(t *testing.T) {
+	for _, kind := range []string{"bitbucket-oauth", "api-token"} {
+		t.Run(kind, func(t *testing.T) {
+			writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    email: me@example.com
+    products:
+      bitbucket:
+        credential_kind: `+kind+`
+        oauth:
+          client_id: bb-client-1
+`)
+			t.Setenv("ATL_CONTEXT", "")
+			useFakeStore(t)
+
+			_, err := requireBitbucketWorkspace(&apiTarget{ContextName: "acme"})
+			if err == nil {
+				t.Fatal("a context without a workspace cannot serve atl bitbucket")
+			}
+			advice := backtickedCommands(err.Error())
+			// The message also backticks `atl bitbucket` as the thing that
+			// needs a workspace; only the runnable commands are of interest.
+			var cmds []string
+			for _, c := range advice {
+				if len(strings.Fields(c)) >= 3 {
+					cmds = append(cmds, c)
+				}
+			}
+			if len(cmds) != 1 {
+				t.Fatalf("exactly one way to fix this must be offered, got %q", advice)
+			}
+			// A token is on stdin so that a login-shaped hint would
+			// *succeed* here rather than stop on a missing token: what
+			// this test is about is the damage a successful one does.
+			if out, runErr := runAdvice(t, cmds[0], "a-fixture-api-token-long-enough\n", map[string]string{"<workspace>": "ws"}); runErr != nil {
+				t.Fatalf("the printed command %q does not work: %v (%s)", cmds[0], runErr, out)
+			}
+
+			after := loadConfigFile(t)
+			if got := after.Contexts["acme"].BitbucketWorkspace; got != "ws" {
+				t.Fatalf("bitbucket_workspace = %q after running the advice, want ws", got)
+			}
+			// Recording a workspace must not touch the credential.
+			pc := productConfig(after.Contexts["acme"], product.Bitbucket)
+			if pc.CredentialKind != kind {
+				t.Fatalf("running the advice changed credential_kind from %q to %q: the stored credential is now unreachable", kind, pc.CredentialKind)
+			}
+			if pc.OAuth == nil || pc.OAuth.ClientID != "bb-client-1" {
+				t.Fatalf("running the advice stranded the recorded client id: %+v", pc.OAuth)
+			}
+		})
+	}
+}
+
+// TestAuthRefreshAdvisesTheContextItWasAskedAbout pins final review X-5's
+// second item. `atl auth refresh --context other` printed a bare
+// `atl login --renew`, which reads the *current* context — so on the two-
+// context shape this command exists for, the advice replaced the token of
+// the context the user was not asking about. The name is in hand at that
+// line.
+func TestAuthRefreshAdvisesTheContextItWasAskedAbout(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	stubProbe(t, product.KindClassicToken, nil)
+	fake := useFakeStore(t)
+	seed(t, fake, "acme", "jira")
+	seed(t, fake, "other", "jira")
+	before, _ := fake.Get(store.Key("acme", "jira", store.KindRefresh))
+
+	out, _, err := runCommand(t, testRoot(t, newAuthRefreshCommand()), "", "refresh", "--context", "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	advice := backtickedCommands(out)
+	if len(advice) == 0 {
+		t.Fatalf("an api-token context must be told how to replace a token: %q", out)
+	}
+	for _, c := range advice {
+		if !strings.Contains(c, "--context other") {
+			t.Fatalf("advice %q acts on whichever context happens to be current, not on the one `--context other` asked about", c)
+		}
+		if runOut, runErr := runAdvice(t, c, "a-fixture-api-token-long-enough\n", nil); runErr != nil {
+			t.Fatalf("the printed command %q does not work: %v (%s)", c, runErr, runOut)
+		}
+	}
+
+	if got, _ := fake.Get(store.Key("other", "jira", store.KindRefresh)); got != "a-fixture-api-token-long-enough" {
+		t.Fatalf("running the advice did not replace the token of the context it named, got %q", got)
+	}
+	if got, _ := fake.Get(store.Key("acme", "jira", store.KindRefresh)); got != before {
+		t.Fatalf("running the advice replaced the *other* context's token (%q -> %q)", before, got)
+	}
+}
+
+// TestRejectedCredentialHintNamesALoginThatKeepsTheProvider pins final
+// review X-5's third item, the eleventh instance of advice that cannot
+// work. internal/api's normaliser writes this hint on an RFC 6749
+// credential error, which only a token endpoint produces — so it only ever
+// fires on an OAuth context. It nevertheless printed `atl auth login`,
+// with neither --oauth nor --context: on the very context that provoked it
+// that takes the API-token path, exits 0, and rewrites credential_kind,
+// stranding oauth.client_id and the stored refresh token.
+//
+// The fix cannot live in internal/api, which knows neither the context nor
+// which of the two unrelated OAuth providers it is, so the command is
+// carried on the resolved target. This test checks both halves: that the
+// wiring reaches the hint at all, and that what it carries is a login that
+// keeps the provider.
+func TestRejectedCredentialHintNamesALoginThatKeepsTheProvider(t *testing.T) {
+	writeConfig(t, `version: 1
+current-context: acme
+contexts:
+  acme:
+    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        oauth:
+          client_id: client-1
+`)
+	t.Setenv("ATL_CONTEXT", "")
+	useFakeStore(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"refresh token is invalid"}`))
+	}))
+	defer srv.Close()
+
+	cfg := loadConfigFile(t)
+	resolve := func(_ *cobra.Command, p product.Product) (*apiTarget, error) {
+		return &apiTarget{
+			ContextName:  "acme",
+			BaseURL:      srv.URL,
+			Client:       srv.Client(),
+			Auth:         auth.NewAPIToken("me@example.com", "tok"),
+			Allowlist:    allowAllHosts{},
+			LoginCommand: loginCommandFor("acme", cfg.Contexts["acme"], p),
+		}, nil
+	}
+	// All three paths that normalise an API error are covered: the single
+	// request, the paginated one (internal/api/paginate.go has its own
+	// NormalizeError call) and a convenience command (convenience.go has a
+	// third). A hint fixed in one and missed in the other two is exactly
+	// how eleven instances of this class accumulated.
+	paths := []struct {
+		name string
+		run  func() error
+	}{
+		{"api", func() error {
+			_, _, err := runCommand(t, testRoot(t, newAPICommand(resolve)), "", "api", "jira", "/rest/api/3/myself")
+			return err
+		}},
+		{"api --paginate", func() error {
+			_, _, err := runCommand(t, testRoot(t, newAPICommand(resolve)), "", "api", "jira", "/rest/api/3/search/jql", "--paginate")
+			return err
+		}},
+		{"jira issue list", func() error {
+			_, _, err := runCommand(t, testRoot(t, newJiraCommand(resolve)), "", "jira", "issue", "list")
+			return err
+		}},
+		// runView normalises through its own NormalizeError call in
+		// convenience.go, not through api.Paginate: without this case that
+		// third wiring site can be deleted with a green suite.
+		{"jira issue view", func() error {
+			_, _, err := runCommand(t, testRoot(t, newJiraCommand(resolve)), "", "jira", "issue", "view", "ABC-1")
+			return err
+		}},
+	}
+	var err error
+	for _, path := range paths {
+		e := path.run()
+		if e == nil {
+			t.Fatalf("%s: a rejected credential must fail", path.name)
+		}
+		got := backtickedCommands(e.Error())
+		if len(got) != 1 || !strings.Contains(got[0], "--context acme") {
+			t.Fatalf("%s: the hint must name the login for the context whose credential was rejected, got %q from %v", path.name, got, e)
+		}
+		err = e
+	}
+	advice := backtickedCommands(err.Error())
+	if len(advice) != 1 {
+		t.Fatalf("the hint must name exactly one command, got %q from %v", advice, err)
+	}
+	if !strings.Contains(advice[0], "--context acme") {
+		t.Fatalf("advice %q does not name the context whose credential was rejected", advice[0])
+	}
+
+	if out, runErr := runAdvice(t, advice[0], "a-fixture-api-token-long-enough\n", nil); runErr == nil {
+		t.Logf("the advice completed: %s", out)
+	}
+	after := loadConfigFile(t)
+	if got := productConfig(after.Contexts["acme"], product.Jira).CredentialKind; !isOAuthKind(got) {
+		t.Fatalf("running the hint downgraded credential_kind to %q: the recorded client id and the stored refresh token are now unreachable", got)
 	}
 }

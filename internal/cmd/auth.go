@@ -578,6 +578,32 @@ func loginCommandFor(name string, cc *config.Context, p product.Product) string 
 	return enrolCommand(name, cc, p)
 }
 
+// renewCommandsFor spells one renewal per product the context configures,
+// because one `atl login --renew` replaces one product's credential and a
+// context may hold several. A context with no product section yet has
+// nothing to renew, so the enrolling form is offered instead.
+func renewCommandsFor(name string, cc *config.Context) []string {
+	ps := productsOf(cc)
+	if len(ps) == 0 {
+		return []string{enrolCommand(name, cc, product.Jira)}
+	}
+	cmds := make([]string, 0, len(ps))
+	for _, p := range ps {
+		cmds = append(cmds, renewCommand(name, p))
+	}
+	return cmds
+}
+
+// joinCommands renders a list of commands as backticked alternatives, so
+// backtickedCommands can extract every one of them and a test can run each.
+func joinCommands(cmds []string) string {
+	quoted := make([]string, 0, len(cmds))
+	for _, c := range cmds {
+		quoted = append(quoted, "`"+c+"`")
+	}
+	return strings.Join(quoted, " or ")
+}
+
 func containsString(xs []string, s string) bool {
 	for _, x := range xs {
 		if x == s {
@@ -1044,7 +1070,13 @@ func newAuthRefreshCommand() *cobra.Command {
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "Dropped %d cached access tokens for context %q.\n", len(dropped), name)
 			if allAPIToken(cc) {
-				fmt.Fprintln(out, "This context authenticates with API tokens, which are not rotated; run `atl login --renew` to replace one.")
+				// Named, not bare (final review X-5). `atl auth refresh
+				// --context other` used to answer with `atl login --renew`,
+				// which reads the *current* context — so on the shape this
+				// very command exists to support, two contexts, the advice
+				// replaced the token of the one the user was not asking
+				// about. The name is in hand three lines up.
+				fmt.Fprintf(out, "This context authenticates with API tokens, which are not rotated; run %s to replace one.\n", joinCommands(renewCommandsFor(name, cc)))
 			}
 			return nil
 		},
