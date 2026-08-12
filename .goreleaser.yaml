@@ -1,0 +1,75 @@
+# GoReleaser config for atl (spec §8: windows/amd64, windows/arm64,
+# linux/amd64, linux/arm64; -trimpath; SBOM via Syft; signatures via Cosign).
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: atl
+    main: ./cmd/atl
+    binary: atl
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/ufelmann/atlassian-cli/internal/cmd.Version={{ .Version }}
+      - -X github.com/ufelmann/atlassian-cli/internal/cmd.Commit={{ .ShortCommit }}
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - windows
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: atl
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: >-
+      atl_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: "checksums.txt"
+
+sboms:
+  - id: atl-sbom
+    artifacts: archive
+    documents:
+      - "{{ .ArtifactName }}.sbom.json"
+
+# Cosign signs every checksums.txt entry (archives + SBOMs) keylessly via
+# Sigstore's OIDC/Fulcio flow, run from the release workflow with
+# COSIGN_EXPERIMENTAL=1 — no long-lived private key is stored in CI.
+signs:
+  - id: atl-cosign
+    cmd: cosign
+    signature: "${artifact}.sig"
+    certificate: "${artifact}.pem"
+    args:
+      - sign-blob
+      - "--yes"
+      - "--output-signature=${signature}"
+      - "--output-certificate=${certificate}"
+      - "${artifact}"
+    artifacts: checksum
+
+release:
+  draft: false
+  prerelease: auto
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^test:"
+      - "^docs:"
+      - "^chore:"
