@@ -858,7 +858,7 @@ func TestTokenFromStoreKeepsAbsentAndUnreadableApart(t *testing.T) {
 	t.Cleanup(func() { openStore = prev })
 
 	cfg := loadConfigFile(t)
-	_, err := tokenFromStore(flagCmd(t, "acme"), "acme", cfg.Contexts["acme"], product.Jira)
+	_, err := tokenFromStore(flagCmd(t, "acme"), "acme", cfg.Contexts["acme"], product.Jira, bindingRequired)
 	if err == nil {
 		t.Fatal("an unreadable store must not look like a successful read")
 	}
@@ -875,7 +875,7 @@ func TestTokenFromStoreKeepsAbsentAndUnreadableApart(t *testing.T) {
 	// The genuinely absent credential keeps its exit 4 and its advice.
 	empty := store.NewFake()
 	openStore = func(store.Selection) (store.Store, error) { return empty, nil }
-	_, err = tokenFromStore(flagCmd(t, "acme"), "acme", cfg.Contexts["acme"], product.Jira)
+	_, err = tokenFromStore(flagCmd(t, "acme"), "acme", cfg.Contexts["acme"], product.Jira, bindingRequired)
 	if got := exitcode.From(err); got != exitcode.Auth {
 		t.Fatalf("exit %d, want 4 for a genuinely missing credential: %v", got, err)
 	}

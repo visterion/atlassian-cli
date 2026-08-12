@@ -144,7 +144,7 @@ func isOAuthKind(kind string) bool {
 // newAtlassianOAuth builds the 3LO authenticator for one product of one
 // context out of the config, the credential store and the cross-process
 // lock.
-func newAtlassianOAuth(cmd *cobra.Command, name string, cc *config.Context, p product.Product) (auth.Authenticator, error) {
+func newAtlassianOAuth(cmd *cobra.Command, name string, cc *config.Context, p product.Product, policy siteBindingPolicy) (auth.Authenticator, error) {
 	if p == product.Bitbucket {
 		// Not a limitation of this build: a 3LO bearer token does not
 		// authenticate against api.bitbucket.org at all. Bitbucket OAuth
@@ -166,7 +166,7 @@ func newAtlassianOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 	// resolves to, but it does decide which hosts the transport allowlist
 	// accepts (transport.Allowlist below), which is enough to matter — so
 	// this grant is bound to its site exactly like an API token (C-1).
-	if err := verifySiteBinding(st, name, cc, p, true); err != nil {
+	if err := verifySiteBinding(st, name, cc, p, policy); err != nil {
 		return nil, err
 	}
 	path, err := config.Path()
@@ -196,7 +196,7 @@ func newAtlassianOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 // dispatch inside it the way the Atlassian one has: Bitbucket OAuth only
 // ever authenticates the bitbucket product, so p is checked once, up
 // front, rather than threaded through.
-func newBitbucketOAuth(cmd *cobra.Command, name string, cc *config.Context, p product.Product) (auth.Authenticator, error) {
+func newBitbucketOAuth(cmd *cobra.Command, name string, cc *config.Context, p product.Product, policy siteBindingPolicy) (auth.Authenticator, error) {
 	if p != product.Bitbucket {
 		// Symmetric with newAtlassianOAuth's rejection of Bitbucket: a
 		// context that configured credential_kind: bitbucket-oauth on any
@@ -223,7 +223,7 @@ func newBitbucketOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 	// never resolves against the site, so the binding of a Bitbucket-only
 	// context is usually "no site" — which is exactly the value a rewritten
 	// `site` field stops matching.
-	if err := verifySiteBinding(st, name, cc, p, true); err != nil {
+	if err := verifySiteBinding(st, name, cc, p, policy); err != nil {
 		return nil, err
 	}
 	path, err := config.Path()

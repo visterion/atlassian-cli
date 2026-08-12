@@ -559,7 +559,7 @@ func runContextSetSite(cmd *cobra.Command, arg, host string, yes bool) error {
 			// transport allowlist accepts.
 			continue
 		}
-		a, err := authenticatorFor(cmd, name, cc, p)
+		a, err := authenticatorForRebind(cmd, name, cc, p)
 		if err != nil {
 			return err
 		}

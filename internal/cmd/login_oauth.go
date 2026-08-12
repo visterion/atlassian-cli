@@ -114,7 +114,7 @@ func runOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 		return exitcode.NewError(err)
 	}
 
-	secret, err := readClientSecret(cmd, f)
+	secret, err := readClientSecret(cmd, f, oauthTokenURL)
 	if err != nil {
 		return err
 	}
@@ -332,8 +332,8 @@ func appendScopes(list []string, vals ...string) []string {
 // redaction before returning it (final review I-1): it travels in the token
 // exchange's body, and that endpoint's error descriptions are echoed back
 // into atl's own messages.
-func readClientSecret(cmd *cobra.Command, f *loginFlags) (string, error) {
-	secret, err := readClientSecretValue(cmd, f)
+func readClientSecret(cmd *cobra.Command, f *loginFlags, tokenURL string) (string, error) {
+	secret, err := readClientSecretValue(cmd, f, secretDestination(tokenURL))
 	if err != nil {
 		return "", err
 	}
@@ -343,7 +343,20 @@ func readClientSecret(cmd *cobra.Command, f *loginFlags) (string, error) {
 	return secret, nil
 }
 
-func readClientSecretValue(cmd *cobra.Command, f *loginFlags) (string, error) {
+// secretDestination is the host of the token endpoint the client secret
+// will be sent to, for the prompt to name before the secret is typed
+// (final review, closing round: every interactive secret prompt says where
+// the secret goes). It degrades to the raw endpoint rather than to nothing:
+// an unparsable URL is still more informative than a bare prompt.
+func secretDestination(tokenURL string) string {
+	u, err := url.Parse(tokenURL)
+	if err != nil || u.Host == "" {
+		return tokenURL
+	}
+	return u.Host
+}
+
+func readClientSecretValue(cmd *cobra.Command, f *loginFlags, destination string) (string, error) {
 	switch {
 	case f.clientSecretStdin:
 		raw, err := io.ReadAll(cmd.InOrStdin())
@@ -366,7 +379,7 @@ func readClientSecretValue(cmd *cobra.Command, f *loginFlags) (string, error) {
 		}
 		return secret, nil
 	case stdinIsTerminal():
-		secret, err := readSecret(cmd, "OAuth client secret: ")
+		secret, err := readSecret(cmd, "OAuth client secret", destination)
 		if err != nil {
 			return "", err
 		}
@@ -582,7 +595,7 @@ func runBitbucketOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 		return exitcode.NewError(err)
 	}
 
-	secret, err := readClientSecret(cmd, f)
+	secret, err := readClientSecret(cmd, f, bitbucketOAuthTokenURL)
 	if err != nil {
 		return err
 	}

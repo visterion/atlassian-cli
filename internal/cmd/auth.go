@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -314,7 +315,7 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 		return exitcode.NewError(err)
 	}
 
-	token, err := readToken(cmd, f.tokenStdin)
+	token, err := readToken(cmd, f.tokenStdin, tokenDestination(site))
 	if err != nil {
 		return err
 	}
@@ -863,7 +864,16 @@ func probeTokenBase(cmd *cobra.Command, client *http.Client, p product.Product, 
 
 // readToken gets the credential from stdin or a hidden prompt — never from
 // an argument (spec §4.7).
-func readToken(cmd *cobra.Command, fromStdin bool) (string, error) {
+//
+// destination is the host the token will be sent to, and it is part of the
+// prompt rather than of the confirmation afterwards (final review, closing
+// round). `atl login --renew` on a context whose `site` was rewritten by
+// hand is the one path that still hands a *fresh* credential to a host of
+// someone else's choosing — the stored one is already refused by the site
+// binding — and the bare "API token: " prompt named that host only in the
+// success line printed once the token was already gone. A secret is only
+// given knowingly if the reader can see where it goes before typing it.
+func readToken(cmd *cobra.Command, fromStdin bool, destination string) (string, error) {
 	if fromStdin {
 		raw, err := io.ReadAll(cmd.InOrStdin())
 		if err != nil {
@@ -881,7 +891,7 @@ func readToken(cmd *cobra.Command, fromStdin bool) (string, error) {
 	if !stdinIsTerminal() {
 		return "", exitcode.NewError(errors.New("no terminal to prompt on: pipe the token in with --token-stdin (atl never accepts a token as an argument)"))
 	}
-	token, err := readSecret(cmd, "API token: ")
+	token, err := readSecret(cmd, "API token", destination)
 	if err != nil {
 		return "", err
 	}
@@ -892,6 +902,28 @@ func readToken(cmd *cobra.Command, fromStdin bool) (string, error) {
 		return "", err
 	}
 	return token, nil
+}
+
+// tokenDestination names the host an API token entered at the prompt will
+// be sent to. A context with a site is verified against that site (or the
+// gateway it resolves to, which the site decides); a Bitbucket-only context
+// has no site and its token goes to Bitbucket.
+func tokenDestination(site string) string {
+	if site != "" {
+		return site
+	}
+	// Derived rather than spelled again: product.BaseURL is the single
+	// authority for where a Bitbucket credential goes, and a second literal
+	// here would be the thing that goes stale.
+	base, err := product.BaseURL(product.Bitbucket, product.KindClassicToken, "", "")
+	if err != nil {
+		return "Bitbucket"
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return base
+	}
+	return u.Host
 }
 
 // registerSuppliedCredential registers a credential atl was handed — by a
@@ -1538,7 +1570,13 @@ func openStoreForContext(cmd *cobra.Command, cc *config.Context) (store.Store, e
 	return st, nil
 }
 
-func stdinIsTerminal() bool { return isTerminal(os.Stdin) }
+// stdinIsTerminal is a var so a test can reach the interactive prompts
+// without a pty. It is the same seam openStore, fetchCloudID and
+// probeCredentialKind use: without it, every prompt in this package is
+// unreachable from a test, and "the prompt names the host the secret goes
+// to" — the property that stops `atl login --renew` on a tampered context
+// from being a silent handover — could only be string-matched.
+var stdinIsTerminal = func() bool { return isTerminal(os.Stdin) }
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {

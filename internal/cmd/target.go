@@ -252,6 +252,21 @@ func baseKind(ctx context.Context, client *http.Client, name string, cc *config.
 // own scheme-derivation rule ("exec" answers neither Basic nor Bearer) and
 // was corrected after review.
 func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p product.Product) (auth.Authenticator, error) {
+	return authenticatorWithBinding(cmd, name, ctx, p, bindingRequired)
+}
+
+// authenticatorForRebind is authenticatorFor for `atl context set-site`:
+// the credential is read in order to be re-verified against, and re-bound
+// to, the host named on that command line, so the binding it currently
+// carries is the thing being changed rather than a precondition. Without
+// this the command could not repair the very mismatch binding.go's refusal
+// advises it for — the credential's binding names the old host, and
+// enforcing it would refuse the repair (final review, closing round).
+func authenticatorForRebind(cmd *cobra.Command, name string, ctx *config.Context, p product.Product) (auth.Authenticator, error) {
+	return authenticatorWithBinding(cmd, name, ctx, p, bindingRebinding)
+}
+
+func authenticatorWithBinding(cmd *cobra.Command, name string, ctx *config.Context, p product.Product, policy siteBindingPolicy) (auth.Authenticator, error) {
 	// The site binding (final review C-1). The three store-backed paths
 	// enforce it where they read the credential — tokenFromStore below,
 	// newAtlassianOAuth and newBitbucketOAuth — and require a recorded
@@ -264,7 +279,7 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 		return nil, err
 	}
 	if ctx.CredentialExec != nil || envTok != "" {
-		if err := checkRecordedSiteBinding(cmd, name, ctx, p); err != nil {
+		if err := checkRecordedSiteBinding(cmd, name, ctx, p, recordedPolicy(policy)); err != nil {
 			return nil, err
 		}
 	}
@@ -302,7 +317,7 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 		// as a bearer token (or the OAuth token as Basic) would be a
 		// credential mix-up presented as a login. A context that wants an
 		// environment token is an api-token context.
-		return newAtlassianOAuth(cmd, name, ctx, p)
+		return newAtlassianOAuth(cmd, name, ctx, p, policy)
 	case kindBitbucketOAuth:
 		if ctx.CredentialExec != nil {
 			// Same reasoning as the Atlassian arm above: an exec-sourced
@@ -311,7 +326,7 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 			// and the §4.6 cross-process lock) entirely.
 			return newExecAuthenticator(cmd, ctx.CredentialExec, auth.ExecBearer, kindBitbucketOAuth, "")
 		}
-		return newBitbucketOAuth(cmd, name, ctx, p)
+		return newBitbucketOAuth(cmd, name, ctx, p, policy)
 	case "exec":
 		// "exec" is not a kind, and this is now the only place that can
 		// say so: `atl config set` no longer writes credential_kind at all
@@ -327,7 +342,7 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 	token := envTok
 	if token == "" {
 		var err error
-		token, err = tokenFromStore(cmd, name, ctx, p)
+		token, err = tokenFromStore(cmd, name, ctx, p, policy)
 		if err != nil {
 			return nil, err
 		}
@@ -369,7 +384,7 @@ func errStream(cmd *cobra.Command) io.Writer {
 	return cmd.ErrOrStderr()
 }
 
-func tokenFromStore(cmd *cobra.Command, name string, cc *config.Context, p product.Product) (string, error) {
+func tokenFromStore(cmd *cobra.Command, name string, cc *config.Context, p product.Product, policy siteBindingPolicy) (string, error) {
 	// The store is the one the context records (spec §4.2), which is what
 	// makes `atl login --store file` a one-off decision rather than an
 	// ATL_STORE every later command has to carry.
@@ -404,7 +419,7 @@ func tokenFromStore(cmd *cobra.Command, name string, cc *config.Context, p produ
 	// Checked after the credential is found and before it is handed out:
 	// the binding is what stops a rewritten `site` from turning this token
 	// into a request to a host of someone else's choosing (C-1).
-	if err := verifySiteBinding(st, name, cc, p, true); err != nil {
+	if err := verifySiteBinding(st, name, cc, p, policy); err != nil {
 		return "", err
 	}
 	return token, nil

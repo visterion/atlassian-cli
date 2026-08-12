@@ -278,3 +278,178 @@ func TestContextSetSiteWithoutConfirmationSendsNothing(t *testing.T) {
 		t.Fatalf("site = %q: a refused set-site must change nothing", got)
 	}
 }
+
+// TestBindingRefusalAdviceRepairsTheMismatch is the thirteenth instance of
+// the "advice that cannot work" class, and the form that finally catches
+// it: the refusal's own command is extracted from the message and
+// *executed* against the state that produced it.
+//
+// Every earlier binding test drove `set-site` from a *matching* state, so
+// the command binding.go prints was never run from the mismatch it is
+// printed for. It could not have worked: it named the context's current
+// site, which set-site refuses ("already uses site X"), and the only
+// remaining suggestion was `atl login --renew`, which re-binds to the
+// rewritten host and sends a freshly typed token there. A fail-closed
+// refusal that funnels the user into handing the attacker a new credential
+// is worse than no message.
+func TestBindingRefusalAdviceRepairsTheMismatch(t *testing.T) {
+	cases := []struct {
+		name    string
+		newSite string // the hand edit; "" removes the site field entirely
+	}{
+		{name: "site rewritten to another host", newSite: "evil.example.com"},
+		{name: "site rewritten to a host with a port", newSite: "evil.example.com:9443"},
+		{name: "site field removed altogether", newSite: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := loginAndRewriteSite(t, "acme.atlassian.net")
+			if tc.newSite == "" {
+				writeConfigInPlace(t, strings.Replace(boundContext, "    site: acme.atlassian.net\n", "", 1))
+			} else {
+				writeConfigInPlace(t, strings.Replace(boundContext, "site: acme.atlassian.net", "site: "+tc.newSite, 1))
+			}
+
+			_, err := resolveTarget(flagCmd(t, ""), product.Jira)
+			if err == nil {
+				t.Fatal("the rewritten site must be refused")
+			}
+			var advice string
+			for _, c := range backtickedCommands(err.Error()) {
+				if strings.HasPrefix(c, "atl context set-site") {
+					advice = c
+				}
+			}
+			if advice == "" {
+				t.Fatalf("the refusal prints no set-site command to repair the mismatch: %v", err)
+			}
+
+			stubCloudID(t, "cid-1")
+			probed := stubProbeRecordingSite(t, product.KindClassicToken)
+			// --yes only: set-site is allowed to ask, and a test has no
+			// terminal. Everything else is the printed command verbatim.
+			out, runErr := runAdvice(t, advice, "", nil, "--yes")
+			if runErr != nil {
+				t.Fatalf("the advice the refusal printed does not work: %v\n%s\nadvice: %s\nrefusal: %v", runErr, out, advice, err)
+			}
+			if len(*probed) != 1 || (*probed)[0] != "acme.atlassian.net" {
+				t.Fatalf("probed = %v; the repair re-verifies the credential against the host it was issued for", *probed)
+			}
+
+			// The repair actually repaired: the context names its own site
+			// again, the binding is untouched, and the credential works.
+			if got := loadWrittenConfig(t).Contexts["acme"].Site; got != "acme.atlassian.net" {
+				t.Fatalf("site = %q after the repair", got)
+			}
+			if got, _ := fake.Get(store.Key("acme", "jira", store.KindSiteBinding)); got != "acme.atlassian.net" {
+				t.Fatalf("binding = %q after the repair", got)
+			}
+			if _, err := resolveTarget(flagCmd(t, ""), product.Jira); err != nil {
+				t.Fatalf("the repaired context must work: %v", err)
+			}
+		})
+	}
+}
+
+// bitbucketOnlyContext is what `atl login --product bitbucket` leaves
+// behind: no site at all, so the recorded binding is noSiteBinding.
+const bitbucketOnlyContext = `version: 1
+current-context: acme
+contexts:
+  acme:
+    bitbucket_workspace: ws
+    email: user@example.com
+    products:
+      bitbucket:
+        credential_kind: api-token
+        token_base: site
+`
+
+// TestBindingRefusalOnANoSiteCredentialAdvisesSomethingRunnable covers the
+// mismatch set-site cannot express: the credential was issued for a context
+// with *no* site, and a hand edit gave the context one. `atl context
+// set-site` has no spelling for "no site", so the message must not pretend
+// otherwise -- and must still say what to do.
+func TestBindingRefusalOnANoSiteCredentialAdvisesSomethingRunnable(t *testing.T) {
+	writeConfig(t, bitbucketOnlyContext)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	if err := fake.Set(store.Key("acme", "bitbucket", store.KindRefresh), "SUPERSECRETTOKEN"); err != nil {
+		t.Fatal(err)
+	}
+	bindSite(t, fake, store.Key("acme", "bitbucket", store.KindSiteBinding), "")
+	writeConfigInPlace(t, strings.Replace(bitbucketOnlyContext,
+		"    bitbucket_workspace: ws\n", "    site: evil.example.com\n    bitbucket_workspace: ws\n", 1))
+
+	_, err := resolveTarget(flagCmd(t, ""), product.Bitbucket)
+	if err == nil {
+		t.Fatal("a credential issued for a context with no site must not travel to one")
+	}
+	for _, c := range backtickedCommands(err.Error()) {
+		if strings.HasPrefix(c, "atl context set-site") {
+			t.Fatalf("the message advises %q, which cannot express \"no site\": %v", c, err)
+		}
+		if strings.Contains(c, "<") {
+			t.Fatalf("the message advises %q, which nobody can run as printed: %v", c, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "site") {
+		t.Fatalf("the message must name the field to remove: %v", err)
+	}
+
+	// And the repair the message describes -- taking the site back out --
+	// really does repair it.
+	writeConfigInPlace(t, bitbucketOnlyContext)
+	if _, err := resolveTarget(flagCmd(t, ""), product.Bitbucket); err != nil {
+		t.Fatalf("removing the site again must restore the context: %v", err)
+	}
+}
+
+// TestBindingRefusalAdviceRepairsACredentialExecContext is the same repair
+// on the source that never touches the store. The binding an earlier login
+// left behind is honoured for credential_exec too (checkRecordedSiteBinding),
+// so the same mismatch — and the same refusal — is reachable there, and the
+// command it prints has to work there as well.
+func TestBindingRefusalAdviceRepairsACredentialExecContext(t *testing.T) {
+	const execContext = boundContext + `    credential_exec:
+      command: /usr/local/bin/atl-cred
+`
+	writeConfig(t, execContext)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	bindSite(t, fake, store.Key("acme", "jira", store.KindSiteBinding), "acme.atlassian.net")
+	writeConfigInPlace(t, strings.Replace(execContext, "site: acme.atlassian.net", "site: evil.example.com", 1))
+
+	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err == nil {
+		t.Fatal("a rewritten site must not reach a credential_exec credential")
+	}
+	var advice string
+	for _, c := range backtickedCommands(err.Error()) {
+		if strings.HasPrefix(c, "atl context set-site") {
+			advice = c
+		}
+	}
+	if advice == "" {
+		t.Fatalf("the refusal prints no set-site command: %v", err)
+	}
+
+	stubCloudID(t, "cid-1")
+	probed := stubProbeRecordingSite(t, product.KindClassicToken)
+	if out, runErr := runAdvice(t, advice, "", nil, "--yes"); runErr != nil {
+		t.Fatalf("the advice does not work on a credential_exec context: %v\n%s", runErr, out)
+	}
+	if len(*probed) != 1 || (*probed)[0] != "acme.atlassian.net" {
+		t.Fatalf("probed = %v, want the host the credential was issued for", *probed)
+	}
+	if got := loadWrittenConfig(t).Contexts["acme"].Site; got != "acme.atlassian.net" {
+		t.Fatalf("site = %q after the repair", got)
+	}
+	if _, err := resolveTarget(flagCmd(t, ""), product.Jira); err != nil {
+		t.Fatalf("the repaired context must work: %v", err)
+	}
+}

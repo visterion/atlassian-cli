@@ -47,7 +47,18 @@ func promptFor(cmd *cobra.Command, label string) (string, error) {
 // readSecret asks for a value without echoing it. It reads from the real
 // terminal file descriptor, which is the only way to turn echo off, and is
 // therefore only reached once stdinIsTerminal has said there is one.
-func readSecret(cmd *cobra.Command, label string) (string, error) {
+//
+// what and destination are separate parameters rather than one ready-made
+// label so that no caller can prompt for a secret without saying where it
+// goes (final review, closing round). The old signature took the whole
+// label, and both callers passed a bare "API token: " / "OAuth client
+// secret: " — so `atl login --renew` on a context whose `site` had been
+// rewritten by hand read a freshly typed token and only afterwards printed
+// which host it had gone to. Making the destination a parameter turns
+// "every secret prompt names its destination" into something the compiler
+// enforces instead of something a sweep has to keep rediscovering.
+func readSecret(cmd *cobra.Command, what, destination string) (string, error) {
+	label := fmt.Sprintf("%s for %s: ", what, destination)
 	fmt.Fprint(cmd.ErrOrStderr(), label)
 	raw, err := term.ReadPassword(int(os.Stdin.Fd()))
 	fmt.Fprintln(cmd.ErrOrStderr())

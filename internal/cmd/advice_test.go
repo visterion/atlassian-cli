@@ -188,7 +188,7 @@ contexts:
 			fake := useFakeStore(t)
 
 			cfg := loadConfigFile(t)
-			_, err := tokenFromStore(flagCmd(t, "acme"), "acme", cfg.Contexts["acme"], tc.product)
+			_, err := tokenFromStore(flagCmd(t, "acme"), "acme", cfg.Contexts["acme"], tc.product, bindingRequired)
 			if err == nil {
 				t.Fatal("an empty store has no credential to hand out")
 			}
