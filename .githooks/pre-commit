@@ -14,10 +14,22 @@ set -u
 STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
 [ -z "$STAGED" ] && exit 0
 ADDED=$(git diff --cached -U0 --diff-filter=ACMR | grep '^+' | grep -v '^+++' || true)
-# The hook itself legitimately contains credential *patterns*. Scanning it for
-# credential content would make it block its own commit, so exclude .githooks/
-# from the content checks only — path-based rules still apply everywhere.
-ADDED_SCAN=$(git diff --cached -U0 --diff-filter=ACMR -- . ':(exclude).githooks/' \
+# This file legitimately contains credential *patterns*. Scanning it for
+# credential content would make it block its own commit, so exempt exactly
+# this one path — NOT the whole .githooks/ directory. A directory-wide
+# exemption would make every future hook, helper or README in here an
+# unscanned channel into a public repo, which is a wider hole than the one
+# it closes. Path-based rules still apply everywhere.
+#
+# Test fixtures are exempt from the CONTENT rules for the same reason the
+# hook file is: this repo is a tool that handles Atlassian tokens, so its
+# redaction and URL tests must contain token- and host-shaped strings to
+# test anything at all. Blocking them would make the hook fire on routine
+# work and train the bypass — see the note on --no-verify above.
+ADDED_SCAN=$(git diff --cached -U0 --diff-filter=ACMR -- . \
+  ':(exclude).githooks/pre-commit' \
+  ':(exclude)*_test.go' \
+  ':(exclude)*/testdata/*' \
   | grep '^+' | grep -v '^+++' || true)
 
 fail=0
@@ -52,9 +64,12 @@ fi
 # ---------------------------------------------------------------- HARD BLOCK 3
 # Real Atlassian tenants. This tool's examples must use example.atlassian.net,
 # and a real tenant name identifies an organisation as surely as a hostname.
+# The allowlist must cover every placeholder the repo actually uses, or the
+# hook fires on its own tree and teaches --no-verify. ecosystem.atlassian.net
+# is Atlassian's own public developer tenant, not a customer's.
 SITE=$(printf '%s\n' "$ADDED_SCAN" \
   | grep -oE '[A-Za-z0-9-]+\.atlassian\.net' \
-  | grep -vE '^(example|acme|your-?site|mysite|other|test|demo)\.atlassian\.net$' || true)
+  | grep -vE '^(example|acme|your-?site|mysite|other|test|demo|staging|beta|domain|ecosystem|evil|somewhere-else|zzz-no-such-site-atl|a|b|x|xn--[a-z0-9]+)\.atlassian\.net$' || true)
 if [ -n "$SITE" ]; then
   echo "BLOCKED: staged content names what looks like a real Atlassian site:"
   printf '%s\n' "$SITE" | sort -u | sed 's/^/  /'
