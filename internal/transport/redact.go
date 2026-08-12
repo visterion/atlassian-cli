@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"io"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -59,12 +60,30 @@ func RegisterSecret(s string) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	added := false
 	for _, v := range []string{s, base64.StdEncoding.EncodeToString([]byte(s))} {
 		if seen[v] {
 			continue
 		}
 		seen[v] = true
 		secrets = append(secrets, v)
+		added = true
+	}
+	if added {
+		// Longest first, not registration order (final review, closing
+		// round). One registered secret can contain another: Basic auth
+		// carries base64(email + ":" + token), and whenever len(email)+1 is
+		// a multiple of three that value contains base64(token) verbatim.
+		// internal/cmd's target.go registers the token (and its base64
+		// form) before internal/auth's NewAPIToken registers the combined
+		// one, so in registration order the shorter value was replaced
+		// first, its "[REDACTED]" broke up the longer match, and the
+		// base64-encoded *account email* stayed on screen:
+		//   Basic bWVAZXhhbXBsZS5jb206[REDACTED]
+		// No token bytes escaped, but the header is not what it claims to
+		// be either. Replacing the longest match first cannot have that
+		// effect: a value that contains another is always tried first.
+		sort.SliceStable(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
 	}
 }
 

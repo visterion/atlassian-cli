@@ -112,3 +112,38 @@ func TestRedactWriterMasksWhatIsWrittenThroughIt(t *testing.T) {
 		t.Fatalf("the writer mangled the surrounding output: %q", buf.String())
 	}
 }
+
+// TestOverlappingSecretsMaskTheLongestFirst is the aligning-email case. A
+// Basic-auth credential is base64(email + ":" + token); when len(email)+1
+// is a multiple of three, base64 encodes the token part at the same
+// alignment it would on its own, so the combined value *contains*
+// base64(token) verbatim.
+//
+// Registration order puts the shorter one first (internal/cmd's target.go
+// registers the token as it leaves the store, internal/auth's NewAPIToken
+// registers the combined form afterwards), so replacing in that order
+// destroyed the longer match and left the base64-encoded account email on
+// screen: "Basic bWVAZXhhbXBsZS5jb206[REDACTED]".
+func TestOverlappingSecretsMaskTheLongestFirst(t *testing.T) {
+	const email = "me@example.com" // len 14, so (14+1)%3 == 0: the alignment that overlaps
+	const token = "an-api-token-long-enough-to-mask"
+	if (len(email)+1)%3 != 0 {
+		t.Fatalf("this fixture only exercises the defect when the email aligns; len(%q)+1 = %d", email, len(email)+1)
+	}
+	credential := base64.StdEncoding.EncodeToString([]byte(email + ":" + token))
+	if !strings.Contains(credential, base64.StdEncoding.EncodeToString([]byte(token))) {
+		t.Fatal("the fixture is meant to have one registered secret contain the other")
+	}
+
+	// Registered in the order the real code registers them.
+	RegisterSecret(token)
+	RegisterSecret(email + ":" + token)
+
+	got := RedactSecrets("Authorization: Basic " + credential)
+	if got != "Authorization: Basic [REDACTED]" {
+		t.Fatalf("RedactSecrets = %q; the whole credential must go, not the part that happened to be registered first", got)
+	}
+	if strings.Contains(got, base64.StdEncoding.EncodeToString([]byte(email))[:8]) {
+		t.Fatalf("the account email survived redaction: %q", got)
+	}
+}
