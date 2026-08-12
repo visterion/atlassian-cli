@@ -1617,3 +1617,57 @@ func seed(t *testing.T, st store.Store, ctx, prod string) {
 		}
 	}
 }
+
+// failingAuth is an Authenticator whose Apply fails with an already
+// classified error, the way a broken credential_exec, a rejected refresh
+// grant or an expired API token does. It exists so a test can ask what
+// exit code a command derives from an authentication failure that never
+// reaches the network.
+type failingAuth struct{ err error }
+
+func (f failingAuth) Kind() string { return kindAPIToken }
+func (f failingAuth) Apply(*http.Request) error {
+	return f.err
+}
+
+// TestWhoamiKeepsTheExitCodeOfAFailingAuthenticator pins final review X-1.
+// runWhoami used to wrap Auth.Apply's error in exitcode.NewError, and
+// exitcode.From matches the *outer* *exitcode.Err first, so every
+// authentication failure that never reached the server came out of
+// `atl whoami` as exit 1 while `atl api` and the convenience commands
+// answered 4 on the identical failure. That breaks spec §3.4's own script
+// idiom (`if [ $? -eq 4 ]; then atl login; fi`) on the very command a
+// script uses to check whether it is authenticated.
+//
+// The assertion is a comparison against `atl api`, not a hard-coded 4:
+// what the finding is about is the two commands disagreeing, so the test
+// fails if either side drifts.
+func TestWhoamiKeepsTheExitCodeOfAFailingAuthenticator(t *testing.T) {
+	writeConfig(t, twoContexts)
+	t.Setenv("ATL_CONTEXT", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"accountId":"5b10a"}`))
+	}))
+	defer srv.Close()
+
+	applyErr := exitcode.NewAuth(errors.New("credential_exec command failed: exit status 7"))
+	resolve := func(*cobra.Command, product.Product) (*apiTarget, error) {
+		return &apiTarget{
+			ContextName: "acme",
+			BaseURL:     srv.URL,
+			Client:      srv.Client(),
+			Auth:        failingAuth{err: applyErr},
+		}, nil
+	}
+
+	_, _, whoamiErr := runCommand(t, testRoot(t, newWhoamiCommand(resolve)), "", "whoami")
+	_, _, apiErr := runCommand(t, testRoot(t, newAPICommand(resolve)), "", "api", "jira", "/rest/api/3/myself")
+
+	if got, want := exitcode.From(whoamiErr), exitcode.From(apiErr); got != want {
+		t.Fatalf("atl whoami exits %d on the same failing credential atl api exits %d on: §3.4's `if [ $? -eq 4 ]` idiom has to mean the same thing on both (%v)", got, want, whoamiErr)
+	}
+	if got := exitcode.From(whoamiErr); got != exitcode.Auth {
+		t.Fatalf("an authentication failure is exit 4, got %d: %v", got, whoamiErr)
+	}
+}

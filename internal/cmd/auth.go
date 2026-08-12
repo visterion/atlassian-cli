@@ -1321,7 +1321,19 @@ func runWhoami(cmd *cobra.Command, resolve targetResolver) error {
 		return exitcode.NewError(err)
 	}
 	if err := target.Auth.Apply(req); err != nil {
-		return exitcode.NewError(err)
+		// Returned untouched, never wrapped in exitcode.NewError (final
+		// review X-1). Apply's failures are already classified — a failing
+		// credential_exec, an expired refresh grant and an unreadable
+		// keyring each carry their own code — and wrapping them puts an
+		// outer *exitcode.Err in front, which exitcode.From matches first
+		// (exitcode.go's From), discarding the inner exit 4. That made
+		// `atl whoami` the one command that answered 1 where `atl api` and
+		// `atl jira issue list` answered 4 on the identical failure, i.e.
+		// it broke §3.4's own script idiom (`if [ $? -eq 4 ]; then atl
+		// login; fi`) precisely on the command a script uses to *check*
+		// auth. The other two Apply call sites (api.go, api/paginate.go)
+		// have always returned it untouched.
+		return err
 	}
 	resp, err := target.Client.Do(req)
 	if err != nil {
