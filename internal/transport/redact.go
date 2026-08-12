@@ -8,7 +8,19 @@ import (
 	"sync"
 )
 
-const minSecretLen = 8
+// MinSecretLen is the shortest value Redact will mask. Below it, masking
+// does more harm than good: a five-character secret is indistinguishable
+// from an ordinary word or an issue key in the surrounding text, and
+// replacing every occurrence would corrupt output that has nothing to do
+// with the credential.
+//
+// It is exported because the honest response to "this secret is too short
+// to mask" is to refuse the secret, not to print it (final review I-3).
+// Callers that accept a credential from a human, a file or a broker check
+// Maskable and fail closed; see internal/auth/exec.go's validateToken.
+const MinSecretLen = 8
+
+const minSecretLen = MinSecretLen
 
 var (
 	mu sync.RWMutex
@@ -55,6 +67,9 @@ func RegisterSecret(s string) {
 		secrets = append(secrets, v)
 	}
 }
+
+// Maskable reports whether a value is long enough for Redact to mask.
+func Maskable(s string) bool { return len(s) >= minSecretLen }
 
 func Redact(s string) string {
 	return authHeaderPattern.ReplaceAllString(RedactSecrets(s), "${1}[REDACTED]")

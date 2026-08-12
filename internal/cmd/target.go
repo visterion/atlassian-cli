@@ -244,7 +244,11 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 	// nowhere to record one, so they are checked here against whatever an
 	// earlier login left behind, and only when there is something to check
 	// against (checkRecordedSiteBinding).
-	if ctx.CredentialExec != nil || envToken(p) != "" {
+	envTok, err := envToken(p)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.CredentialExec != nil || envTok != "" {
 		if err := checkRecordedSiteBinding(cmd, name, ctx, p); err != nil {
 			return nil, err
 		}
@@ -305,7 +309,7 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 		return nil, exitcode.NewError(fmt.Errorf("context %q: unknown credential_kind %q for %s: expected %q, %q or %q", name, kind, p, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth))
 	}
 
-	token := envToken(p)
+	token := envTok
 	if token == "" {
 		var err error
 		token, err = tokenFromStore(cmd, name, ctx, p)
@@ -378,15 +382,24 @@ func tokenFromStore(cmd *cobra.Command, name string, cc *config.Context, p produ
 // envToken reads the credential a CI runner passes in the environment
 // (spec §4.2, §4.7). ATL_{PRODUCT}_TOKEN is the specific answer and beats
 // the catch-all ATL_TOKEN.
-func envToken(p product.Product) string {
-	t := os.Getenv("ATL_" + strings.ToUpper(string(p)) + "_TOKEN")
+func envToken(p product.Product) (string, error) {
+	name := "ATL_" + strings.ToUpper(string(p)) + "_TOKEN"
+	t := os.Getenv(name)
 	if t == "" {
-		t = os.Getenv("ATL_TOKEN")
+		name, t = "ATL_TOKEN", os.Getenv("ATL_TOKEN")
+	}
+	if t == "" {
+		return "", nil
+	}
+	// Refused rather than used, for the same reason credential_exec refuses
+	// one (final review I-3, auth.validateToken): a credential atl cannot
+	// mask in its own output is a credential it cannot keep, and nothing a
+	// real Atlassian token looks like is anywhere near this short.
+	if !transport.Maskable(t) {
+		return "", exitcode.NewError(fmt.Errorf("%s holds a %d-character credential, and atl refuses one shorter than %d characters: it could not mask a value that short in its own output (spec §4.5) without corrupting unrelated text", name, len(t), transport.MinSecretLen))
 	}
 	// An environment token is as much a credential as a stored one, and
 	// nothing registered it before (final review I-1).
-	if t != "" {
-		transport.RegisterSecret(t)
-	}
-	return t
+	transport.RegisterSecret(t)
+	return t, nil
 }

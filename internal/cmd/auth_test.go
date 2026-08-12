@@ -142,7 +142,7 @@ func TestLoginRecordsTokenBaseSoLaterRunsDoNotProbe(t *testing.T) {
 	probes := stubProbe(t, product.KindScopedToken, nil)
 
 	root := testRoot(t, NewLoginCommand())
-	if _, _, err := runCommand(t, root, "s3cret\n",
+	if _, _, err := runCommand(t, root, "s3cret-fixture-token\n",
 		"login", "--site", "acme.atlassian.net", "--email", "me@example.com",
 		"--product", "jira", "--token-stdin", "--token-expires-in", "30"); err != nil {
 		t.Fatalf("login: %v", err)
@@ -166,7 +166,7 @@ func TestLoginRecordsTokenBaseSoLaterRunsDoNotProbe(t *testing.T) {
 	if pc.TokenBase != tokenBaseGateway {
 		t.Fatalf("token_base = %q, want %q: the probe's answer must be written down", pc.TokenBase, tokenBaseGateway)
 	}
-	if got, err := fake.Get(store.Key("acme", "jira", store.KindRefresh)); err != nil || got != "s3cret" {
+	if got, err := fake.Get(store.Key("acme", "jira", store.KindRefresh)); err != nil || got != "s3cret-fixture-token" {
 		t.Fatalf("stored credential = %q, %v", got, err)
 	}
 
@@ -194,7 +194,7 @@ func TestLoginClassicTokenRecordsTheSiteBase(t *testing.T) {
 	stubProbe(t, product.KindClassicToken, nil)
 
 	root := testRoot(t, NewLoginCommand())
-	if _, _, err := runCommand(t, root, "s3cret\n",
+	if _, _, err := runCommand(t, root, "s3cret-fixture-token\n",
 		"login", "--site", "acme.atlassian.net", "--email", "me@example.com",
 		"--product", "jira", "--token-stdin"); err != nil {
 		t.Fatalf("login: %v", err)
@@ -231,7 +231,7 @@ func TestLoginProbeRejectionPersistsNothing(t *testing.T) {
 	t.Cleanup(func() { probeCredentialKind = prevProbe })
 
 	root := testRoot(t, NewLoginCommand())
-	_, _, err := runCommand(t, root, "s3cret\n",
+	_, _, err := runCommand(t, root, "s3cret-fixture-token\n",
 		"login", "--site", "acme.atlassian.net", "--email", "me@example.com",
 		"--product", "jira", "--product", "confluence", "--token-stdin")
 	if exitcode.From(err) != exitcode.Auth {
@@ -263,7 +263,7 @@ func TestLoginRollsBackTheStoredTokenWhenTheConfigWriteFails(t *testing.T) {
 	t.Cleanup(func() { saveConfigFile = prevSave })
 
 	root := testRoot(t, NewLoginCommand())
-	_, _, err := runCommand(t, root, "s3cret\n",
+	_, _, err := runCommand(t, root, "s3cret-fixture-token\n",
 		"login", "--site", "acme.atlassian.net", "--email", "me@example.com",
 		"--product", "jira", "--product", "confluence", "--token-stdin")
 	if exitcode.From(err) != exitcode.Error {
@@ -500,7 +500,7 @@ func TestLoginBitbucketOnlyContextIsNeverProbed(t *testing.T) {
 	t.Cleanup(func() { fetchCloudID = prevFetch })
 
 	root := testRoot(t, NewLoginCommand())
-	if _, _, err := runCommand(t, root, "s3cret\n",
+	if _, _, err := runCommand(t, root, "s3cret-fixture-token\n",
 		"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com", "--token-stdin"); err != nil {
 		t.Fatalf("login: %v", err)
 	}
@@ -530,7 +530,7 @@ func TestLoginWithoutValidityRecordsNoExpiry(t *testing.T) {
 	stubProbe(t, product.KindClassicToken, nil)
 
 	root := testRoot(t, NewLoginCommand())
-	out, _, err := runCommand(t, root, "s3cret\n",
+	out, _, err := runCommand(t, root, "s3cret-fixture-token\n",
 		"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com", "--token-stdin")
 	if err != nil {
 		t.Fatal(err)
@@ -552,7 +552,7 @@ func TestLoginRejectsAnOutOfRangeValidity(t *testing.T) {
 
 	for _, days := range []string{"0", "-1", "366"} {
 		root := testRoot(t, NewLoginCommand())
-		_, _, err := runCommand(t, root, "s3cret\n",
+		_, _, err := runCommand(t, root, "s3cret-fixture-token\n",
 			"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com",
 			"--token-stdin", "--token-expires-in", days)
 		if exitcode.From(err) != exitcode.Error {
@@ -576,7 +576,7 @@ func TestLoginRecordsTheSelfReportedExpiry(t *testing.T) {
 	t.Cleanup(func() { timeNow = prev })
 
 	root := testRoot(t, NewLoginCommand())
-	if _, _, err := runCommand(t, root, "s3cret\n",
+	if _, _, err := runCommand(t, root, "s3cret-fixture-token\n",
 		"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com",
 		"--token-stdin", "--token-expires-in", "30"); err != nil {
 		t.Fatal(err)
@@ -604,7 +604,7 @@ func TestLoginRenewReusesTheContext(t *testing.T) {
 	t.Cleanup(func() { fetchCloudID = prevFetch })
 
 	root := testRoot(t, NewLoginCommand())
-	if _, _, err := runCommand(t, root, "renewed\n", "login", "--renew", "--token-stdin"); err != nil {
+	if _, _, err := runCommand(t, root, "renewed-token\n", "login", "--renew", "--token-stdin"); err != nil {
 		t.Fatalf("renew: %v", err)
 	}
 	// twoContexts' acme has jira and confluence, so both were probed and
@@ -614,7 +614,7 @@ func TestLoginRenewReusesTheContext(t *testing.T) {
 	}
 	for _, p := range []string{"jira", "confluence"} {
 		got, err := fake.Get(store.Key("acme", p, store.KindRefresh))
-		if err != nil || got != "renewed" {
+		if err != nil || got != "renewed-token" {
 			t.Fatalf("%s credential = %q, %v", p, got, err)
 		}
 	}
@@ -845,7 +845,7 @@ contexts:
 	bitbucketOAuthTokenURL = "http://127.0.0.1:1/token"
 	t.Cleanup(func() { bitbucketOAuthTokenURL = oldBBURL })
 
-	_, _, err := runCommand(t, testRoot(t, NewLoginCommand()), "s3cr3t\n",
+	_, _, err := runCommand(t, testRoot(t, NewLoginCommand()), "s3cr3t-fixture\n",
 		"login", "--renew", "--context", "acme", "--product", "jira", "--client-secret-stdin")
 	if err == nil {
 		t.Fatal("a credential kind that cannot authenticate the named product must be refused, not routed")
@@ -960,7 +960,7 @@ contexts:
 func TestResolveTargetWarnsBeforeAnApiTokenExpires(t *testing.T) {
 	writeConfig(t, expiringConfig)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	noProbe(t)
 	prev := timeNow
 	timeNow = func() time.Time { return time.Date(2026, 8, 9, 0, 0, 0, 0, time.UTC) }
@@ -1080,7 +1080,7 @@ contexts:
         token_base: site
 `)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	t.Setenv("ATL_STORE", "")
 	useFakeStore(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1105,7 +1105,7 @@ contexts:
 func TestResolveTargetInventsNoExpiryWarning(t *testing.T) {
 	writeConfig(t, twoContexts)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	noProbe(t)
 
 	cmd := flagCmd(t, "")
@@ -1135,7 +1135,7 @@ contexts:
         credential_kind: api-token
 `)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	t.Setenv("ATL_SITE", "acme.atlassian.net")
 	noProbe(t)
 	_, err := resolveTarget(flagCmd(t, ""), product.Bitbucket)
@@ -1148,7 +1148,7 @@ contexts:
 // rule must not depend on how the context was named. The earlier draft's
 // --context-only rule was bypassable through ATL_CONTEXT.
 func TestEnvSiteRuleIsTheSameForFlagAndEnvContext(t *testing.T) {
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	t.Setenv("ATL_SITE", "somewhere-else.atlassian.net")
 
 	writeConfig(t, twoContexts)
@@ -1582,7 +1582,7 @@ func TestLoginRecordsTheStoreItUsed(t *testing.T) {
 	stubProbe(t, product.KindClassicToken, nil)
 
 	root := testRoot(t, NewLoginCommand())
-	if _, _, err := runCommand(t, root, "s3cret\n",
+	if _, _, err := runCommand(t, root, "s3cret-fixture-token\n",
 		"login", "--context", "bb", "--product", "bitbucket", "--email", "me@example.com",
 		"--token-stdin", "--insecure-storage"); err != nil {
 		t.Fatal(err)

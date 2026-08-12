@@ -65,7 +65,7 @@ func execAPI(t *testing.T, handler http.HandlerFunc, args ...string) apiRun {
 			Site:        "acme.atlassian.net",
 			BaseURL:     srv.URL,
 			Client:      srv.Client(),
-			Auth:        auth.NewAPIToken("me@example.com", "t0ken"),
+			Auth:        auth.NewAPIToken("me@example.com", "t0ken-fixture"),
 			Allowlist:   allowAllHosts{},
 		}, nil
 	}
@@ -407,7 +407,7 @@ func TestApiAuthorizationHeaderIsSent(t *testing.T) {
 	if got := r.requests[0].Header.Get("Authorization"); !strings.HasPrefix(got, "Basic ") {
 		t.Fatalf("Authorization = %q, want Basic auth from the resolved credential", got)
 	}
-	if !strings.Contains(r.stdout, "{}") && strings.Contains(r.stdout, "t0ken") {
+	if !strings.Contains(r.stdout, "{}") && strings.Contains(r.stdout, "t0ken-fixture") {
 		t.Fatal("the token must never reach stdout")
 	}
 }

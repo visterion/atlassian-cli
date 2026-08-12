@@ -152,7 +152,7 @@ func TestBitbucketOAuthUsesOwnEndpoints(t *testing.T) {
 			return nil, fmt.Errorf("token request path %q, want /site/oauth2/access_token", r.URL.Path)
 		}
 		user, pass, ok := r.BasicAuth()
-		if !ok || user != "bb-cid" || pass != "s3cr3t" {
+		if !ok || user != "bb-cid" || pass != "s3cr3t-fixture" {
 			return &http.Response{
 				StatusCode: http.StatusBadRequest,
 				Header:     http.Header{"Content-Type": {"application/json"}},
@@ -168,7 +168,7 @@ func TestBitbucketOAuthUsesOwnEndpoints(t *testing.T) {
 	})
 
 	st := store.NewFake()
-	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t-fixture")
 
 	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
 		Context:  "acme",
@@ -212,9 +212,9 @@ func TestBitbucketOAuthUsesOwnEndpoints(t *testing.T) {
 }
 
 func TestBitbucketOAuthAppliesBearerAndKind(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	st := store.NewFake()
-	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t-fixture")
 	lock := &countingLock{}
 	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
 		Context: "acme", ClientID: "bb-cid",
@@ -243,9 +243,9 @@ func TestBitbucketOAuthAppliesBearerAndKind(t *testing.T) {
 // JSON exchange would fail this test with invalid_client, not merely read
 // wrong in a diff.
 func TestBitbucketOAuthAuthenticatesWithBasicAuthNotJSONBody(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	st := store.NewFake()
-	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t-fixture")
 	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
 		Context: "acme", ClientID: "bb-cid",
 		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
@@ -263,9 +263,9 @@ func TestBitbucketOAuthAuthenticatesWithBasicAuthNotJSONBody(t *testing.T) {
 }
 
 func TestBitbucketOAuthSecondInvocationNoTokenEndpointCall(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	st := store.NewFake()
-	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t-fixture")
 	state := &memState{}
 	lock := &countingLock{}
 
@@ -299,9 +299,9 @@ func TestBitbucketOAuthSecondInvocationNoTokenEndpointCall(t *testing.T) {
 }
 
 func TestBitbucketOAuthExpiredAccessTokenRotatesAndPersistsBoth(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	st := store.NewFake()
-	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t-fixture")
 	state := &memState{}
 	now := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
 
@@ -343,9 +343,9 @@ func TestBitbucketOAuthExpiredAccessTokenRotatesAndPersistsBoth(t *testing.T) {
 // mid-request. Without this test, dropping -accessTokenSkew from cached()'s
 // comparisons compiles and every other Bitbucket test still passes.
 func TestBitbucketOAuthAccessTokenWithinSkewIsNotReused(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	st := store.NewFake()
-	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t-fixture")
 	if err := st.Set(bitbucketOAuthKey(store.KindAccess), "stale"); err != nil {
 		t.Fatal(err)
 	}
@@ -366,9 +366,9 @@ func TestBitbucketOAuthAccessTokenWithinSkewIsNotReused(t *testing.T) {
 	}
 
 	// And a token with more than the skew left is used as it is.
-	srv2 := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv2 := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	st2 := store.NewFake()
-	seedBitbucketStore(t, st2, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, st2, "bb-refresh-0", "s3cr3t-fixture")
 	if err := st2.Set(bitbucketOAuthKey(store.KindAccess), "fresh"); err != nil {
 		t.Fatal(err)
 	}
@@ -390,9 +390,9 @@ func TestBitbucketOAuthAccessTokenWithinSkewIsNotReused(t *testing.T) {
 }
 
 func TestBitbucketOAuthInvalidGrantIsExit4AndNamesTheWayBack(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "some-other-token", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "some-other-token", "bb-cid", "s3cr3t-fixture")
 	st := store.NewFake()
-	seedBitbucketStore(t, st, "stale-refresh", "s3cr3t")
+	seedBitbucketStore(t, st, "stale-refresh", "s3cr3t-fixture")
 	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
 		Context: "acme", ClientID: "bb-cid",
 		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
@@ -423,11 +423,11 @@ func TestBitbucketOAuthInvalidGrantIsExit4AndNamesTheWayBack(t *testing.T) {
 }
 
 func TestBitbucketOAuthTokenEndpointUnreachableIsExit1NotExit4(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	url := srv.tokenURL()
 	srv.Close()
 	st := store.NewFake()
-	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t-fixture")
 	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
 		Context: "acme", ClientID: "bb-cid",
 		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
@@ -453,7 +453,7 @@ func TestBitbucketOAuthTokenEndpointUnreachableIsExit1NotExit4(t *testing.T) {
 // answer must not be reported as "not logged in" — that is exit 1, and the
 // message must not claim the credential is gone.
 func TestBitbucketOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 
 	// Missing: exit 4, run atl login.
 	st := store.NewFake()
@@ -481,7 +481,7 @@ func TestBitbucketOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts(t *te
 	// Unreadable: exit 1, and the message must not claim the credential is
 	// gone.
 	base := store.NewFake()
-	seedBitbucketStore(t, base, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, base, "bb-refresh-0", "s3cr3t-fixture")
 	broken := &failingStore{Store: base, getErr: map[string]error{
 		bitbucketOAuthKey(store.KindRefresh): errors.New("keyring is locked"),
 	}}
@@ -531,7 +531,7 @@ func TestNewBitbucketOAuthWithoutClientIDNamesTheRealFlagCombination(t *testing.
 // TestBitbucketOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts
 // already covers).
 func TestBitbucketOAuthMustGetMessagesNameTheRealFlagCombination(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 
 	// Not found: mustGet's store.ErrNotFound branch.
 	st := store.NewFake()
@@ -577,9 +577,9 @@ func TestBitbucketOAuthMustGetMessagesNameTheRealFlagCombination(t *testing.T) {
 // context is already logged in, and re-registering the same app gains
 // nothing.
 func TestBitbucketOAuthRefreshTokenStoreFailureNamesTheRenewPath(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	base := store.NewFake()
-	seedBitbucketStore(t, base, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, base, "bb-refresh-0", "s3cr3t-fixture")
 	st := &failingStore{Store: base, setErr: map[string]error{
 		bitbucketOAuthKey(store.KindRefresh): errors.New("keyring is full"),
 	}}
@@ -616,9 +616,9 @@ func TestBitbucketOAuthRefreshTokenStoreFailureNamesTheRenewPath(t *testing.T) {
 // memory only and the recorded expiry is cleared so no other process trusts
 // a cache that is not there. The rotation itself must still succeed.
 func TestBitbucketOAuthAccessTokenTooBigDegradesToMemoryOnly(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	base := store.NewFake()
-	seedBitbucketStore(t, base, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, base, "bb-refresh-0", "s3cr3t-fixture")
 	st := &failingStore{Store: base, setErr: map[string]error{
 		bitbucketOAuthKey(store.KindAccess): store.ErrTooBig,
 	}}
@@ -664,7 +664,7 @@ func TestBitbucketOAuthAccessTokenTooBigDegradesToMemoryOnly(t *testing.T) {
 }
 
 func TestBitbucketOAuthMissingCredentialIsExit4(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	st := store.NewFake()
 	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
 		Context: "acme", ClientID: "bb-cid",
@@ -687,9 +687,9 @@ func TestBitbucketOAuthMissingCredentialIsExit4(t *testing.T) {
 // header on a normal API call. Without this guard, a token URL pointing
 // anywhere would still receive them.
 func TestBitbucketOAuthTokenEndpointHostIsCheckedAgainstTheAllowlist(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t")
+	srv := newBitbucketTokenServer(t, "bb-refresh-0", "bb-cid", "s3cr3t-fixture")
 	st := store.NewFake()
-	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t")
+	seedBitbucketStore(t, st, "bb-refresh-0", "s3cr3t-fixture")
 
 	a, err := NewBitbucketOAuth(BitbucketOAuthOptions{
 		Context: "acme", ClientID: "bb-cid",
@@ -740,8 +740,8 @@ func TestBuildBitbucketAuthorizeURLCarriesTheRequiredParameters(t *testing.T) {
 }
 
 func TestExchangeBitbucketAuthorizationCode(t *testing.T) {
-	srv := newBitbucketTokenServer(t, "", "bb-cid", "s3cr3t")
-	res, err := ExchangeBitbucketAuthorizationCode(context.Background(), srv.Client(), srv.tokenURL(), transport.Allowlist{SiteHost: "127.0.0.1"}, "bb-cid", "s3cr3t", "the-code", "http://localhost:8976/callback")
+	srv := newBitbucketTokenServer(t, "", "bb-cid", "s3cr3t-fixture")
+	res, err := ExchangeBitbucketAuthorizationCode(context.Background(), srv.Client(), srv.tokenURL(), transport.Allowlist{SiteHost: "127.0.0.1"}, "bb-cid", "s3cr3t-fixture", "the-code", "http://localhost:8976/callback")
 	if err != nil {
 		t.Fatal(err)
 	}

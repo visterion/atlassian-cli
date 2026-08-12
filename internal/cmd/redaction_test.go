@@ -186,3 +186,49 @@ func TestOAuthCredentialsFromTheStoreAreRegisteredForRedaction(t *testing.T) {
 		t.Fatal("a cached access token read from the store must be registered for redaction")
 	}
 }
+
+// TestUnmaskableCredentialsAreRefusedAtEveryEntryPoint is final review I-3
+// for the sources a person or a CI runner supplies. A credential shorter
+// than transport.MinSecretLen can never be masked in atl's own output, so
+// it is refused where it arrives rather than stored and leaked later.
+func TestUnmaskableCredentialsAreRefusedAtEveryEntryPoint(t *testing.T) {
+	t.Run("ATL_TOKEN", func(t *testing.T) {
+		writeConfig(t, boundContext)
+		t.Setenv("ATL_CONTEXT", "")
+		t.Setenv("ATL_STORE", "")
+		t.Setenv("ATL_TOKEN", "sh0rtie")
+		useFakeStore(t)
+
+		_, err := resolveTarget(flagCmd(t, ""), product.Jira)
+		if err == nil {
+			t.Fatal("a 7-character ATL_TOKEN must be refused")
+		}
+		if !strings.Contains(err.Error(), "ATL_TOKEN") {
+			t.Fatalf("the refusal must name the variable it is about, got %q", err)
+		}
+		// One character more is accepted: the rule is the length.
+		t.Setenv("ATL_TOKEN", "sh0rtie8")
+		if _, err := resolveTarget(flagCmd(t, ""), product.Jira); err != nil {
+			t.Fatalf("a credential at the floor must be accepted: %v", err)
+		}
+	})
+
+	t.Run("atl login", func(t *testing.T) {
+		writeConfig(t, "")
+		t.Setenv("ATL_CONTEXT", "")
+		t.Setenv("ATL_TOKEN", "")
+		t.Setenv("ATL_STORE", "")
+		fake := useFakeStore(t)
+		stubCloudID(t, "cid-42")
+		stubProbe(t, product.KindClassicToken, nil)
+
+		if _, _, err := runCommand(t, testRoot(t, NewLoginCommand()), "sh0rtie\n",
+			"login", "--site", "acme.atlassian.net", "--email", "user@example.com",
+			"--product", "jira", "--token-stdin"); err == nil {
+			t.Fatal("a 7-character token must not be stored")
+		}
+		if _, err := fake.Get(store.Key("acme", "jira", store.KindRefresh)); err == nil {
+			t.Fatal("the refused token reached the store anyway")
+		}
+	})
+}

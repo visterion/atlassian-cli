@@ -57,7 +57,7 @@ func newRequest(t *testing.T) *http.Request {
 // (spec §4.3).
 func TestExec_StdoutTrimmedWhitespace_Basic(t *testing.T) {
 	dir := t.TempDir()
-	script := writeScript(t, dir, "cred.sh", `printf 's3cr3t-token\n\t '`)
+	script := writeScript(t, dir, "cred.sh", `printf 's3cr3t-fixture-token\n\t '`)
 	cfgPath := safeConfigPath(t, dir)
 
 	a := NewExec(ExecConfig{Command: script}, ExecBasic, "api-token", "user@example.com", cfgPath, nil)
@@ -66,7 +66,7 @@ func TestExec_StdoutTrimmedWhitespace_Basic(t *testing.T) {
 		t.Fatalf("Apply: %v", err)
 	}
 
-	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("user@example.com:s3cr3t-token"))
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("user@example.com:s3cr3t-fixture-token"))
 	if got := req.Header.Get("Authorization"); got != want {
 		t.Fatalf("Authorization header = %q, want %q", got, want)
 	}
@@ -114,7 +114,7 @@ func TestExec_SchemeFromCredentialKind(t *testing.T) {
 // regression test against the real auth.Probe.
 func TestExec_KindReportsConfiguredCredentialKind(t *testing.T) {
 	dir := t.TempDir()
-	script := writeScript(t, dir, "cred.sh", `printf 'token'`)
+	script := writeScript(t, dir, "cred.sh", `printf 'fixture-token'`)
 	cfgPath := safeConfigPath(t, dir)
 
 	cases := []string{"api-token", "atlassian-oauth", "bitbucket-oauth"}
@@ -131,7 +131,7 @@ func TestExec_KindReportsConfiguredCredentialKind(t *testing.T) {
 // need to know the token came from a command rather than the store.
 func TestExec_SourceIsExec(t *testing.T) {
 	dir := t.TempDir()
-	script := writeScript(t, dir, "cred.sh", `printf 'token'`)
+	script := writeScript(t, dir, "cred.sh", `printf 'fixture-token'`)
 	cfgPath := safeConfigPath(t, dir)
 
 	a := NewExec(ExecConfig{Command: script}, ExecBearer, "api-token", "", cfgPath, nil)
@@ -150,7 +150,7 @@ func TestExec_SourceIsExec(t *testing.T) {
 func TestExec_ProcessLocalCaching(t *testing.T) {
 	dir := t.TempDir()
 	counter := filepath.Join(dir, "calls")
-	script := writeScript(t, dir, "cred.sh", `echo x >> "`+counter+`"; printf 'token-1'`)
+	script := writeScript(t, dir, "cred.sh", `echo x >> "`+counter+`"; printf 'fixture-token-1'`)
 	cfgPath := safeConfigPath(t, dir)
 
 	a := NewExec(ExecConfig{Command: script}, ExecBearer, "atlassian-oauth", "", cfgPath, nil)
@@ -159,7 +159,7 @@ func TestExec_ProcessLocalCaching(t *testing.T) {
 		if err := a.Apply(req); err != nil {
 			t.Fatalf("Apply #%d: %v", i, err)
 		}
-		if got, want := req.Header.Get("Authorization"), "Bearer token-1"; got != want {
+		if got, want := req.Header.Get("Authorization"), "Bearer fixture-token-1"; got != want {
 			t.Fatalf("Apply #%d: Authorization = %q, want %q", i, got, want)
 		}
 	}
@@ -180,7 +180,7 @@ func TestExec_ProcessLocalCaching(t *testing.T) {
 func TestExec_FailureIsNotCached(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "primed")
-	script := writeScript(t, dir, "cred.sh", `if [ -f "`+marker+`" ]; then printf 'token-2'; else touch "`+marker+`"; echo transient 1>&2; exit 1; fi`)
+	script := writeScript(t, dir, "cred.sh", `if [ -f "`+marker+`" ]; then printf 'fixture-token-2'; else touch "`+marker+`"; echo transient 1>&2; exit 1; fi`)
 	cfgPath := safeConfigPath(t, dir)
 
 	a := NewExec(ExecConfig{Command: script}, ExecBearer, "atlassian-oauth", "", cfgPath, nil)
@@ -192,7 +192,7 @@ func TestExec_FailureIsNotCached(t *testing.T) {
 	if err := a.Apply(req); err != nil {
 		t.Fatalf("second Apply still failed: %v — a transient failure must not be cached permanently", err)
 	}
-	if got, want := req.Header.Get("Authorization"), "Bearer token-2"; got != want {
+	if got, want := req.Header.Get("Authorization"), "Bearer fixture-token-2"; got != want {
 		t.Fatalf("Authorization = %q, want %q", got, want)
 	}
 }
@@ -234,7 +234,7 @@ func TestExec_EmptyStdout_IsExit4(t *testing.T) {
 // TestExec_WhitespaceOnlyStdout_IsExit4 guards the "empty stdout" rule
 // against a fixture that only satisfies it by accident: a command that
 // prints nothing but whitespace must trim down to empty, not to a
-// whitespace "token".
+// whitespace "fixture-token".
 func TestExec_WhitespaceOnlyStdout_IsExit4(t *testing.T) {
 	dir := t.TempDir()
 	script := writeScript(t, dir, "cred.sh", `printf '   \n\t  '`)
@@ -376,7 +376,7 @@ func TestExec_RelativeCommand_IsExit1(t *testing.T) {
 // nobody chose (neither exported constant) must fail loudly.
 func TestExec_UnknownScheme_IsError(t *testing.T) {
 	dir := t.TempDir()
-	script := writeScript(t, dir, "cred.sh", `printf 'token'`)
+	script := writeScript(t, dir, "cred.sh", `printf 'fixture-token'`)
 	cfgPath := safeConfigPath(t, dir)
 
 	a := NewExec(ExecConfig{Command: script}, ExecScheme(99), "atlassian-oauth", "", cfgPath, nil)
@@ -457,7 +457,7 @@ func TestExec_GroupWritableConfig_RefusesExecution(t *testing.T) {
 		t.Skip("POSIX permission bits only; see TestWindowsPermissionCheckIsExplicit")
 	}
 	dir := t.TempDir()
-	script := writeScript(t, dir, "cred.sh", `printf 'token'`)
+	script := writeScript(t, dir, "cred.sh", `printf 'fixture-token'`)
 	cfgPath := filepath.Join(dir, "config.yml")
 	if err := os.WriteFile(cfgPath, []byte("version: 1\n"), 0o600); err != nil {
 		t.Fatalf("writing config fixture: %v", err)
@@ -487,7 +487,7 @@ func TestExec_WorldWritableConfig_RefusesExecution(t *testing.T) {
 		t.Skip("POSIX permission bits only; see TestWindowsPermissionCheckIsExplicit")
 	}
 	dir := t.TempDir()
-	script := writeScript(t, dir, "cred.sh", `printf 'token'`)
+	script := writeScript(t, dir, "cred.sh", `printf 'fixture-token'`)
 	cfgPath := filepath.Join(dir, "config.yml")
 	if err := os.WriteFile(cfgPath, []byte("version: 1\n"), 0o600); err != nil {
 		t.Fatalf("writing config fixture: %v", err)
@@ -518,7 +518,7 @@ func TestExec_WritableConfigDir_RefusesExecution(t *testing.T) {
 		t.Skip("POSIX permission bits only; see TestWindowsPermissionCheckIsExplicit")
 	}
 	dir := t.TempDir()
-	script := writeScript(t, dir, "cred.sh", `printf 'token'`)
+	script := writeScript(t, dir, "cred.sh", `printf 'fixture-token'`)
 	cfgDir := filepath.Join(dir, "atl-config")
 	if err := os.Mkdir(cfgDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -552,7 +552,7 @@ func TestExec_SymlinkedConfig_RefusesExecution(t *testing.T) {
 		t.Skip("POSIX permission bits only; see TestWindowsPermissionCheckIsExplicit")
 	}
 	dir := t.TempDir()
-	script := writeScript(t, dir, "cred.sh", `printf 'token'`)
+	script := writeScript(t, dir, "cred.sh", `printf 'fixture-token'`)
 	real := filepath.Join(dir, "real-config.yml")
 	if err := os.WriteFile(real, []byte("version: 1\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -577,7 +577,7 @@ func TestExec_SymlinkedConfig_RefusesExecution(t *testing.T) {
 // the current user, in a 0700 directory, must not be refused.
 func TestExec_OwnerOnlyConfig_Runs(t *testing.T) {
 	dir := t.TempDir()
-	script := writeScript(t, dir, "cred.sh", `printf 'token'`)
+	script := writeScript(t, dir, "cred.sh", `printf 'fixture-token'`)
 	cfgPath := safeConfigPath(t, dir)
 
 	a := NewExec(ExecConfig{Command: script}, ExecBearer, "atlassian-oauth", "", cfgPath, nil)
@@ -598,7 +598,7 @@ func TestExec_PermissionCheckRunsBeforeExecution(t *testing.T) {
 	}
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
-	script := writeScript(t, dir, "cred.sh", `touch "`+marker+`"; printf 'token'`)
+	script := writeScript(t, dir, "cred.sh", `touch "`+marker+`"; printf 'fixture-token'`)
 	cfgPath := filepath.Join(dir, "config.yml")
 	if err := os.WriteFile(cfgPath, []byte("version: 1\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -657,7 +657,7 @@ if [ -n "$ATL_TOKEN" ] || [ -n "$ATL_JIRA_TOKEN" ] || [ -n "$ATL_STORE_PASSPHRAS
   exit 1
 fi
 [ "$ATL_CONTEXT" = "kept-non-secret" ] || { echo "non-secret ATL_ var was stripped too" 1>&2; exit 1; }
-printf 'token'
+printf 'fixture-token'
 `)
 	cfgPath := safeConfigPath(t, dir)
 
@@ -671,11 +671,62 @@ printf 'token'
 // unmodified — the documented example passes --product jira.
 func TestExec_ArgsPassedThrough(t *testing.T) {
 	dir := t.TempDir()
-	script := writeScript(t, dir, "cred.sh", `[ "$1" = "--product" ] && [ "$2" = "jira" ] && printf 'ok' || (printf 'bad-args' 1>&2; exit 1)`)
+	script := writeScript(t, dir, "cred.sh", `[ "$1" = "--product" ] && [ "$2" = "jira" ] && printf 'fixture-token-ok' || (printf 'bad-args' 1>&2; exit 1)`)
 	cfgPath := safeConfigPath(t, dir)
 
 	a := NewExec(ExecConfig{Command: script, Args: []string{"--product", "jira"}}, ExecBearer, "atlassian-oauth", "", cfgPath, nil)
 	if err := a.Apply(newRequest(t)); err != nil {
 		t.Fatalf("Apply: %v", err)
+	}
+}
+
+// TestExec_TokenTooShortToMaskIsRefused is final review I-3. The redaction
+// floor (transport.MinSecretLen) means a seven-character token is never
+// masked, and the reviewer proved it by having a credential_exec helper
+// echo one on its own stderr: it came out in full.
+//
+// The fix is to fail closed rather than to lower the floor, so the test
+// asserts the credential never enters the process at all — Apply fails and
+// no Authorization header is produced.
+func TestExec_TokenTooShortToMaskIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	script := writeScript(t, dir, "cred.sh", `printf 'debug: using token sh0rtie' 1>&2; printf 'sh0rtie'`)
+	cfgPath := safeConfigPath(t, dir)
+
+	var stderr strings.Builder
+	a := NewExec(ExecConfig{Command: script}, ExecBearer, "api-token", "", cfgPath, &stderr)
+	req, err := http.NewRequest(http.MethodGet, "https://acme.atlassian.net/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyErr := a.Apply(req)
+	if applyErr == nil {
+		t.Fatalf("a token too short to mask must be refused, got Authorization %q", req.Header.Get("Authorization"))
+	}
+	if req.Header.Get("Authorization") != "" {
+		t.Fatalf("nothing may be signed with a refused credential, got %q", req.Header.Get("Authorization"))
+	}
+	if !strings.Contains(applyErr.Error(), "8") {
+		t.Fatalf("the refusal must say what the floor is, got %q", applyErr)
+	}
+	// And the leak the reviewer actually demonstrated: the helper echoed
+	// its own short token on stderr, and atl printed it. Registration
+	// cannot mask a value below the floor, so the passthrough is withheld.
+	if strings.Contains(stderr.String(), "sh0rtie") {
+		t.Fatalf("the unmaskable token reached stderr through the passthrough: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "withheld") {
+		t.Fatalf("withholding the child's stderr must be reported, not silent: %q", stderr.String())
+	}
+	// One character more and the same helper is accepted: the guard is
+	// about the length, not about this fixture.
+	long := writeScript(t, dir, "cred2.sh", `printf 'sh0rtie8'`)
+	b := NewExec(ExecConfig{Command: long}, ExecBearer, "api-token", "", cfgPath, nil)
+	req2, _ := http.NewRequest(http.MethodGet, "https://acme.atlassian.net/x", nil)
+	if err := b.Apply(req2); err != nil {
+		t.Fatalf("a token exactly at the floor must be accepted: %v", err)
+	}
+	if req2.Header.Get("Authorization") != "Bearer sh0rtie8" {
+		t.Fatalf("Authorization = %q", req2.Header.Get("Authorization"))
 	}
 }

@@ -265,7 +265,7 @@ func TestJiraIssueViewEscapesKey(t *testing.T) {
 	resolve := func(_ *cobra.Command, _ product.Product) (*apiTarget, error) {
 		return &apiTarget{
 			ContextName: "prod-b", Site: "acme.atlassian.net", BaseURL: srv.URL,
-			Client: srv.Client(), Auth: auth.NewAPIToken("me@example.com", "t0ken"), Allowlist: allowAllHosts{},
+			Client: srv.Client(), Auth: auth.NewAPIToken("me@example.com", "t0ken-fixture"), Allowlist: allowAllHosts{},
 		}, nil
 	}
 	root := &cobra.Command{Use: "atl", SilenceUsage: true, SilenceErrors: true}

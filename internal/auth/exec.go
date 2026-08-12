@@ -229,7 +229,14 @@ func (e *execAuthenticator) run() (string, error) {
 	// correct limit of what redaction can do — it cannot mask what was
 	// never captured.
 	token := strings.TrimRight(stdout.String(), " \t\r\n")
-	if token != "" {
+	// A token atl cannot mask is a token that must not be printed anywhere,
+	// and the child's stderr is the one place it demonstrably shows up: the
+	// reviewer's proof of I-3 was a helper echoing its own seven-character
+	// token to stderr. Registration cannot help there (RegisterSecret
+	// ignores anything below the floor), so the passthrough below is
+	// withheld instead, and validateToken refuses the run a few lines on.
+	usable := token == "" || transport.Maskable(token)
+	if token != "" && usable {
 		transport.RegisterSecret(token)
 	}
 	// The child's stderr is redacted before it is kept around or surfaced
@@ -241,7 +248,15 @@ func (e *execAuthenticator) run() (string, error) {
 	// short token leaking here is a limit of the guarantee, not a bug in
 	// this call site.
 	stderrText := transport.Redact(stderr.String())
-	if stderrText != "" {
+	if !usable {
+		// Withheld wholesale rather than filtered: the credential is below
+		// the masking floor by definition, so there is no filter that could
+		// be trusted to remove it (final review I-3).
+		if stderrText != "" {
+			fmt.Fprintf(e.stderrOut, "credential_exec (%s): its stderr was withheld: the command produced a credential too short for atl to mask, and its own output could quote it\n", e.cfg.Command)
+		}
+		stderrText = ""
+	} else if stderrText != "" {
 		fmt.Fprintf(e.stderrOut, "credential_exec (%s): %s\n", e.cfg.Command, stderrText)
 	}
 
@@ -277,11 +292,26 @@ func (e *execAuthenticator) run() (string, error) {
 // — and an embedded CR or LF would otherwise fail opaquely deep inside
 // net/http's header writer (or, worse, attempt a header/response split)
 // instead of being reported as the credential problem it is.
+//
+// It also rejects a token too short for transport.Redact to mask (final
+// review I-3). The alternative was lowering the redaction floor, and that
+// cannot be made to work: a value of four or five characters is
+// indistinguishable from an ordinary word in the text around it, word
+// boundaries do not help inside base64(email + ":" + token) where the
+// masking has to bite, and over-redaction would corrupt output that has
+// nothing to do with the credential. Refusing is the only form of the
+// promise that holds — no credential enters the process that atl cannot
+// mask in its own output — and it costs nothing real: an Atlassian API
+// token is ~192 bits of base64 and an OAuth token far longer, so nothing a
+// working setup produces is anywhere near this floor.
 func validateToken(token string) error {
 	for _, r := range token {
 		if r < 0x20 || r == 0x7f {
 			return exitcode.NewAuth(fmt.Errorf("credential_exec command produced a token containing a control character, which cannot be used in an HTTP header"))
 		}
+	}
+	if !transport.Maskable(token) {
+		return exitcode.NewAuth(fmt.Errorf("credential_exec command produced a %d-character token, and atl refuses a credential shorter than %d characters: it could not mask such a value in its own output (spec §4.5) without corrupting unrelated text, so it would be a secret atl is unable to keep", len(token), transport.MinSecretLen))
 	}
 	return nil
 }

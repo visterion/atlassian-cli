@@ -815,7 +815,9 @@ func readToken(cmd *cobra.Command, fromStdin bool) (string, error) {
 		if token == "" {
 			return "", exitcode.NewError(errors.New("--token-stdin was given but stdin was empty"))
 		}
-		transport.RegisterSecret(token)
+		if err := registerSuppliedCredential("the token on stdin", token); err != nil {
+			return "", err
+		}
 		return token, nil
 	}
 	if !stdinIsTerminal() {
@@ -828,8 +830,25 @@ func readToken(cmd *cobra.Command, fromStdin bool) (string, error) {
 	if token == "" {
 		return "", exitcode.NewCancel(errors.New("no token entered"))
 	}
-	transport.RegisterSecret(token)
+	if err := registerSuppliedCredential("the token", token); err != nil {
+		return "", err
+	}
 	return token, nil
+}
+
+// registerSuppliedCredential registers a credential atl was handed — by a
+// person at a prompt, by a pipe, by a file — and refuses one too short for
+// transport.Redact to mask (final review I-3). Storing such a token would
+// make it permanently unmaskable in every later run's output, so the
+// refusal happens before anything is written down. auth.validateToken is
+// the same rule on the credential_exec path, and its comment carries the
+// reasoning for choosing this over lowering the redaction floor.
+func registerSuppliedCredential(what, secret string) error {
+	if !transport.Maskable(secret) {
+		return exitcode.NewError(fmt.Errorf("%s is %d characters, and atl refuses a credential shorter than %d: it could not mask a value that short in its own output (spec §4.5) without corrupting unrelated text, so it would be a secret atl is unable to keep", what, len(secret), transport.MinSecretLen))
+	}
+	transport.RegisterSecret(secret)
+	return nil
 }
 
 // tokenExpiry turns --token-expires-in, or the interactive question, into

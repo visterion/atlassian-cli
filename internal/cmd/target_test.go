@@ -90,7 +90,7 @@ func TestResolveTargetNoConfigIsAuthErrorNamingLogin(t *testing.T) {
 func TestResolveTargetContextPrecedenceIsFlagThenEnvThenCurrent(t *testing.T) {
 	writeConfig(t, twoContexts)
 	noProbe(t)
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 
 	t.Setenv("ATL_CONTEXT", "")
 	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
@@ -126,7 +126,7 @@ func TestResolveTargetPerProductCredentialKindPicksTheBase(t *testing.T) {
 	// both the same base.
 	writeConfig(t, twoContexts)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 
 	jira, err := resolveTarget(flagCmd(t, ""), product.Jira)
 	if err != nil {
@@ -148,7 +148,7 @@ func TestResolveTargetEnvSiteContradictingContextIsExit1(t *testing.T) {
 	writeConfig(t, twoContexts)
 	noProbe(t)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	t.Setenv("ATL_SITE", "somewhere-else.atlassian.net")
 	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
 	if exitcode.From(err) != exitcode.Error {
@@ -172,7 +172,7 @@ func TestResolveTargetProductSpecificTokenBeatsTheGenericOne(t *testing.T) {
 	writeConfig(t, twoContexts)
 	noProbe(t)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "generic")
+	t.Setenv("ATL_TOKEN", "generic-fixture")
 	t.Setenv("ATL_JIRA_TOKEN", "jira-specific")
 	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
 	if err != nil {
@@ -206,7 +206,7 @@ contexts:
         token_base: gateway
 `)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	noProbe(t)
 
 	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
@@ -243,7 +243,7 @@ contexts:
         credential_kind: api-token
 `)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 
 	called := 0
 	prev := probeCredentialKind
@@ -282,7 +282,7 @@ contexts:
         token_base: somewhere
 `)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
 	if exitcode.From(err) != exitcode.Error {
 		t.Fatalf("exit %d, want 1: an unrecognised token_base must not fall back to a guess", exitcode.From(err))
@@ -301,7 +301,7 @@ contexts:
         credential_kind: api-token
 `)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	noProbe(t)
 
 	target, err := resolveTarget(flagCmd(t, ""), product.Bitbucket)
@@ -326,7 +326,7 @@ contexts:
         token_base: site
 `)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	if _, err := resolveTarget(flagCmd(t, ""), product.Jira); exitcode.From(err) != exitcode.Error {
 		t.Fatalf("exit %d, want 1", exitcode.From(err))
 	}
@@ -345,7 +345,7 @@ contexts:
         credential_kind: atlassian-oauth
 `)
 	t.Setenv("ATL_CONTEXT", "")
-	t.Setenv("ATL_TOKEN", "tok")
+	t.Setenv("ATL_TOKEN", "tok-fixture")
 	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
 	if err == nil {
 		t.Fatal("an OAuth context must not be silently treated as an API token: ATL_TOKEN would be sent as Basic auth against an OAuth-only base")
@@ -566,7 +566,7 @@ func TestAuthenticatorFor_BitbucketOAuth_IsReachable(t *testing.T) {
 	if err := st.Set(store.OAuthKey("acme", keyFP, store.KindRefresh), "bb-refresh-0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Set(store.OAuthKey("acme", keyFP, store.KindClientSecret), "s3cr3t"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", keyFP, store.KindClientSecret), "s3cr3t-fixture"); err != nil {
 		t.Fatal(err)
 	}
 	bindSite(t, st, store.OAuthKey("acme", keyFP, store.KindSiteBinding), ctx.Site)
@@ -655,7 +655,7 @@ func TestBitbucketOAuthTokenEndpointDoesNotAcceptTheContextsAtlassianSite(t *tes
 	if err := st.Set(store.OAuthKey("acme", fp, store.KindRefresh), "bb-refresh-0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Set(store.OAuthKey("acme", fp, store.KindClientSecret), "s3cr3t"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", fp, store.KindClientSecret), "s3cr3t-fixture"); err != nil {
 		t.Fatal(err)
 	}
 	bindSite(t, st, store.OAuthKey("acme", fp, store.KindSiteBinding), ctx.Site)

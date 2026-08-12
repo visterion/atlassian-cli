@@ -51,7 +51,7 @@ func TestApiOutputIsJSONEvenAtTty(t *testing.T) {
 	resolve := func(_ *cobra.Command, _ product.Product) (*apiTarget, error) {
 		return &apiTarget{
 			ContextName: "prod-b", Site: "acme.atlassian.net", BaseURL: srv.URL,
-			Client: srv.Client(), Auth: auth.NewAPIToken("me@example.com", "t0ken"),
+			Client: srv.Client(), Auth: auth.NewAPIToken("me@example.com", "t0ken-fixture"),
 			Allowlist: allowAllHosts{},
 		}, nil
 	}

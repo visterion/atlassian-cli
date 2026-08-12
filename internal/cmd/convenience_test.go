@@ -45,7 +45,7 @@ func execConv(t *testing.T, build func(targetResolver) *cobra.Command, handler h
 			Site:               "acme.atlassian.net",
 			BaseURL:            srv.URL,
 			Client:             srv.Client(),
-			Auth:               auth.NewAPIToken("me@example.com", "t0ken"),
+			Auth:               auth.NewAPIToken("me@example.com", "t0ken-fixture"),
 			Allowlist:          allowAllHosts{},
 			BitbucketWorkspace: workspace,
 		}, nil
@@ -83,7 +83,7 @@ func execConvWithMux(t *testing.T, build func(targetResolver) *cobra.Command, ha
 			Site:               "acme.atlassian.net",
 			BaseURL:            srv.URL,
 			Client:             srv.Client(),
-			Auth:               auth.NewAPIToken("me@example.com", "t0ken"),
+			Auth:               auth.NewAPIToken("me@example.com", "t0ken-fixture"),
 			Allowlist:          allowAllHosts{},
 			BitbucketWorkspace: workspace,
 		}, nil
@@ -141,7 +141,7 @@ func execConvCounting(t *testing.T, build func(targetResolver) *cobra.Command, h
 		Site:               "acme.atlassian.net",
 		BaseURL:            srv.URL,
 		Client:             srv.Client(),
-		Auth:               auth.NewAPIToken("me@example.com", "t0ken"),
+		Auth:               auth.NewAPIToken("me@example.com", "t0ken-fixture"),
 		Allowlist:          allowAllHosts{},
 		BitbucketWorkspace: workspace,
 	}

@@ -205,7 +205,7 @@ func applyOnce(t *testing.T, a Authenticator) string {
 func TestOAuthAppliesBearerAndKind(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	lock := &countingLock{}
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
@@ -230,7 +230,7 @@ func TestOAuthAppliesBearerAndKind(t *testing.T) {
 func TestOAuthSecondInvocationNoTokenEndpointCall(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	state := &memState{}
 	lock := &countingLock{}
 
@@ -268,7 +268,7 @@ func TestOAuthSecondInvocationNoTokenEndpointCall(t *testing.T) {
 func TestOAuthExpiredAccessTokenRotatesAndPersistsBoth(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	state := &memState{}
 	lock := &countingLock{}
 	now := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
@@ -307,7 +307,7 @@ func TestOAuthExpiredAccessTokenRotatesAndPersistsBoth(t *testing.T) {
 func TestOAuthAccessTokenWithinSkewIsNotReused(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	if err := st.Set(oauthKey(store.KindAccess), "stale"); err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func TestOAuthAccessTokenWithinSkewIsNotReused(t *testing.T) {
 	// And a token with more than the skew left is used as it is.
 	srv2 := newTokenServer(t, "refresh-0")
 	st2 := store.NewFake()
-	seedStore(t, st2, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st2, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	if err := st2.Set(oauthKey(store.KindAccess), "fresh"); err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +355,7 @@ func TestOAuthAccessTokenWithinSkewIsNotReused(t *testing.T) {
 func TestRefreshRotationLockTimeoutExitIs1(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	lock := &countingLock{err: errors.New("another atl process is holding the credential lock; timed out after 15s")}
 
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
@@ -382,7 +382,7 @@ func TestRefreshRotationLockTimeoutExitIs1(t *testing.T) {
 func TestOAuthInvalidGrantIsExit4AndNamesTheWayBack(t *testing.T) {
 	srv := newTokenServer(t, "some-other-token")
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "stale-refresh", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "stale-refresh", "s3cr3t-fixture")
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
@@ -425,7 +425,7 @@ func TestOAuthTokenEndpointUnreachableIsExit1NotExit4(t *testing.T) {
 	url := srv.tokenURL()
 	srv.Close() // nothing is listening any more
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",
 		Store: st, State: &memState{}, Lock: (&countingLock{}).acquire,
@@ -467,7 +467,7 @@ func TestOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts(t *testing.T) 
 	// is gone. Reporting a locked keyring as "not logged in" is the Task 8
 	// mistake this rule exists to prevent.
 	base := store.NewFake()
-	seedStore(t, base, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, base, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	broken := &failingStore{Store: base, getErr: map[string]error{
 		oauthKey(store.KindRefresh): errors.New("keyring is locked"),
 	}}
@@ -499,7 +499,7 @@ func TestOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts(t *testing.T) 
 func TestOAuthRefreshTokenStoreFailureNamesTheContextAndProduct(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	base := store.NewFake()
-	seedStore(t, base, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, base, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	st := &failingStore{Store: base, setErr: map[string]error{
 		oauthKey(store.KindRefresh): errors.New("keyring is full"),
 	}}
@@ -528,7 +528,7 @@ func TestOAuthRefreshTokenStoreFailureNamesTheContextAndProduct(t *testing.T) {
 func TestOAuthAccessTokenTooBigDegradesToMemoryOnly(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	base := store.NewFake()
-	seedStore(t, base, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, base, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	st := &failingStore{Store: base, setErr: map[string]error{
 		oauthKey(store.KindAccess): store.ErrTooBig,
 	}}
@@ -582,7 +582,7 @@ func TestOAuthAccessTokenTooBigDegradesToMemoryOnly(t *testing.T) {
 func TestOAuthUnreadableStateRotatesRatherThanFailing(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	if err := st.Set(oauthKey(store.KindAccess), "unusable"); err != nil {
 		t.Fatal(err)
 	}
@@ -607,7 +607,7 @@ func TestOAuthUnreadableStateRotatesRatherThanFailing(t *testing.T) {
 func TestSigintDuringRotationDeferred(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	state := &memState{}
 
 	var mu sync.Mutex
@@ -748,7 +748,7 @@ func TestRefreshRotationTwoProcessesRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 
 	var wg sync.WaitGroup
 	out := make([]string, 2)
@@ -835,7 +835,7 @@ func TestRotateChildHelper(t *testing.T) {
 func TestOneGrantSharedByTwoProductsRotatesOnce(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 	state := &memState{}
 	lock := &countingLock{}
 
@@ -884,7 +884,7 @@ func TestOneGrantSharedByTwoProductsRotatesOnce(t *testing.T) {
 func TestOAuthTokenEndpointHostIsCheckedAgainstTheAllowlist(t *testing.T) {
 	srv := newTokenServer(t, "refresh-0")
 	st := store.NewFake()
-	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t")
+	seedStore(t, st, "acme", "jira", "refresh-0", "s3cr3t-fixture")
 
 	a, err := NewAtlassianOAuth(AtlassianOAuthOptions{
 		Context: "acme", Product: "jira", ClientID: "cid",

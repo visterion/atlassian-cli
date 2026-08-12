@@ -113,7 +113,7 @@ func TestOAuthLoginWritesWhatItLearned(t *testing.T) {
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
 
-	root, out, _ := loginCmd(t, "s3cr3t", oauthLoginArgs(t, port)...)
+	root, out, _ := loginCmd(t, "s3cr3t-fixture", oauthLoginArgs(t, port)...)
 	if err := root.Execute(); err != nil {
 		t.Fatalf("oauth login: %v", err)
 	}
@@ -164,14 +164,14 @@ func TestOAuthLoginWritesWhatItLearned(t *testing.T) {
 			t.Fatalf("%s was not stored: %v", kind, err)
 		}
 	}
-	if got, _ := st.Get(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret)); got != "s3cr3t" {
+	if got, _ := st.Get(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret)); got != "s3cr3t-fixture" {
 		t.Fatalf("the client secret must be stored so non-interactive refreshes work (spec §4.4), got %q", got)
 	}
 	if !strings.Contains(out.String(), "lapses") {
 		t.Fatalf("the summary must name the computed lapse date, got %q", out.String())
 	}
 	// A secret must never appear in the output.
-	if strings.Contains(out.String(), "s3cr3t") {
+	if strings.Contains(out.String(), "s3cr3t-fixture") {
 		t.Fatalf("the client secret leaked into stdout: %q", out.String())
 	}
 }
@@ -198,7 +198,7 @@ func TestOAuthLoginAuthorizeURLCarriesTheAtlassianAudience(t *testing.T) {
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
 
-	root, _, _ := loginCmd(t, "s3cr3t", oauthLoginArgs(t, port)...)
+	root, _, _ := loginCmd(t, "s3cr3t-fixture", oauthLoginArgs(t, port)...)
 	if err := root.Execute(); err != nil {
 		t.Fatalf("oauth login: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestOAuthLoginDeclinedIsExit2AndStoresNothing(t *testing.T) {
 		return url.Values{"error": {"access_denied"}, "state": {u.Query().Get("state")}}
 	})
 
-	root, _, _ := loginCmd(t, "s3cr3t", oauthLoginArgs(t, port)...)
+	root, _, _ := loginCmd(t, "s3cr3t-fixture", oauthLoginArgs(t, port)...)
 	err := root.Execute()
 	if err == nil {
 		t.Fatal("a declined consent screen must fail the login")
@@ -230,7 +230,7 @@ func TestOAuthLoginWrongStateIsRejected(t *testing.T) {
 		return url.Values{"code": {"planted"}, "state": {"not-the-state-atl-sent"}}
 	})
 
-	root, _, _ := loginCmd(t, "s3cr3t", oauthLoginArgs(t, port)...)
+	root, _, _ := loginCmd(t, "s3cr3t-fixture", oauthLoginArgs(t, port)...)
 	err := root.Execute()
 	if code := exitcode.From(err); code != exitcode.Error {
 		t.Fatalf("exit %d, want 1: a planted redirect is not the user cancelling", code)
@@ -267,7 +267,7 @@ func TestOAuthLoginWithoutRefreshTokenFailsLoudly(t *testing.T) {
 	fakeBrowser(t, func(u *url.URL) url.Values {
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
-	root, _, _ := loginCmd(t, "s3cr3t", oauthLoginArgs(t, port)...)
+	root, _, _ := loginCmd(t, "s3cr3t-fixture", oauthLoginArgs(t, port)...)
 	err := root.Execute()
 	if err == nil {
 		t.Fatal("a login without a refresh token must fail")
@@ -293,7 +293,7 @@ func TestOAuthLoginWithoutRefreshTokenFailsLoudly(t *testing.T) {
 func TestOAuthLoginRefusesMixedBitbucketAndAtlassianProducts(t *testing.T) {
 	_, port := setupOAuthLogin(t)
 	args := append(oauthLoginArgs(t, port), "--product", "jira", "--product", "bitbucket")
-	root, _, _ := loginCmd(t, "s3cr3t", args...)
+	root, _, _ := loginCmd(t, "s3cr3t-fixture", args...)
 	err := root.Execute()
 	if err == nil {
 		t.Fatal("3LO does not authenticate against Bitbucket and the login must say so rather than storing something useless")
@@ -347,7 +347,7 @@ func TestBitbucketOAuthLoginWritesWhatItLearned(t *testing.T) {
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
 
-	root, out, _ := loginCmd(t, "s3cr3t", bitbucketOAuthLoginArgs(t, port)...)
+	root, out, _ := loginCmd(t, "s3cr3t-fixture", bitbucketOAuthLoginArgs(t, port)...)
 	if err := root.Execute(); err != nil {
 		t.Fatalf("bitbucket oauth login: %v", err)
 	}
@@ -389,7 +389,7 @@ func TestBitbucketOAuthLoginWritesWhatItLearned(t *testing.T) {
 	if got, _ := st.Get(store.OAuthKey("acme", fp, store.KindRefresh)); got != "bb-refresh-1" {
 		t.Fatalf("refresh token = %q", got)
 	}
-	if got, _ := st.Get(store.OAuthKey("acme", fp, store.KindClientSecret)); got != "s3cr3t" {
+	if got, _ := st.Get(store.OAuthKey("acme", fp, store.KindClientSecret)); got != "s3cr3t-fixture" {
 		t.Fatalf("client secret = %q", got)
 	}
 	if !strings.Contains(out.String(), "Bitbucket OAuth") {
@@ -427,7 +427,7 @@ func TestBitbucketOAuthLoginWithoutWorkspacePrintsCommandsThatWork(t *testing.T)
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
 
-	root, out, _ := loginCmd(t, "s3cr3t",
+	root, out, _ := loginCmd(t, "s3cr3t-fixture",
 		"--oauth", "--context", "acme", "--product", "bitbucket",
 		"--client-id", "bb-client-1", "--client-secret-stdin",
 		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
@@ -523,7 +523,7 @@ contexts:
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
 
-	root, out, _ := loginCmd(t, "s3cr3t", "--renew", "--context", "acme", "--client-secret-stdin", "--redirect-uri", "http://127.0.0.1:"+port+"/callback")
+	root, out, _ := loginCmd(t, "s3cr3t-fixture", "--renew", "--context", "acme", "--client-secret-stdin", "--redirect-uri", "http://127.0.0.1:"+port+"/callback")
 	if err := root.Execute(); err != nil {
 		t.Fatalf("--renew: %v", err)
 	}
@@ -565,7 +565,7 @@ contexts:
 	fakeBrowser(t, func(u *url.URL) url.Values {
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
-	root, _, _ := loginCmd(t, "s3cr3t",
+	root, _, _ := loginCmd(t, "s3cr3t-fixture",
 		"--renew", "--context", "acme",
 		"--client-secret-stdin",
 		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
@@ -639,7 +639,7 @@ contexts:
 	// fingerprint (§4.3), so it must stay at zero.
 	probes := stubProbe(t, product.KindScopedToken, nil)
 
-	root, out, _ := loginCmd(t, "s3cr3t",
+	root, out, _ := loginCmd(t, "s3cr3t-fixture",
 		"--renew", "--site", "acme.atlassian.net",
 		"--client-secret-stdin",
 		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
@@ -710,7 +710,7 @@ contexts:
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
 
-	root, out, _ := loginCmd(t, "s3cr3t",
+	root, out, _ := loginCmd(t, "s3cr3t-fixture",
 		"--renew", "--context", "acme", "--product", "jira",
 		"--client-secret-stdin",
 		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
@@ -797,7 +797,7 @@ contexts:
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
 
-	root, out, _ := loginCmd(t, "s3cr3t",
+	root, out, _ := loginCmd(t, "s3cr3t-fixture",
 		"--renew", "--context", "acme",
 		"--client-secret-stdin",
 		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
@@ -866,7 +866,7 @@ contexts:
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
 
-	root, out, _ := loginCmd(t, "s3cr3t",
+	root, out, _ := loginCmd(t, "s3cr3t-fixture",
 		"--renew", "--context", "acme", "--product", "jira",
 		"--client-secret-stdin",
 		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
@@ -976,7 +976,7 @@ contexts:
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
 
-	root, out, _ := loginCmd(t, "s3cr3t",
+	root, out, _ := loginCmd(t, "s3cr3t-fixture",
 		"--renew", "--context", "acme", "--product", "jira", "--product", "bitbucket",
 		"--client-secret-stdin",
 		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
@@ -1051,7 +1051,7 @@ contexts:
 		t.Fatal(err)
 	}
 
-	root, out, _ := loginCmd(t, "s3cr3t",
+	root, out, _ := loginCmd(t, "s3cr3t-fixture",
 		"--renew", "--context", "acme", "--product", "bitbucket",
 		"--client-secret-stdin",
 		"--redirect-uri", "http://127.0.0.1:"+port+"/callback")
@@ -1169,7 +1169,7 @@ func TestOneGrantForTwoProductsRotatesOnceEndToEnd(t *testing.T) {
 	fakeBrowser(t, func(u *url.URL) url.Values {
 		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
 	})
-	root, _, _ := loginCmd(t, "s3cr3t", oauthLoginArgs(t, port)...)
+	root, _, _ := loginCmd(t, "s3cr3t-fixture", oauthLoginArgs(t, port)...)
 	if err := root.Execute(); err != nil {
 		t.Fatalf("oauth login: %v", err)
 	}
@@ -1260,7 +1260,7 @@ func TestRedirectURIMustBeLoopbackAndHTTP(t *testing.T) {
 				"--client-id", "client-1", "--client-secret-stdin",
 				"--redirect-uri", c.uri,
 			}
-			root, _, _ := loginCmd(t, "s3cr3t", args...)
+			root, _, _ := loginCmd(t, "s3cr3t-fixture", args...)
 			err := root.Execute()
 			if err == nil {
 				t.Fatalf("--redirect-uri %q must be refused: the authorisation code would be delivered off this machine", c.uri)

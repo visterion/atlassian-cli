@@ -88,7 +88,7 @@ func fakeBitbucketTokenEndpoint(t *testing.T, calls *atomic.Int64) string {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		if user, pass, ok := r.BasicAuth(); !ok || user != "bb-client-1" || pass != "s3cr3t" {
+		if user, pass, ok := r.BasicAuth(); !ok || user != "bb-client-1" || pass != "s3cr3t-fixture" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"error":"invalid_client"}`)
@@ -145,7 +145,7 @@ func TestResolveTargetOAuthRotatesAndRecordsWhatItLearned(t *testing.T) {
 	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh), "refresh-0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t-fixture"); err != nil {
 		t.Fatal(err)
 	}
 	bindSite(t, st, store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindSiteBinding), "acme.atlassian.net")
@@ -237,7 +237,7 @@ func TestResolveTargetBitbucketOAuthRotatesAndUsesTheGrantScopedKey(t *testing.T
 	if err := st.Set(store.OAuthKey("acme", fp, store.KindRefresh), "bb-refresh-0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Set(store.OAuthKey("acme", fp, store.KindClientSecret), "s3cr3t"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", fp, store.KindClientSecret), "s3cr3t-fixture"); err != nil {
 		t.Fatal(err)
 	}
 	// The context this fixture writes has no site at all (a Bitbucket-only
@@ -432,7 +432,7 @@ func TestResolveTargetEmitsTheGrantHintOnStderr(t *testing.T) {
 	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh), "refresh-0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t-fixture"); err != nil {
 		t.Fatal(err)
 	}
 	bindSite(t, st, store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindSiteBinding), "acme.atlassian.net")
@@ -584,7 +584,7 @@ func TestAuthRefreshForcesTheNextRotation(t *testing.T) {
 	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindRefresh), "refresh-0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t"); err != nil {
+	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t-fixture"); err != nil {
 		t.Fatal(err)
 	}
 	bindSite(t, st, store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindSiteBinding), "acme.atlassian.net")

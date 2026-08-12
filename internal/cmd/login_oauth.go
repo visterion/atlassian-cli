@@ -336,7 +336,9 @@ func readClientSecret(cmd *cobra.Command, f *loginFlags) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	transport.RegisterSecret(secret)
+	if err := registerSuppliedCredential("the OAuth client secret", secret); err != nil {
+		return "", err
+	}
 	return secret, nil
 }
 
