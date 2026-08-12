@@ -10,8 +10,14 @@ import (
 const minSecretLen = 8
 
 var (
-	mu      sync.RWMutex
+	mu sync.RWMutex
+	// secrets is the masking list; seen deduplicates it. Registration
+	// happens wherever a credential enters the process, which for a
+	// long-running paginated command means the same value arriving many
+	// times — without the set, Redact's cost would grow with the number of
+	// requests rather than with the number of distinct secrets.
 	secrets []string
+	seen    = map[string]bool{}
 )
 
 // authHeaderPattern is a last-resort scrub for the Authorization header. It
@@ -34,7 +40,13 @@ func RegisterSecret(s string) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	secrets = append(secrets, s, base64.StdEncoding.EncodeToString([]byte(s)))
+	for _, v := range []string{s, base64.StdEncoding.EncodeToString([]byte(s))} {
+		if seen[v] {
+			continue
+		}
+		seen[v] = true
+		secrets = append(secrets, v)
+	}
 }
 
 func Redact(s string) string {

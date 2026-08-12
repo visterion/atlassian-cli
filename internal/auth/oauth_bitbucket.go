@@ -216,6 +216,9 @@ func (a *bitbucketOAuth) cached() (string, bool) {
 		return "", false
 	}
 	tok, err := a.opts.Store.Get(a.key(store.KindAccess))
+	if err == nil && tok != "" {
+		transport.RegisterSecret(tok)
+	}
 	if err != nil || tok == "" {
 		// A read failure is not proof the entry is absent (Task 8 review,
 		// N-4): fall through to rotation rather than declare the grant
@@ -335,6 +338,11 @@ func (a *bitbucketOAuth) mustGet(kind store.Kind, what string) (string, error) {
 	v, err := a.opts.Store.Get(a.key(kind))
 	switch {
 	case err == nil && v != "":
+		// A credential coming out of the store is registered the moment it
+		// is read (spec §4.5, final review I-1): Redact can only mask what
+		// it has been told about, and until this line the refresh token and
+		// the client secret were told to nobody.
+		transport.RegisterSecret(v)
 		return v, nil
 	case err == nil:
 		return "", exitcode.NewAuth(fmt.Errorf("the stored Bitbucket %s for context %q is empty: run `atl login --oauth --product bitbucket`", what, a.opts.Context))

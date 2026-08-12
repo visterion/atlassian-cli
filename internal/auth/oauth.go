@@ -172,5 +172,14 @@ func parseTokenExchangeResponse(tokenURL string, statusCode int, raw []byte, rel
 	if out.AccessToken == "" {
 		return nil, exitcode.NewError(fmt.Errorf("the token endpoint answered %d without an access token", statusCode))
 	}
+	// Every OAuth credential atl ever holds passes through here -- both
+	// providers, both grant types -- so this is the one place that has to
+	// register them for redaction (spec §4.5, final review I-1). Before
+	// this, an access or refresh token echoed back in a later error
+	// message was masked by nothing at all.
+	transport.RegisterSecret(out.AccessToken)
+	if out.RefreshToken != "" {
+		transport.RegisterSecret(out.RefreshToken)
+	}
 	return &out, nil
 }

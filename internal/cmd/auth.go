@@ -815,6 +815,7 @@ func readToken(cmd *cobra.Command, fromStdin bool) (string, error) {
 		if token == "" {
 			return "", exitcode.NewError(errors.New("--token-stdin was given but stdin was empty"))
 		}
+		transport.RegisterSecret(token)
 		return token, nil
 	}
 	if !stdinIsTerminal() {
@@ -827,6 +828,7 @@ func readToken(cmd *cobra.Command, fromStdin bool) (string, error) {
 	if token == "" {
 		return "", exitcode.NewCancel(errors.New("no token entered"))
 	}
+	transport.RegisterSecret(token)
 	return token, nil
 }
 

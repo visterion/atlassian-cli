@@ -326,7 +326,21 @@ func appendScopes(list []string, vals ...string) []string {
 
 // readClientSecret gets the OAuth client secret from stdin, a file or a
 // hidden prompt — never from an argument (spec §4.7).
+// readClientSecret reads the OAuth client secret from stdin, a file or a
+// hidden prompt -- never from argv (spec §4.7) -- and registers it for
+// redaction before returning it (final review I-1): it travels in the token
+// exchange's body, and that endpoint's error descriptions are echoed back
+// into atl's own messages.
 func readClientSecret(cmd *cobra.Command, f *loginFlags) (string, error) {
+	secret, err := readClientSecretValue(cmd, f)
+	if err != nil {
+		return "", err
+	}
+	transport.RegisterSecret(secret)
+	return secret, nil
+}
+
+func readClientSecretValue(cmd *cobra.Command, f *loginFlags) (string, error) {
 	switch {
 	case f.clientSecretStdin:
 		raw, err := io.ReadAll(cmd.InOrStdin())

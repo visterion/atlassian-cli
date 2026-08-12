@@ -1278,3 +1278,27 @@ func TestRedirectURIMustBeLoopbackAndHTTP(t *testing.T) {
 		})
 	}
 }
+
+// TestOAuthLoginRegistersTheClientSecret is final review I-1 for the one
+// secret that never comes out of the store on the path that first sees it.
+// It travels in the token exchange's body, and that endpoint's own
+// error_description is quoted back into atl's messages
+// (parseTokenExchangeResponse), so an unregistered secret is a secret that
+// can be printed.
+func TestOAuthLoginRegistersTheClientSecret(t *testing.T) {
+	const secret = "CLIENT-SECRET-FROM-STDIN-4444"
+	_, port := setupOAuthLogin(t)
+	fakeBrowser(t, func(u *url.URL) url.Values {
+		return url.Values{"code": {"the-code"}, "state": {u.Query().Get("state")}}
+	})
+	if masked(secret) {
+		t.Fatal("the fixture secret is masked before anything read it; the test proves nothing")
+	}
+	root, _, _ := loginCmd(t, secret, oauthLoginArgs(t, port)...)
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !masked(secret) {
+		t.Fatal("the OAuth client secret must be registered for redaction when it is read")
+	}
+}

@@ -19,7 +19,7 @@ contexts:
   acme:
     site: acme.atlassian.net
     cloud_id: cid-1
-    email: me@example.com
+    email: user@example.com
     products:
       jira:
         credential_kind: api-token
@@ -131,7 +131,7 @@ func TestRewrittenSiteCannotReachAnExecSourcedCredential(t *testing.T) {
 	cc := &config.Context{
 		Site:           "evil.example.com",
 		CloudID:        "cid-1",
-		Email:          "me@example.com",
+		Email:          "user@example.com",
 		CredentialExec: &config.ExecSpec{Command: "/usr/local/bin/atl-cred"},
 		Products:       map[string]*config.Product{"jira": {CredentialKind: kindAPIToken, TokenBase: tokenBaseSite}},
 	}
@@ -186,7 +186,7 @@ func TestLoginRecordsTheSiteBinding(t *testing.T) {
 	stubProbe(t, product.KindClassicToken, nil)
 
 	if _, _, err := runCommand(t, testRoot(t, NewLoginCommand()), "s3cret-token\n",
-		"login", "--site", "acme.atlassian.net", "--email", "me@example.com",
+		"login", "--site", "acme.atlassian.net", "--email", "user@example.com",
 		"--product", "jira", "--token-stdin"); err != nil {
 		t.Fatal(err)
 	}

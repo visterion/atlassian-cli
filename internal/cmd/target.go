@@ -362,6 +362,10 @@ func tokenFromStore(cmd *cobra.Command, name string, cc *config.Context, p produ
 	if err != nil {
 		return "", exitcode.NewAuth(fmt.Errorf("no %s credential stored for context %q: run atl login", p, name))
 	}
+	// Registered the moment it leaves the store (spec §4.5, final review
+	// I-1): everything downstream -- error messages, the exec command's
+	// stderr, `atl api -i` -- can only mask a secret Redact already knows.
+	transport.RegisterSecret(token)
 	// Checked after the credential is found and before it is handed out:
 	// the binding is what stops a rewritten `site` from turning this token
 	// into a request to a host of someone else's choosing (C-1).
@@ -375,8 +379,14 @@ func tokenFromStore(cmd *cobra.Command, name string, cc *config.Context, p produ
 // (spec §4.2, §4.7). ATL_{PRODUCT}_TOKEN is the specific answer and beats
 // the catch-all ATL_TOKEN.
 func envToken(p product.Product) string {
-	if t := os.Getenv("ATL_" + strings.ToUpper(string(p)) + "_TOKEN"); t != "" {
-		return t
+	t := os.Getenv("ATL_" + strings.ToUpper(string(p)) + "_TOKEN")
+	if t == "" {
+		t = os.Getenv("ATL_TOKEN")
 	}
-	return os.Getenv("ATL_TOKEN")
+	// An environment token is as much a credential as a stored one, and
+	// nothing registered it before (final review I-1).
+	if t != "" {
+		transport.RegisterSecret(t)
+	}
+	return t
 }
