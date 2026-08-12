@@ -130,3 +130,32 @@ func TestFetchCloudIDDoesNotFollowRedirect(t *testing.T) {
 		t.Fatalf("expected an error; got cloud id %q from a redirect that must not be followed", got)
 	}
 }
+
+// TestFetchCloudIDRejectsA302ThatLooksLikeAnAnswer pins final review X-11.
+// checkTenantInfoResponse's status guard survived deletion with a green
+// suite: every existing case that exercised a non-200 also carried a
+// non-JSON content type, so the content-type guard on the next line
+// answered for both. A redirect that carries `Content-Type:
+// application/json` and a parseable body -- an SSO front door or a CDN
+// error page is free to do exactly that -- would then have been accepted
+// as a tenant_info answer, and atl would have recorded whatever cloudId a
+// host it did not intend to trust returned.
+func TestFetchCloudIDRejectsA302ThatLooksLikeAnAnswer(t *testing.T) {
+	for _, status := range []int{http.StatusFound, http.StatusInternalServerError} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Location", "https://id.atlassian.com/login")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"cloudId":"not-this-tenant"}`))
+		}))
+
+		got, err := FetchCloudID(context.Background(), srv.Client(), srv.URL)
+		srv.Close()
+		if err == nil {
+			t.Fatalf("HTTP %d with a JSON content type was accepted as a tenant_info answer: cloud id %q", status, got)
+		}
+		if !strings.Contains(err.Error(), "instead of 200") {
+			t.Fatalf("HTTP %d must be refused on its status, not on its body: %v", status, err)
+		}
+	}
+}
