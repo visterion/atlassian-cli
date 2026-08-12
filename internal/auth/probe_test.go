@@ -217,3 +217,33 @@ func TestProbeKeepsTheExitCodeOfAFailingAuthenticator(t *testing.T) {
 		t.Fatalf("exit code = %d, want 1: a store failure is not an authentication verdict (%v)", got, err)
 	}
 }
+
+// TestProbeAcceptsTheStoreBackedAPITokenAuthenticator is the sibling of
+// TestProbeAcceptsExecSourcedAPIToken for the ordinary case, and it is the
+// one that pins final review X-6. Probe's guard used to compare a raw
+// literal against another raw literal (`a.Kind() != "api-token"` against
+// apiToken.Kind's own `return "api-token"`), so changing either spelling
+// would have stopped the probe running for every API token with nothing
+// failing to compile. The only visible symptom would have been requests
+// sent to a base the credential does not authenticate against. Both sides
+// now read the same exported constant, and this test fails if they ever
+// stop agreeing.
+func TestProbeAcceptsTheStoreBackedAPITokenAuthenticator(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "https://")
+
+	a := NewAPIToken("me@example.com", "tok")
+	if a.Kind() != KindAPIToken {
+		t.Fatalf("the api-token authenticator reports %q, which is not the value Probe dispatches on (%q)", a.Kind(), KindAPIToken)
+	}
+	kind, err := Probe(context.Background(), srv.Client(), product.Jira, host, "cid", a)
+	if err != nil {
+		t.Fatalf("Probe rejected the ordinary api-token authenticator: %v", err)
+	}
+	if kind != product.KindClassicToken {
+		t.Fatalf("kind = %q, want classic-token", kind)
+	}
+}

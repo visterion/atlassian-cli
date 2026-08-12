@@ -35,7 +35,7 @@ func Probe(ctx context.Context, c *http.Client, p product.Product, site, cloudID
 	if p == product.Bitbucket {
 		return "", exitcode.NewError(fmt.Errorf("bitbucket credentials are never probed: bitbucket has a single base URL regardless of token kind"))
 	}
-	if a.Kind() != "api-token" {
+	if a.Kind() != KindAPIToken {
 		// OAuth credentials already know their own kind; the probe exists
 		// solely to disambiguate the two api-token shapes.
 		return "", exitcode.NewError(fmt.Errorf("probe only applies to api-token credentials, got %q", a.Kind()))

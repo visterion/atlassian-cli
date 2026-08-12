@@ -146,10 +146,15 @@ func contextName(cmd *cobra.Command, cfg *config.File) string {
 // sentence: the auth scheme is derived from credential_kind, and "exec"
 // does not answer Basic-or-Bearer. credential_exec is a *source*, layered
 // on top of one of the three kinds below — see authenticatorFor.
+// They alias internal/auth's exported set rather than repeating the
+// strings: auth.Probe compares an Authenticator's own Kind() against
+// auth.KindAPIToken, so a spelling that drifted apart here would silently
+// stop the probe running for API tokens with nothing failing to compile
+// (final review X-6).
 const (
-	kindAPIToken       = "api-token"
-	kindAtlassianOAuth = "atlassian-oauth"
-	kindBitbucketOAuth = "bitbucket-oauth"
+	kindAPIToken       = auth.KindAPIToken
+	kindAtlassianOAuth = auth.KindAtlassianOAuth
+	kindBitbucketOAuth = auth.KindBitbucketOAuth
 )
 
 // Values of products.*.token_base.

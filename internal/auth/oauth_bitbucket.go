@@ -35,9 +35,9 @@ import (
 //     https://developer.atlassian.com/cloud/bitbucket/oauth-2/ and
 //     https://support.atlassian.com/bitbucket-cloud/docs/use-oauth-on-bitbucket-cloud/
 //     show the identical example:
-//       $ curl -X POST -u "client_id:secret" \
-//         https://bitbucket.org/site/oauth2/access_token \
-//         -d grant_type=authorization_code -d code={code}
+//     $ curl -X POST -u "client_id:secret" \
+//     https://bitbucket.org/site/oauth2/access_token \
+//     -d grant_type=authorization_code -d code={code}
 //     This is why Bitbucket cannot share oauth.go's exchange(): that
 //     function posts a JSON body with client_id/client_secret as fields,
 //     which is the Atlassian 3LO shape, not this one.
@@ -176,7 +176,7 @@ func NewBitbucketOAuth(o BitbucketOAuthOptions) (Authenticator, error) {
 	return &bitbucketOAuth{opts: o, fingerprint: store.Fingerprint(o.ClientID)}, nil
 }
 
-func (a *bitbucketOAuth) Kind() string { return "bitbucket-oauth" }
+func (a *bitbucketOAuth) Kind() string { return KindBitbucketOAuth }
 
 func (a *bitbucketOAuth) Apply(r *http.Request) error {
 	token, err := a.token(r.Context())

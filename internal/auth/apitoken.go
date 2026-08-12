@@ -34,7 +34,7 @@ func NewAPIToken(email, token string) Authenticator {
 	return &apiToken{email: email, cred: cred}
 }
 
-func (a *apiToken) Kind() string { return "api-token" }
+func (a *apiToken) Kind() string { return KindAPIToken }
 
 func (a *apiToken) Apply(r *http.Request) error {
 	r.Header.Set("Authorization", "Basic "+a.cred)

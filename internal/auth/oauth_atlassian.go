@@ -148,7 +148,7 @@ func NewAtlassianOAuth(o AtlassianOAuthOptions) (Authenticator, error) {
 	return &atlassianOAuth{opts: o, fingerprint: store.Fingerprint(o.ClientID)}, nil
 }
 
-func (a *atlassianOAuth) Kind() string { return "atlassian-oauth" }
+func (a *atlassianOAuth) Kind() string { return KindAtlassianOAuth }
 
 func (a *atlassianOAuth) Apply(r *http.Request) error {
 	token, err := a.token(r.Context())
