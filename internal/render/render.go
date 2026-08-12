@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+
+	"github.com/visterion/atlassian-cli/internal/secretenv"
 	"strings"
 	"unicode/utf8"
 
@@ -224,6 +226,13 @@ func Pager(out io.Writer, cmdline string) (io.WriteCloser, func()) {
 	// It is never network- or response-body-derived: the only inputs are
 	// this process's own environment and a hardcoded fallback.
 	cmd := exec.Command("sh", "-c", cmdline) // #nosec G204 G702 -- $PAGER/"less", run like git/gh's own pager invocation; not attacker-influenced input
+	// The pager inherits a *sanitized* environment, exactly like a
+	// credential_exec command does (final review M-1). It is a child
+	// process started through a shell, and $PAGER comes from the
+	// environment or a shell profile: whoever can set it could otherwise
+	// read ATL_TOKEN and ATL_STORE_PASSPHRASE straight out of the
+	// inherited environment, which spec §4.7 names as its own threat class.
+	cmd.Env = secretenv.Sanitized()
 	cmd.Stdout = out
 	cmd.Stderr = os.Stderr
 	pipe, err := cmd.StdinPipe()

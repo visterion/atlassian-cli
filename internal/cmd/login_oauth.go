@@ -21,6 +21,7 @@ import (
 	"github.com/visterion/atlassian-cli/internal/config"
 	"github.com/visterion/atlassian-cli/internal/exitcode"
 	"github.com/visterion/atlassian-cli/internal/product"
+	"github.com/visterion/atlassian-cli/internal/secretenv"
 	"github.com/visterion/atlassian-cli/internal/transport"
 )
 
@@ -768,6 +769,15 @@ func openBrowser(rawURL string) error {
 	// string embeds user-supplied --client-id/--redirect-uri values. This
 	// is the same launch pattern gh, gcloud and every browser-based OAuth
 	// CLI uses.
+	cmd := browserCommand(rawURL)
+	// The child's output would land in the middle of atl's own; discard it.
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	return cmd.Start()
+}
+
+// browserCommand builds the launcher, separated from starting it so a test
+// can inspect the environment the browser would inherit (final review M-1).
+func browserCommand(rawURL string) *exec.Cmd {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
@@ -777,7 +787,10 @@ func openBrowser(rawURL string) error {
 	default:
 		cmd = exec.Command("xdg-open", rawURL) // #nosec G204 -- fixed opener binary, URL is atl's own generated authorize URL, no shell involved
 	}
-	// The child's output would land in the middle of atl's own; discard it.
-	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	return cmd.Start()
+	// It inherits a sanitized environment, like every other child atl
+	// starts (final review M-1): a browser is a long-lived process, often
+	// already running as the user's whole session, and there is no reason
+	// for it to receive ATL_TOKEN or ATL_STORE_PASSPHRASE.
+	cmd.Env = secretenv.Sanitized()
+	return cmd
 }

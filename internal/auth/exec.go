@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/secretenv"
 	"github.com/visterion/atlassian-cli/internal/transport"
 )
 
@@ -331,36 +331,13 @@ func envPairs(env map[string]string) []string {
 	return pairs
 }
 
-// secretEnvVars are the exact keys stripped from the inherited environment
-// before a credential_exec command runs (spec §4.7). ATL_STORE_PASSPHRASE
-// unlocks the encrypted file store (spec §2.5); ATL_TOKEN and the
-// per-product ATL_*_TOKEN variables are bare credentials. None of them are
-// credential_exec's business — it is the mechanism for cases where those
-// don't apply at all.
-var secretEnvVars = map[string]bool{
-	"ATL_TOKEN":            true,
-	"ATL_STORE_PASSPHRASE": true,
-}
-
-// sanitizeInheritedEnv returns os.Environ() with every atl-secret variable
-// removed: the exact names in secretEnvVars, plus any ATL_*_TOKEN
-// (ATL_JIRA_TOKEN, ATL_CONFLUENCE_TOKEN, ATL_BITBUCKET_TOKEN, and any
-// future product added the same way).
-func sanitizeInheritedEnv() []string {
-	env := os.Environ()
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		key, _, _ := strings.Cut(kv, "=")
-		if secretEnvVars[key] {
-			continue
-		}
-		if strings.HasPrefix(key, "ATL_") && strings.HasSuffix(key, "_TOKEN") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
-}
+// sanitizeInheritedEnv is internal/secretenv's rule (spec §4.7):
+// ATL_TOKEN, ATL_{PRODUCT}_TOKEN and ATL_STORE_PASSPHRASE are stripped from
+// what a child inherits. It moved out of this file in the final review
+// (M-1) because the pager and the browser launcher start children too and
+// were not stripping anything at all — one list, three call sites, rather
+// than three copies to keep in step.
+func sanitizeInheritedEnv() []string { return secretenv.Sanitized() }
 
 // checkConfigPermissions refuses to proceed if the config file backing
 // credential_exec — or its containing directory — is unsafe to trust (spec

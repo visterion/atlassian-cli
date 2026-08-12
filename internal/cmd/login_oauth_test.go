@@ -1302,3 +1302,27 @@ func TestOAuthLoginRegistersTheClientSecret(t *testing.T) {
 		t.Fatal("the OAuth client secret must be registered for redaction when it is read")
 	}
 }
+
+// TestBrowserDoesNotInheritSecrets is final review M-1 for the other child
+// process atl starts. A browser is usually the user's whole desktop
+// session, and it has no business receiving ATL_TOKEN or the passphrase
+// that unlocks the encrypted credential store.
+func TestBrowserDoesNotInheritSecrets(t *testing.T) {
+	t.Setenv("ATL_TOKEN", "browser-would-see-this-token")
+	t.Setenv("ATL_JIRA_TOKEN", "browser-would-see-this-jira-token")
+	t.Setenv("ATL_STORE_PASSPHRASE", "browser-would-see-this-passphrase")
+	t.Setenv("ATL_CONTEXT", "acme")
+
+	env := strings.Join(browserCommand("https://auth.atlassian.com/authorize?x=1").Env, "\n")
+	if env == "" {
+		t.Fatal("cmd.Env is unset, so the browser inherits everything atl has")
+	}
+	for _, secret := range []string{"browser-would-see-this-token", "browser-would-see-this-jira-token", "browser-would-see-this-passphrase"} {
+		if strings.Contains(env, secret) {
+			t.Errorf("the browser would inherit %q", secret)
+		}
+	}
+	if !strings.Contains(env, "ATL_CONTEXT=acme") {
+		t.Error("the browser lost non-secret variables too, which is not what this guard is for")
+	}
+}

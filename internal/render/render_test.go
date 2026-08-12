@@ -5,6 +5,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -260,5 +262,41 @@ func TestAsFile(t *testing.T) {
 	var buf bytes.Buffer
 	if got := AsFile(&buf); got != nil {
 		t.Fatalf("AsFile(non-file writer) = %v, want nil", got)
+	}
+}
+
+// TestPagerChildDoesNotInheritSecrets is final review M-1. The pager runs
+// through `sh -c`, so $PAGER is whatever the environment or a shell profile
+// says -- and it was inheriting atl's own environment untouched, ATL_TOKEN
+// and ATL_STORE_PASSPHRASE included. credential_exec has stripped them
+// since Task 11; this path had not.
+func TestPagerChildDoesNotInheritSecrets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the pager is invoked through sh")
+	}
+	t.Setenv("ATL_TOKEN", "pager-would-see-this-token")
+	t.Setenv("ATL_STORE_PASSPHRASE", "pager-would-see-this-passphrase")
+	t.Setenv("ATL_CONTEXT", "acme")
+
+	dump := filepath.Join(t.TempDir(), "env.txt")
+	w, wait := Pager(io.Discard, "env > "+dump)
+	if _, err := io.WriteString(w, "output\n"); err != nil {
+		t.Fatal(err)
+	}
+	wait()
+
+	raw, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatalf("the pager did not run: %v", err)
+	}
+	for _, secret := range []string{"pager-would-see-this-token", "pager-would-see-this-passphrase"} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("the pager inherited %q", secret)
+		}
+	}
+	// The control: the child still gets a usable environment, so this is a
+	// filter and not an empty env.
+	if !strings.Contains(string(raw), "ATL_CONTEXT=acme") {
+		t.Errorf("the pager lost non-secret variables too:\n%s", raw)
 	}
 }
