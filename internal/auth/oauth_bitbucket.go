@@ -34,10 +34,10 @@ import (
 //     client_id/client_secret in the body. Both
 //     https://developer.atlassian.com/cloud/bitbucket/oauth-2/ and
 //     https://support.atlassian.com/bitbucket-cloud/docs/use-oauth-on-bitbucket-cloud/
-//     show the identical example:
-//     $ curl -X POST -u "client_id:secret" \
-//     https://bitbucket.org/site/oauth2/access_token \
-//     -d grant_type=authorization_code -d code={code}
+//     show the identical example, as one command line:
+//     `curl -X POST -u "client_id:secret"
+//     https://bitbucket.org/site/oauth2/access_token -d
+//     grant_type=authorization_code -d code={code}`.
 //     This is why Bitbucket cannot share oauth.go's exchange(): that
 //     function posts a JSON body with client_id/client_secret as fields,
 //     which is the Atlassian 3LO shape, not this one.
