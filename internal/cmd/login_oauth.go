@@ -432,35 +432,44 @@ func awaitAuthorizationCode(cmd *cobra.Command, ln net.Listener, path, state str
 		}
 	}
 
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if path != "" && r.URL.Path != path {
-			http.NotFound(w, r)
-			return
-		}
-		q := r.URL.Query()
-		// The state is checked first, before the error branch: without
-		// that, any local page could abort someone's login with a bare
-		// GET /callback?error=x. Fail-closed either way, but a stranger
-		// should not be able to cancel it at all.
-		if q.Get("state") != state {
-			// The same check is what stops a code from somewhere else
-			// being exchanged and stored as this user's credential.
-			reply(w, "This redirect did not match the request atl made. Nothing was stored.")
-			send(result{err: exitcode.NewError(errors.New("the OAuth redirect carried the wrong state parameter and was ignored"))})
-			return
-		}
-		switch {
-		case q.Get("error") != "":
-			reply(w, "Authorisation was declined. You can close this tab and return to the terminal.")
-			send(result{err: exitcode.NewCancel(fmt.Errorf("the authorisation was declined (%s)", transport.Redact(q.Get("error"))))})
-		case q.Get("code") == "":
-			reply(w, "This redirect carried no authorisation code.")
-			send(result{err: exitcode.NewError(errors.New("the OAuth redirect carried no authorisation code"))})
-		default:
-			reply(w, "atl is authorised. You can close this tab and return to the terminal.")
-			send(result{code: q.Get("code")})
-		}
-	})}
+	srv := &http.Server{
+		// ReadHeaderTimeout guards the loopback callback listener against a
+		// client that opens the connection and then trickles headers in
+		// forever (Slowloris, CWE-400/gosec G112). The listener is
+		// loopback-only and short-lived, but the timeout costs nothing and
+		// closes the one open question a security-focused CLI should not
+		// leave unanswered.
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if path != "" && r.URL.Path != path {
+				http.NotFound(w, r)
+				return
+			}
+			q := r.URL.Query()
+			// The state is checked first, before the error branch: without
+			// that, any local page could abort someone's login with a bare
+			// GET /callback?error=x. Fail-closed either way, but a stranger
+			// should not be able to cancel it at all.
+			if q.Get("state") != state {
+				// The same check is what stops a code from somewhere else
+				// being exchanged and stored as this user's credential.
+				reply(w, "This redirect did not match the request atl made. Nothing was stored.")
+				send(result{err: exitcode.NewError(errors.New("the OAuth redirect carried the wrong state parameter and was ignored"))})
+				return
+			}
+			switch {
+			case q.Get("error") != "":
+				reply(w, "Authorisation was declined. You can close this tab and return to the terminal.")
+				send(result{err: exitcode.NewCancel(fmt.Errorf("the authorisation was declined (%s)", transport.Redact(q.Get("error"))))})
+			case q.Get("code") == "":
+				reply(w, "This redirect carried no authorisation code.")
+				send(result{err: exitcode.NewError(errors.New("the OAuth redirect carried no authorisation code"))})
+			default:
+				reply(w, "atl is authorised. You can close this tab and return to the terminal.")
+				send(result{code: q.Get("code")})
+			}
+		}),
+	}
 	go func() { _ = srv.Serve(ln) }()
 	defer func() { _ = srv.Close() }()
 

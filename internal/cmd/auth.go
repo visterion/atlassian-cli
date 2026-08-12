@@ -27,9 +27,9 @@ import (
 // possible in those web UIs — so the message says so and names them (spec
 // §4.4b).
 const (
-	apiTokenRevokeURL  = "https://id.atlassian.com/manage-profile/security/api-tokens"
-	grantRevokeURL     = "https://id.atlassian.com/manage-profile/apps"
-	bitbucketRevokeURL = "https://bitbucket.org/account/settings/app-authorizations/"
+	apiTokenRevokeURL  = "https://id.atlassian.com/manage-profile/security/api-tokens" // #nosec G101 -- public revocation URL, not a credential
+	grantRevokeURL     = "https://id.atlassian.com/manage-profile/apps"                // #nosec G101 -- public revocation URL, not a credential
+	bitbucketRevokeURL = "https://bitbucket.org/account/settings/app-authorizations/"  // #nosec G101 -- public revocation URL, not a credential
 )
 
 // expiryWarningWindow is how far ahead of a self-reported API token expiry

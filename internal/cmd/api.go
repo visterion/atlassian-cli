@@ -188,7 +188,11 @@ func readInput(cmd *cobra.Command, input string) ([]byte, error) {
 	case "-":
 		return io.ReadAll(cmd.InOrStdin())
 	default:
-		return os.ReadFile(input)
+		// input is the value of --input, a path the invoking user names on
+		// their own command line, exactly like `cat "$1"` -- there is no
+		// remote or untrusted party who could supply this path on the
+		// user's behalf, so gosec's file-inclusion concern does not apply.
+		return os.ReadFile(input) // #nosec G304 -- user-supplied --input path, read like `cat`
 	}
 }
 

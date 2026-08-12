@@ -22,7 +22,7 @@ const (
 	// (spec §2.1). They are Jira/Confluence only: Bitbucket OAuth is a
 	// separate system with its own consumers and its own endpoints, and a
 	// 3LO bearer token does not authenticate against api.bitbucket.org.
-	AtlassianTokenURL     = "https://auth.atlassian.com/oauth/token"
+	AtlassianTokenURL     = "https://auth.atlassian.com/oauth/token" // #nosec G101 -- OAuth token *endpoint* URL, not a credential
 	AtlassianAuthorizeURL = "https://auth.atlassian.com/authorize"
 
 	// AtlassianAudience is the fixed audience of the 3LO authorize call.

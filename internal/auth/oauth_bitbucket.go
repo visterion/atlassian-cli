@@ -71,7 +71,7 @@ const (
 	// BitbucketTokenURL and BitbucketAuthorizeURL are Bitbucket's own OAuth
 	// endpoints — a different host from the Atlassian 3LO ones
 	// (AtlassianTokenURL, AtlassianAuthorizeURL in oauth_atlassian.go).
-	BitbucketTokenURL     = "https://bitbucket.org/site/oauth2/access_token"
+	BitbucketTokenURL     = "https://bitbucket.org/site/oauth2/access_token" // #nosec G101 -- OAuth token *endpoint* URL, not a credential
 	BitbucketAuthorizeURL = "https://bitbucket.org/site/oauth2/authorize"
 
 	// BitbucketAccessTokenLifetime documents the two-hour figure

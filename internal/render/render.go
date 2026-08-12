@@ -230,7 +230,11 @@ func Pager(out io.Writer, cmdline string) (io.WriteCloser, func()) {
 	}
 
 	wait := func() {
-		pipe.Close()
+		// Closing our end of the pipe signals EOF to the pager so it can
+		// finish and exit; a Close error here has no recovery action -- the
+		// pipe is being torn down either way, and cmd.Wait() below is what
+		// actually reaps the child.
+		pipe.Close() // #nosec G104 -- shutdown-path pipe close, nothing to recover into
 		// Discarded deliberately: the pager's exit status must never leak
 		// into atl's own exit code (spec §3.3).
 		_ = cmd.Wait()

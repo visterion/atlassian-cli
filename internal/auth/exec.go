@@ -199,7 +199,12 @@ func (e *execAuthenticator) run() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, e.cfg.Command, e.cfg.Args...)
+	// e.cfg.Command/Args are credential_exec by design (spec §4.3/§4.7):
+	// checkConfigPermissions above already refused to reach this line
+	// unless config.yml and its directory are owner-only, which is what
+	// stands in for gosec's usual "don't exec a variable" concern here --
+	// the variable is the feature.
+	cmd := exec.CommandContext(ctx, e.cfg.Command, e.cfg.Args...) // #nosec G204 -- credential_exec's whole purpose; gated by checkConfigPermissions above
 	cmd.WaitDelay = execWaitDelay
 	// The child inherits a *sanitized* copy of the environment, not the
 	// raw one: ATL_TOKEN, ATL_{PRODUCT}_TOKEN and ATL_STORE_PASSPHRASE are

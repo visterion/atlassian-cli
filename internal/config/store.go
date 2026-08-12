@@ -17,7 +17,7 @@ func Path() (string, error) {
 }
 
 func Load(path string) (*File, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- every caller passes config.Path()'s own os.UserConfigDir()-derived path, never attacker- or network-supplied input
 	if os.IsNotExist(err) {
 		return &File{Version: SchemaVersion, Contexts: map[string]*Context{}}, nil
 	}
@@ -94,22 +94,22 @@ func (f *File) Save(path string) error {
 	// removed entirely, since it was then only pinning CreateTemp's default.
 	// Do not repeat that "simplification".)
 	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
+		tmp.Close() // #nosec G104 -- Chmod's own error above is already being returned; a Close error here would be strictly less informative
 		return err
 	}
 	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
+		tmp.Close() // #nosec G104 -- Chmod's own error above is already being returned; a Close error here would be strictly less informative
 		return err
 	}
 	if _, err := tmp.Write(out); err != nil {
-		tmp.Close()
+		tmp.Close() // #nosec G104 -- Write's own error above is already being returned; a Close error here would be strictly less informative
 		return err
 	}
 	// Sync before Close/Rename: the rename is atomic against other
 	// processes, but without fsync a power loss can surface the renamed
 	// file zero-length or truncated (I-3).
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+		tmp.Close() // #nosec G104 -- Sync's own error above is already being returned; a Close error here would be strictly less informative
 		return err
 	}
 	if err := tmp.Close(); err != nil {

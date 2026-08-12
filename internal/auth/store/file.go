@@ -280,19 +280,19 @@ func atomicWriteOwnerOnly(path string, data []byte) error {
 	// call removed entirely, since it was then only pinning CreateTemp's
 	// default. Do not repeat that "simplification".)
 	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
+		tmp.Close() // #nosec G104 -- Chmod's own error above is already being returned; a Close error here would be strictly less informative
 		return err
 	}
 	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
+		tmp.Close() // #nosec G104 -- Chmod's own error above is already being returned; a Close error here would be strictly less informative
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+		tmp.Close() // #nosec G104 -- Write's own error above is already being returned; a Close error here would be strictly less informative
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+		tmp.Close() // #nosec G104 -- Sync's own error above is already being returned; a Close error here would be strictly less informative
 		return err
 	}
 	if err := tmp.Close(); err != nil {

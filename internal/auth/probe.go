@@ -98,7 +98,10 @@ func probeAgainst(ctx context.Context, c *http.Client, p product.Product, candid
 			continue
 		}
 		responded = true
-		resp.Body.Close()
+		// The status code above is already read off resp; a Close error on
+		// an HTTP response body being discarded has nothing left to affect
+		// (spec's probe reads no body, just the status).
+		resp.Body.Close() // #nosec G104 -- response body already fully handled via status code, nothing left to lose on a Close error
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return cand.Kind, nil
