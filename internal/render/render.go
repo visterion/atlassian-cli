@@ -218,7 +218,12 @@ func Pager(out io.Writer, cmdline string) (io.WriteCloser, func()) {
 		cmdline = "less"
 	}
 
-	cmd := exec.Command("sh", "-c", cmdline)
+	// cmdline is $PAGER (or --template's ilk) or the "less" default, run
+	// through a shell exactly the way git/gh/less-invoking tools do so a
+	// user's "less -R" or "col -x | less" pager setting works unmodified.
+	// It is never network- or response-body-derived: the only inputs are
+	// this process's own environment and a hardcoded fallback.
+	cmd := exec.Command("sh", "-c", cmdline) // #nosec G204 G702 -- $PAGER/"less", run like git/gh's own pager invocation; not attacker-influenced input
 	cmd.Stdout = out
 	cmd.Stderr = os.Stderr
 	pipe, err := cmd.StdinPipe()

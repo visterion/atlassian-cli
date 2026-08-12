@@ -732,14 +732,21 @@ func existingBitbucketScopes(cc *config.Context) []string {
 // dependency: the URL is always printed as well, so a failure here costs a
 // copy-paste rather than the login.
 func openBrowser(rawURL string) error {
+	// rawURL is the OAuth authorize URL atl itself just built (buildAuthURL
+	// in authorizeInBrowser) for the browser to open, passed as a single
+	// argv element to a fixed, hardcoded OS opener -- never through a
+	// shell, so there is no injection vector even though the URL's query
+	// string embeds user-supplied --client-id/--redirect-uri values. This
+	// is the same launch pattern gh, gcloud and every browser-based OAuth
+	// CLI uses.
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL) // #nosec G204 -- fixed opener binary, URL is atl's own generated authorize URL, no shell involved
 	case "darwin":
-		cmd = exec.Command("open", rawURL)
+		cmd = exec.Command("open", rawURL) // #nosec G204 -- fixed opener binary, URL is atl's own generated authorize URL, no shell involved
 	default:
-		cmd = exec.Command("xdg-open", rawURL)
+		cmd = exec.Command("xdg-open", rawURL) // #nosec G204 -- fixed opener binary, URL is atl's own generated authorize URL, no shell involved
 	}
 	// The child's output would land in the middle of atl's own; discard it.
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
