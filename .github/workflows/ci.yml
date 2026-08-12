@@ -16,8 +16,23 @@ env:
 
 jobs:
   build-test-vet:
-    name: build, vet, test
-    runs-on: ubuntu-latest
+    # Both platforms are release targets (.goreleaser.yaml ships
+    # windows/amd64 and windows/arm64), so both are built and *tested*
+    # here. A cross-compile check (GOOS=windows go build ./...) would have
+    # been cheaper, but it never runs a single Windows test: the
+    # //go:build windows files -- internal/auth/exec_perm_windows.go,
+    # internal/auth/store/lockdown_windows.go (owner-only ACLs),
+    # internal/config/syncdir_noop.go -- exist precisely because their
+    # behaviour differs from the unix ones, and
+    # internal/auth/exec_perm_windows_test.go asserts that behaviour.
+    # Compiling it and never running it is the same class of gate as the
+    # one this job is being fixed for: green while nothing was checked.
+    name: build, vet, test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false # a Windows-only break must not hide a Linux one
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
