@@ -1,0 +1,94 @@
+#!/bin/sh
+# pre-commit — privacy guardrails for a PUBLIC repo.
+#
+# Hard blocks (exit 1) only where a false positive is near-impossible.
+# Everything judgement-dependent is a warning, because a hook that blocks
+# legitimate work trains you into `--no-verify` and then protects nothing.
+#
+# Enable once per clone:  git config core.hooksPath .githooks
+# (core.hooksPath is local config and does not travel with the repo.)
+#
+# Deliberate bypass:  git commit --no-verify
+set -u
+
+STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -z "$STAGED" ] && exit 0
+ADDED=$(git diff --cached -U0 --diff-filter=ACMR | grep '^+' | grep -v '^+++' || true)
+# The hook itself legitimately contains credential *patterns*. Scanning it for
+# credential content would make it block its own commit, so exclude .githooks/
+# from the content checks only — path-based rules still apply everywhere.
+ADDED_SCAN=$(git diff --cached -U0 --diff-filter=ACMR -- . ':(exclude).githooks/' \
+  | grep '^+' | grep -v '^+++' || true)
+
+fail=0
+
+# ---------------------------------------------------------------- HARD BLOCK 1
+# Agent context and working material stay local. CLAUDE.md/AGENTS.md carry
+# operating detail; docs/ holds the spec, the plan and review artefacts.
+CTX=$(printf '%s\n' "$STAGED" | grep -E '^(CLAUDE\.md|AGENTS\.md|\.claude/|\.superpowers/|docs/)' || true)
+if [ -n "$CTX" ]; then
+  echo "BLOCKED: local-only files must not be committed (public repo):"
+  printf '  %s\n' $CTX
+  echo "  These hold operating detail and working material, not the deliverable."
+  echo "  If this is genuinely intended: git commit --no-verify"
+  fail=1
+fi
+
+# ---------------------------------------------------------------- HARD BLOCK 2
+# Real credential prefixes in ADDED lines only. Deliberately narrow — no
+# generic 'password=' / 'secret' patterns, those hit legitimate config work.
+# ATATT/ATCTT are Atlassian API tokens; this repo is a tool that handles them,
+# so its own test fixtures must never carry a real one.
+CRED=$(printf '%s\n' "$ADDED_SCAN" | grep -E \
+  'ATATT[A-Za-z0-9_-]{20,}|ATCTT[A-Za-z0-9_-]{20,}|sk-ant-|sk-proj-|ghp_|gho_|ghs_|github_pat_|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-|hf_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(postgres|postgresql|mysql|mongodb\+srv|redis|amqp)://[^/: ]+:[^@ ]+@' \
+  || true)
+if [ -n "$CRED" ]; then
+  echo "BLOCKED: staged content looks like a real credential."
+  echo "  Rotate it first — a history rewrite does NOT delete it from GitHub."
+  echo "  Move the value to an env var with an EMPTY default."
+  fail=1
+fi
+
+# ---------------------------------------------------------------- HARD BLOCK 3
+# Real Atlassian tenants. This tool's examples must use example.atlassian.net,
+# and a real tenant name identifies an organisation as surely as a hostname.
+SITE=$(printf '%s\n' "$ADDED_SCAN" \
+  | grep -oE '[A-Za-z0-9-]+\.atlassian\.net' \
+  | grep -vE '^(example|acme|your-?site|mysite|other|test|demo)\.atlassian\.net$' || true)
+if [ -n "$SITE" ]; then
+  echo "BLOCKED: staged content names what looks like a real Atlassian site:"
+  printf '%s\n' "$SITE" | sort -u | sed 's/^/  /'
+  echo "  Use example.atlassian.net (or acme.atlassian.net in tests)."
+  fail=1
+fi
+
+# ------------------------------------------------------------------ WARN ONLY
+# Internal infrastructure. Sometimes legitimate in docs, so never a block.
+INFRA=$(printf '%s\n' "$ADDED" | grep -E \
+  '192\.168\.|10\.[0-9]+\.[0-9]+\.[0-9]+|172\.(1[6-9]|2[0-9]|3[01])\.|\.fritz\.box|\bpve\b|(CT|LXC) ?1[0-9][0-9]\b' \
+  || true)
+if [ -n "$INFRA" ]; then
+  echo "WARN: staged content mentions internal infrastructure."
+  echo "      Prefer 192.0.2.x / example.com / \"the container\"."
+fi
+
+# Non-example email addresses.
+MAILS=$(printf '%s\n' "$ADDED" \
+  | grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
+  | grep -vE '@(example\.(com|org|net)|users\.noreply\.github\.com)$' || true)
+if [ -n "$MAILS" ]; then
+  echo "WARN: staged content contains non-example email addresses:"
+  printf '%s\n' "$MAILS" | sort -u | sed 's/^/      /'
+  echo "      Personal data has no rotation path. Use owner@example.com."
+fi
+
+# Absolute developer paths leak a username and a machine layout.
+PATHS=$(printf '%s\n' "$ADDED_SCAN" | grep -oE '(/home/[a-z][a-z0-9_-]*|/root|/Users/[A-Za-z][A-Za-z0-9_-]*)/[A-Za-z0-9._/-]*' || true)
+if [ -n "$PATHS" ]; then
+  echo "WARN: staged content contains absolute developer paths:"
+  printf '%s\n' "$PATHS" | sort -u | head -10 | sed 's/^/      /'
+  echo "      Use a relative path or \$HOME."
+fi
+
+[ "$fail" -eq 0 ] || exit 1
+exit 0

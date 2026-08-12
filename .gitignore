@@ -1,5 +1,48 @@
+# Build output
 /atl
 /atl.exe
 dist/
 *.test
 coverage.out
+
+# Agent context files stay LOCAL — they carry operating detail (hosts, tokens,
+# deployment notes) and have no place in a public repo. AGENTS.md is a symlink
+# to CLAUDE.md, so committing either publishes the same content.
+CLAUDE.md
+AGENTS.md
+.claude/
+.codex
+.opencode/
+
+# Agent tooling scratch
+.superpowers/
+.serena/
+.playwright-mcp/
+.code-review-graph/
+.base-hash
+
+# Design prose stays local: specs, plans and review artefacts are working
+# material, not the deliverable.
+docs/
+todo.md
+
+# Secrets — never tracked, not even as a template with a real value
+.env
+.mcp.json
+
+# private/local dev files
+.zshrc
+.zprofile
+.bashrc
+.bash_profile
+.profile
+.gitconfig
+.ripgreprc
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+*.log
