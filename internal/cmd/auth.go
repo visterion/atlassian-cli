@@ -32,6 +32,12 @@ const (
 	bitbucketRevokeURL = "https://bitbucket.org/account/settings/app-authorizations/"  // #nosec G101 -- public revocation URL, not a credential
 )
 
+// emailFlagUsage is the help text for --email, shared by `atl login` and
+// `atl context create` because they write the same config field and a flag
+// that reads as two different things on two commands is a flag a user has
+// to test to understand (final review X-8).
+const emailFlagUsage = "Atlassian account email (the Basic-auth user for an API token)"
+
 // expiryWarningWindow is how far ahead of a self-reported API token expiry
 // atl starts warning (spec §3.5).
 const expiryWarningWindow = 14 * 24 * time.Hour
@@ -128,7 +134,7 @@ func NewLoginCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error { return runLogin(cmd, f) },
 	}
 	c.Flags().StringVar(&f.site, "site", "", "site host, e.g. acme.atlassian.net")
-	c.Flags().StringVar(&f.email, "email", "", "Atlassian account email (the Basic-auth user for an API token)")
+	c.Flags().StringVar(&f.email, "email", "", emailFlagUsage)
 	c.Flags().StringVar(&f.cloudID, "cloud-id", "", "cloud id, when the automatic lookup fails")
 	c.Flags().StringVar(&f.workspace, "bitbucket-workspace", "", "Bitbucket workspace for this context")
 	c.Flags().StringArrayVar(&f.products, "product", nil, "product this credential is for (repeatable): jira, confluence or bitbucket")

@@ -228,7 +228,10 @@ func newContextCreateCommand() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&site, "site", "", "site host, e.g. acme.atlassian.net")
-	c.Flags().StringVar(&email, "email", "", "Atlassian account email")
+	// Worded exactly as `atl login` words it (final review X-8). The three
+	// flags around it already matched; --email was the one that read as a
+	// different flag on the two commands that write the same config field.
+	c.Flags().StringVar(&email, "email", "", emailFlagUsage)
 	c.Flags().StringVar(&cloudID, "cloud-id", "", "cloud id, when the automatic lookup fails")
 	c.Flags().StringVar(&workspace, "bitbucket-workspace", "", "Bitbucket workspace for this context")
 	return c

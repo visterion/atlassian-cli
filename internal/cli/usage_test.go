@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // TestEveryCommandDocumentsThePositionalsItAccepts pins final review X-7.
@@ -38,4 +39,39 @@ func TestEveryCommandDocumentsThePositionalsItAccepts(t *testing.T) {
 		}
 	}
 	walk(NewRoot())
+}
+
+// TestSharedFlagsReadTheSameOnEveryCommand pins final review X-8.
+// `atl login` and `atl context create` write the same four config fields
+// through the same four flags, and three of them already carried identical
+// help. --email did not ("Atlassian account email" against "Atlassian
+// account email (the Basic-auth user for an API token)"), so the same flag
+// read as two different things depending on which command a user asked.
+func TestSharedFlagsReadTheSameOnEveryCommand(t *testing.T) {
+	root := NewRoot()
+	login, _, err := root.Find([]string{"login"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	create, _, err := root.Find([]string{"context", "create"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	shared := 0
+	login.Flags().VisitAll(func(f *pflag.Flag) {
+		other := create.Flags().Lookup(f.Name)
+		if other == nil {
+			return
+		}
+		shared++
+		if f.Usage != other.Usage {
+			t.Errorf("--%s reads differently on the two commands that write the same config field:\n  atl login:          %q\n  atl context create: %q", f.Name, f.Usage, other.Usage)
+		}
+	})
+	// A guard against the test passing because the two command objects
+	// stopped sharing any flag at all.
+	if shared < 4 {
+		t.Fatalf("only %d flags are shared between atl login and atl context create; --site, --email, --cloud-id and --bitbucket-workspace are expected", shared)
+	}
 }
