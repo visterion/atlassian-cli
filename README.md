@@ -1,28 +1,313 @@
 # atl
 
-`atl` is a unified command-line tool for Jira, Confluence and Bitbucket Cloud,
-modelled on GitHub's `gh`.
+`atl` is a unified, single-binary command-line tool for **Jira**, **Confluence** and
+**Bitbucket Cloud**, modelled on GitHub's `gh`. It gives you a scriptable `atl api`
+escape hatch identical in spirit to `gh api`, plus a handful of convenience commands for
+the most common read paths, and it treats credential handling as a first-class security
+problem rather than an afterthought.
 
-## Status
+The full design rationale — every API quirk it works around, every format it normalizes,
+every decision it deliberately did *not* copy from `gh` — lives in
+[`docs/superpowers/specs/2026-08-09-atl-cli-design.md`](docs/superpowers/specs/2026-08-09-atl-cli-design.md).
+This README is the practical entry point; that spec is the source of truth when the two
+disagree.
 
-Early scaffold. The project currently provides:
+## Install
 
-- The Go module (`github.com/ufelmann/atlassian-cli`).
-- `internal/exitcode`: the process exit codes atl promises (`0` success,
-  `1` general/usage error, `2` user cancellation, `4` authentication).
-- `internal/transport`: the hardened HTTP transport every network call in
-  atl goes through — a host allowlist, a redirect policy that drops the
-  `Authorization` header on host change and refuses to follow redirects for
-  unauthenticated requests, secret redaction on every output path, and
-  `Retry-After` parsing.
+```bash
+go build -o atl ./cmd/atl
+```
 
-The `atl` command itself is a placeholder; the cobra-based command tree is
-introduced in a later task.
+Tagged releases are cross-compiled for `windows/amd64`, `windows/arm64`, `linux/amd64`
+and `linux/arm64` via [GoReleaser](.goreleaser.yaml) (see [Release process](#release-process)
+below). Requires Go 1.24+ to build from source (this module targets 1.25).
+
+## Quick start
+
+Log in with an API token — the default and recommended path for headless/CI use. `atl`
+asks for the site, the account email, and how long the token is valid so it can warn you
+before it expires:
+
+```bash
+$ atl auth login --site your-team.atlassian.net --email you@example.com --product jira
+```
+
+For interactive use, prefer OAuth instead: `atl` refreshes it by itself, so you sign in
+far less often than with a token.
+
+```bash
+$ atl auth login --oauth --client-id <your-3LO-app-id> \
+    --client-secret-file ~/.secrets/atl-3lo-secret
+```
+
+(`--oauth` is bring-your-own-app: register a 3LO app yourself in the Atlassian Developer
+Console — see [Credential model](#credential-model) for why.)
+
+The first login creates a **context** — a named bundle of site, cloud id, email and
+credentials — derived from the site host (`your-team.atlassian.net` → `your-team`) and
+makes it current. Everything after that targets whichever context is current, or
+whichever one you name with `--context`:
+
+```bash
+$ atl context list
+[{"name":"your-team","site":"your-team.atlassian.net","cloud_id":"...","email":"you@example.com","products":["jira"],"current":true}]
+
+$ atl context create staging --site staging.atlassian.net --email you@example.com
+Created context "staging". Run `atl login --context staging` to store a credential for it.
+
+$ atl context use your-team
+```
+
+`atl api` is the escape hatch for anything the convenience commands don't cover — the
+path is always the product's full REST path:
+
+```bash
+$ atl api jira /rest/api/3/myself
+$ atl api jira -X POST /rest/api/3/search/jql -F jql='project = ABC' -F maxResults=50 \
+               -F 'fields[]=summary' -F 'fields[]=status' -F 'fields[]=assignee'
+$ atl api confluence /wiki/api/v2/spaces --paginate --jq '.[].key'
+$ atl api bitbucket /2.0/repositories/{workspace} --paginate
+```
+
+And the convenience commands cover the everyday reads:
+
+```bash
+$ atl jira issue list
+$ atl jira issue view PROJ-123
+$ atl confluence page list
+$ atl confluence page view 123456
+$ atl bitbucket repo list
+$ atl bitbucket pr list my-repo
+$ atl bitbucket pr view my-repo 42
+```
+
+Before any *writing* call, `atl` prints a stderr line naming the context and site it's
+about to hit (`→ context "prod-b" · site acme.atlassian.net`) — a guardrail against
+running a mutating command against the wrong tenant, and it always shows even when
+stderr isn't a terminal, because an unattended run logging to a file is exactly the case
+where a wrong-site write is most expensive.
+
+### What a fresh machine looks like
+
+Every example above was run against the binary built from this branch (`go build -o
+/tmp/atl ./cmd/atl`). On a machine with no config yet, commands that only touch the
+config file work and report success cleanly; commands that need a credential fail with a
+named next step instead of a stack trace:
+
+```bash
+$ atl context list
+[]
+$ echo $?
+0
+
+$ atl auth status
+{"contexts":[],"orphan_credentials":[],"stores":[]}
+atl: no context has a stored credential: run atl login
+$ echo $?
+1
+
+$ atl jira issue list
+atl: no context is configured yet: run atl login
+$ echo $?
+4
+```
+
+`atl context list` and `atl auth status` are two different kinds of "nobody's logged
+in": the first is a plain inventory question (empty list, exit 0), the second is a
+yes/no question whose honest answer is "no" (exit 1, matching `gh auth status`, so
+`if atl auth status; then …` behaves the way `gh` users already expect). Only commands
+that actually need to talk to an API over a credential exit 4.
+
+## Command surface
+
+```
+atl auth   login | logout | status | refresh | whoami        # no `atl auth token`
+atl api    jira | confluence | bitbucket <path>               # the escape hatch
+atl config get | set | unset | list
+atl context list | use | show | create | delete | rename | refresh-cloudid
+atl completion  bash | zsh | fish | powershell
+atl version
+
+atl jira        issue list | issue view
+atl confluence  page list  | page view
+atl bitbucket   repo list  | pr list | pr view
+```
+
+`atl login`, `atl logout` and `atl whoami` are top-level aliases for the corresponding
+`atl auth …` subcommands.
+
+## Deliberate divergences from `gh`
+
+`atl` follows `gh`'s conventions closely on purpose — same flag names, same `-F`/`-f`
+typing, same exit-code philosophy — but it departs from `gh` in a few places, always for
+a stated reason rather than as an oversight:
+
+- **There is no `atl auth token`.** `gh auth token` prints a live credential to stdout.
+  That is exactly the leak `atl` exists to prevent: an agent or script with shell access
+  to `atl` has a genuinely hard time reaching the raw token, because there is no command
+  that hands it over. The credential model below (keyring by default, redaction in the
+  transport layer, no `--verbose` flag that shows `Authorization`) only holds together if
+  nothing ever prints the secret on request.
+- **`atl context use`, not `atl auth switch`.** `gh auth switch` changes which *account*
+  is active; the equivalent concept in `atl` is the context, so the context subcommand
+  owns that verb. A second alias for the same operation was cut rather than kept "for
+  gh muscle memory".
+- **`--hostname` does not exist on `atl api`.** The site always comes from the resolved
+  context, never from a per-call flag — `atl` treats "which tenant did this write hit"
+  as too consequential to leave to an easily-mistyped flag.
+- **`--paginate` merges into an array of items, not an array of page documents.**
+  `gh api --paginate` emits the raw page bodies GitHub's API returns. Every `atl`-backed
+  API instead returns an envelope object with an items field inside it, so concatenating
+  raw pages would produce a useless array of envelopes. `--paginate --slurp` gets you the
+  full page objects back (with metadata like `total`) when you actually need them, and
+  `--paginate` combined with `-i/--include`, or `--slurp` used without `--paginate`, are
+  both usage errors (exit 1) rather than being silently accepted and doing something
+  half-sensible.
+- **The pre-write warning line is unconditional, not TTY-gated.** Every other diagnostic
+  in `atl` follows the "decoration follows stderr's TTY-ness" rule, but the
+  context/site line before a write ignores it deliberately — an unattended job logging
+  stderr to a file is precisely the case where the warning has to survive.
+- **No silent credential fallback, ever.** If the OS keyring is unavailable or rejects a
+  secret, `atl login` fails with exit 1 and names the two explicit ways out
+  (`--store file` or `--store insecure`); it never falls back to writing plaintext on its
+  own. This is a direct reaction to `gh`'s documented behaviour of falling back to
+  plaintext storage, and in one report even sending unauthenticated requests, on keychain
+  failure (see the spec §4.4 for the linked `gh` issues).
+
+## Credential model
+
+Three storage backends, chosen with `--store` (or `ATL_STORE`) and recorded per context:
+
+- **`keyring` (default).** Uses the OS-native secret store (Keychain, libsecret,
+  Credential Manager). Only bare tokens are stored — one entry per secret — because
+  Windows' Credential Manager caps a blob at 2560 bytes, so all metadata (expiry,
+  cloud id, site, ...) lives in the config file instead, never in the keyring blob.
+- **`file`.** A passphrase-protected fallback: Argon2id key derivation into AES-256-GCM,
+  file permissions `0600` (owner-only ACL on Windows). The passphrase comes from
+  `ATL_STORE_PASSPHRASE` or `--passphrase-file` — **never** from an argument or from the
+  same stdin channel as `--token-stdin`, which is what makes this usable headless:
+
+  ```bash
+  ATL_STORE_PASSPHRASE="$PASS" printf '%s' "$TOKEN" | atl login --token-stdin --store file
+  ```
+- **`insecure`.** Plaintext on disk, opt-in only (`--store insecure` /
+  `--insecure-storage`), for environments with no keyring and no wish to manage a
+  passphrase.
+
+A fourth mechanism, **`credential_exec`**, is a *source*, not a store or a credential
+kind: it replaces where the token comes from (a configured external command's stdout)
+without changing the auth scheme, which is still driven by `credential_kind`
+(`api-token` → Basic with the context's email; an OAuth kind → Bearer). It exists as the
+integration point for a Vault- or TPM-backed broker, and its token is cached only in
+process memory — it never touches the keyring or the config file, so there is nothing
+for it to rotate or lock.
+
+**Known limitation: `credential_exec` is not usable on Windows today.** `atl` checks
+that the config file and its directory aren't group/world-writable before running the
+configured command, because an exec path is a code-execution path — but on Windows,
+`os.Stat` reports mode `0666` for any file that isn't read-only, so a Unix-style
+permission-bit check there would be meaningless, not a security control. Until the
+proper ACL-based check is implemented, `atl` refuses `credential_exec` on Windows
+outright and says why, rather than pretending to enforce a check that can't hold.
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `ATL_CONTEXT` | Selects the context, like `--context` |
+| `ATL_SITE` | Optional cross-check against the resolved context's site; a mismatch is exit 1 |
+| `ATL_STORE` | Selects the credential store, like `--store` |
+| `ATL_STORE_PASSPHRASE` | Passphrase for `--store file` (never pass it as an argument) |
+| `ATL_TOKEN`, `ATL_{PRODUCT}_TOKEN` | API token for non-interactive use in CI runners that have nothing better. **`--token-stdin` beats ENV**: a token in `ATL_TOKEN` is inherited by every child process and, on Linux, readable via `/proc/<pid>/environ` by the same user — the same threat class `atl` already refuses for argv. This stays documented for CI runners that have no other option, with that cost stated up front. |
+
+Secrets are never accepted as command arguments, on any path — `ps` and shell history
+must never be able to show one.
+
+## Exit codes
+
+Aligned with `gh`:
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | General error: usage error, normalized HTTP 4xx/5xx, lock timeout, loop guard, unreadable/too-new config, default page-limit reached |
+| 2 | User cancellation (Ctrl-C, an aborted browser flow, a declined prompt) |
+| 4 | Authentication: missing, invalid or expired |
+
+Exit 4 is reserved strictly for authentication — a concurrency lock timeout is exit 1 on
+purpose, so a script's `if [ $? -eq 4 ]; then atl login; fi` never launches a browser
+flow over a transient lock collision.
 
 ## Development
 
 ```bash
 go build ./...
 go vet ./...
-go test ./...
+go test ./... -count=1
 ```
+
+CI (`.github/workflows/ci.yml`) additionally runs `staticcheck`, `gosec` and
+`govulncheck` with pinned versions — see that file for exact command lines and rationale
+(`gosec -exclude=G104` on cleanup-path `Close()` calls; Go pinned to 1.26.5 to stay ahead
+of the go1.26.0/1.26.1-only stdlib CVEs GO-2026-4599/4600/4601). All of the above were
+run locally against this branch before being wired into CI, not merely written.
+
+Some tests need real Atlassian/Bitbucket credentials and are skipped unless the
+corresponding `ATL_IT_*` environment variables are set — see `internal/**/*_integration_test.go`.
+
+### Release process
+
+Tags are built by [GoReleaser](.goreleaser.yaml): `-trimpath` for reproducible binaries,
+an SBOM per archive via Syft, and a Cosign keyless (Sigstore/Fulcio OIDC) signature over
+the release's checksum file — no long-lived signing key stored in CI. Verified locally
+with `goreleaser check` and `goreleaser release --snapshot --clean --skip=sign`, which
+builds and archives all four targets and confirms `-trimpath` took effect (`go version -m`
+on each binary shows `-trimpath=true`); the signing step itself needs CI's OIDC identity
+and so wasn't exercised outside CI.
+
+## Open verification points
+
+Several behavioural claims in the spec are recorded as **open** because they need real
+Atlassian/Bitbucket credentials to settle, not because they were skipped. They do not
+block anything already built — each was designed so that either answer deletes code
+rather than forcing a redesign — but a user or contributor relying on the affected
+behaviour should know it is not yet proven. Full detail and status are tracked in
+[`.superpowers/sdd/2026-08-09-atl-cli/progress.md`](.superpowers/sdd/2026-08-09-atl-cli/progress.md);
+summary:
+
+- **V-0** — Do **scoped** API tokens work against the site URL directly, or only against
+  `api.atlassian.com/ex/…`? Both integration tests exist and run the real request when
+  `ATL_IT_*` is set, but the answer itself is still open.
+- **V-1** — Do the OAuth refresh and access tokens fit under the keyring's 2560-byte
+  limit? This decides whether the access-token cache can live in the keyring at all, or
+  falls back to process-memory-only caching per the spec's documented fallback.
+- **V-5** — Does the `/wiki` prefix stay required under `/ex/confluence/{cloudId}`? An
+  integration test and a marker in `internal/cmd/confluence.go` are in place to settle
+  this against a real cloud id; the prior "evidence" was a gateway 404 that only echoed
+  the request path and proved nothing.
+- **V-8** — How does `{site}/_edge/tenant_info` behave beyond the one host it has been
+  verified against (`ecosystem.atlassian.net` → 200)? Custom domains, forced-SSO sites
+  and IP-allowlisted sites are all unverified; neighbouring hosts have been seen
+  returning 404 or a 302 to `id.atlassian.com`.
+- **V-10** — Can a Jira offset-paginated endpoint return a short page mid-run because
+  permission filtering removes items after the page was already counted, ending
+  pagination early? A short-page warning now surfaces the symptom in the field, but the
+  underlying question is still open.
+- **V-11** — The default Atlassian 3LO OAuth scopes are taken from documentation, not
+  verified against a real app. A too-narrow set would only fail at the first write it
+  can't cover; a too-wide set asks for more than necessary.
+- **Bitbucket OAuth access-token lifetime** — Atlassian's own docs disagree with each
+  other: the support docs say two hours, the developer docs say one. This has no code
+  impact today because the actual expiry always comes from the token response's
+  `expires_in` field, never from a hardcoded constant, but it means the "2 hours" this
+  README and the spec state is Atlassian's claim, not something `atl` has independently
+  confirmed.
+
+None of these block regular use — every code path is built and tested against
+`httptest` fixtures for both plausible answers to each question. They matter if you are
+about to depend on the specific behaviour in question against a real, unusual, or
+enterprise-configured site.
+
+## License
+
+[MIT](LICENSE) © 2026 Viktor Ufelmann
