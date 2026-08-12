@@ -52,6 +52,17 @@ func useFakeStore(t *testing.T) store.Store {
 	return fake
 }
 
+// bindSite records the site binding an `atl login` writes next to a
+// credential (final review C-1), so a test that seeds the store by hand
+// produces the same state a real login leaves behind. Without it the
+// credential is refused, which is the whole point of the binding.
+func bindSite(t *testing.T, st store.Store, key, site string) {
+	t.Helper()
+	if err := st.Set(key, siteBindingValue(site)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func stubCloudID(t *testing.T, id string) {
 	t.Helper()
 	prev := fetchCloudID
@@ -72,6 +83,21 @@ func stubProbe(t *testing.T, kind product.CredentialKind, err error) *int {
 	}
 	t.Cleanup(func() { probeCredentialKind = prev })
 	return &calls
+}
+
+// stubProbeRecordingSite is stubProbe that also records which site each
+// call was aimed at, so a test can assert that a credential was re-verified
+// against the *new* host rather than merely reclassified.
+func stubProbeRecordingSite(t *testing.T, kind product.CredentialKind) *[]string {
+	t.Helper()
+	var sites []string
+	prev := probeCredentialKind
+	probeCredentialKind = func(_ context.Context, _ *http.Client, _ product.Product, site, _ string, _ auth.Authenticator) (product.CredentialKind, error) {
+		sites = append(sites, site)
+		return kind, nil
+	}
+	t.Cleanup(func() { probeCredentialKind = prev })
+	return &sites
 }
 
 func loadWrittenConfig(t *testing.T) *config.File {

@@ -137,7 +137,7 @@ that actually need to talk to an API over a credential exit 4.
 atl auth   login | logout | status | refresh | whoami        # no `atl auth token`
 atl api    jira | confluence | bitbucket <path>               # the escape hatch
 atl config get | set | unset | list
-atl context list | use | show | create | delete | rename | refresh-cloudid
+atl context list | use | show | create | delete | rename | refresh-cloudid | set-site
 atl completion  bash | zsh | fish | powershell
 atl version
 
@@ -161,6 +161,14 @@ a stated reason rather than as an oversight:
   that hands it over. The credential model below (keyring by default, redaction in the
   transport layer, no `--verbose` flag that shows `Authorization`) only holds together if
   nothing ever prints the secret on request.
+- **The site is not an ordinary config value.** `atl config set` will not write
+  `contexts.<name>.site`, `products.<p>.credential_kind` or `products.<p>.token_base`:
+  those three decide which host a stored credential is sent to and how it is presented,
+  and two of them together were enough to make the next request hand the token to any
+  host the caller named. They are written by `atl login` and `atl context set-site`,
+  which verify the credential against the new value instead of trusting it, and every
+  stored credential records the site it was issued for, so a hand-edited config gets a
+  refusal rather than an exfiltration.
 - **`atl context use`, not `atl auth switch`.** `gh auth switch` changes which *account*
   is active; the equivalent concept in `atl` is the context, so the context subcommand
   owns that verb. A second alias for the same operation was cut rather than kept "for

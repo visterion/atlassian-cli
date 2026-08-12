@@ -569,6 +569,7 @@ func TestAuthenticatorFor_BitbucketOAuth_IsReachable(t *testing.T) {
 	if err := st.Set(store.OAuthKey("acme", keyFP, store.KindClientSecret), "s3cr3t"); err != nil {
 		t.Fatal(err)
 	}
+	bindSite(t, st, store.OAuthKey("acme", keyFP, store.KindSiteBinding), ctx.Site)
 
 	a, err := authenticatorFor(flagCmd(t, ""), "acme", ctx, product.Bitbucket)
 	if err != nil {
@@ -657,6 +658,7 @@ func TestBitbucketOAuthTokenEndpointDoesNotAcceptTheContextsAtlassianSite(t *tes
 	if err := st.Set(store.OAuthKey("acme", fp, store.KindClientSecret), "s3cr3t"); err != nil {
 		t.Fatal(err)
 	}
+	bindSite(t, st, store.OAuthKey("acme", fp, store.KindSiteBinding), ctx.Site)
 
 	a, err := authenticatorFor(flagCmd(t, ""), "acme", ctx, product.Bitbucket)
 	if err != nil {

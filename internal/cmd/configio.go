@@ -150,6 +150,14 @@ func keyContextName(key string) (string, bool) {
 	return "", false
 }
 
+// allStoreKinds is every entry kind atl writes under a context: the three
+// credential kinds plus the site binding (store.KindSiteBinding, final
+// review C-1). The binding is swept with them on purpose — logout, context
+// delete and rename each have to take it along, or a re-login would find a
+// stale binding, and a rename would leave a credential behind whose binding
+// stayed under the old name.
+var allStoreKinds = []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret, store.KindSiteBinding}
+
 // contextKeys lists every stored key belonging to name. It unions what the
 // store can enumerate with the keys the config says should exist: the
 // enumeration is what finds entries for a product no longer in the config,
@@ -170,7 +178,7 @@ func contextKeys(st store.Store, name string, cc *config.Context) []string {
 		}
 	}
 	for _, p := range productsOf(cc) {
-		for _, kind := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
+		for _, kind := range allStoreKinds {
 			add(store.Key(name, string(p), kind))
 		}
 	}
@@ -179,7 +187,7 @@ func contextKeys(st store.Store, name string, cc *config.Context) []string {
 	// own set. Without this, a store whose List is incomplete would leave
 	// a live refresh token behind on logout.
 	for _, fp := range oauthFingerprints(cc) {
-		for _, kind := range []store.Kind{store.KindRefresh, store.KindAccess, store.KindClientSecret} {
+		for _, kind := range allStoreKinds {
 			add(store.OAuthKey(name, fp, kind))
 		}
 	}

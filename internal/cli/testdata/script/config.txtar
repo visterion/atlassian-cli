@@ -21,13 +21,19 @@ exec atl config unset contexts.acme.email
 exec atl config get contexts.acme.email
 ! stdout '\S'
 
-# Values that must mean something are validated rather than stored blindly:
-# a token_base atl does not understand would make every later request go to
-# a base nobody chose.
-! exec atl config set contexts.acme.products.jira.token_base elsewhere
-stderr 'is not "site" or "gateway"'
-! exec atl config set contexts.acme.products.jira.credential_kind magic
-stderr 'is not one of'
+# The three keys that decide where a credential goes and how it is presented
+# are not editable here at all (final review C-1): two `atl config set` calls
+# used to be enough to make the next request hand the stored token to a host
+# of the caller's choosing. Each refusal names the command that does the job
+# and re-verifies the credential afterwards.
+! exec atl config set contexts.acme.products.jira.token_base site
+stderr 'atl login --renew --context acme --product jira'
+! exec atl config set contexts.acme.products.jira.credential_kind api-token
+stderr 'atl login'
+! exec atl config set contexts.acme.site localhost:8443
+stderr 'atl context set-site acme'
+exec atl config get contexts.acme.site
+stdout 'acme.atlassian.net'
 
 # current-context can only name a context that exists.
 ! exec atl config set current-context nope
@@ -40,7 +46,7 @@ status key-code.txt atl config set nonsense value
 cmp key-code.txt want-usage-code.txt
 
 # A context that does not exist is reported, not silently created.
-! exec atl config set contexts.typo.site x.atlassian.net
+! exec atl config set contexts.typo.email me@example.com
 stderr 'unknown context "typo"'
 
 exec atl config list

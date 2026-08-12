@@ -161,6 +161,14 @@ func newAtlassianOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 	if err != nil {
 		return nil, exitcode.NewError(err)
 	}
+	// The 3LO access token is a bearer token: whoever receives it can use
+	// it. A rewritten `site` cannot move the *gateway* base a 3LO token
+	// resolves to, but it does decide which hosts the transport allowlist
+	// accepts (transport.Allowlist below), which is enough to matter — so
+	// this grant is bound to its site exactly like an API token (C-1).
+	if err := verifySiteBinding(st, name, cc, p, true); err != nil {
+		return nil, err
+	}
 	path, err := config.Path()
 	if err != nil {
 		return nil, exitcode.NewError(fmt.Errorf("locating the config file: %w", err))
@@ -210,6 +218,13 @@ func newBitbucketOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 	st, err := openStoreFor(cmd, cc)
 	if err != nil {
 		return nil, exitcode.NewError(err)
+	}
+	// Bound like every other stored credential (C-1). A Bitbucket grant
+	// never resolves against the site, so the binding of a Bitbucket-only
+	// context is usually "no site" — which is exactly the value a rewritten
+	// `site` field stops matching.
+	if err := verifySiteBinding(st, name, cc, p, true); err != nil {
+		return nil, err
 	}
 	path, err := config.Path()
 	if err != nil {

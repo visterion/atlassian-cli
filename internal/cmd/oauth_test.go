@@ -148,6 +148,7 @@ func TestResolveTargetOAuthRotatesAndRecordsWhatItLearned(t *testing.T) {
 	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t"); err != nil {
 		t.Fatal(err)
 	}
+	bindSite(t, st, store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindSiteBinding), "acme.atlassian.net")
 
 	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
 	if err != nil {
@@ -239,6 +240,10 @@ func TestResolveTargetBitbucketOAuthRotatesAndUsesTheGrantScopedKey(t *testing.T
 	if err := st.Set(store.OAuthKey("acme", fp, store.KindClientSecret), "s3cr3t"); err != nil {
 		t.Fatal(err)
 	}
+	// The context this fixture writes has no site at all (a Bitbucket-only
+	// context), which is what an `atl login --oauth --product bitbucket`
+	// would have bound the grant to.
+	bindSite(t, st, store.OAuthKey("acme", fp, store.KindSiteBinding), "")
 
 	target, err := resolveTarget(flagCmd(t, ""), product.Bitbucket)
 	if err != nil {
@@ -430,6 +435,7 @@ func TestResolveTargetEmitsTheGrantHintOnStderr(t *testing.T) {
 	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t"); err != nil {
 		t.Fatal(err)
 	}
+	bindSite(t, st, store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindSiteBinding), "acme.atlassian.net")
 
 	c := flagCmd(t, "")
 	var errBuf strings.Builder
@@ -581,6 +587,7 @@ func TestAuthRefreshForcesTheNextRotation(t *testing.T) {
 	if err := st.Set(store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindClientSecret), "s3cr3t"); err != nil {
 		t.Fatal(err)
 	}
+	bindSite(t, st, store.OAuthKey("acme", store.Fingerprint("client-1"), store.KindSiteBinding), "acme.atlassian.net")
 
 	apply := func() string {
 		target, err := resolveTarget(flagCmd(t, ""), product.Jira)

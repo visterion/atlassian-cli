@@ -164,6 +164,11 @@ func runOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 		// rotation (spec §4.4).
 		return exitcode.NewError(fmt.Errorf("storing the OAuth client secret: %w", err))
 	}
+	// The site this grant was authorised for, recorded next to it (C-1).
+	if err := recordSiteBinding(&undo, st, store.OAuthKey(name, fingerprint, store.KindSiteBinding), site); err != nil {
+		undo.rollback(st)
+		return exitcode.NewError(fmt.Errorf("recording the site the OAuth grant belongs to: %w", err))
+	}
 	// V-1 (spec §9): if a real access token exceeds the keyring's
 	// 2560-byte blob limit this Set fails, and the documented fallback
 	// applies — no cached access token, one rotation per invocation. That
@@ -617,6 +622,14 @@ func runBitbucketOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 	if err := undo.set(st, store.OAuthKey(name, fingerprint, store.KindClientSecret), secret); err != nil {
 		undo.rollback(st)
 		return exitcode.NewError(fmt.Errorf("storing the OAuth client secret: %w", err))
+	}
+	// The site this grant belongs to, recorded next to it (C-1). A
+	// Bitbucket login never sets a site of its own — the grant is scoped to
+	// a workspace, not to an Atlassian site — so what is bound is whatever
+	// the context already had, most often nothing at all.
+	if err := recordSiteBinding(&undo, st, store.OAuthKey(name, fingerprint, store.KindSiteBinding), contextSite(existing)); err != nil {
+		undo.rollback(st)
+		return exitcode.NewError(fmt.Errorf("recording the site the Bitbucket grant belongs to: %w", err))
 	}
 	// V-1 (spec §9): same degrade-to-memory-only fallback as the Atlassian
 	// path — a failure here is reported and the login still succeeds.

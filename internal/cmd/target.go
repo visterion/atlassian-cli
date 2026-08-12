@@ -237,6 +237,19 @@ func baseKind(ctx context.Context, client *http.Client, name string, cc *config.
 // own scheme-derivation rule ("exec" answers neither Basic nor Bearer) and
 // was corrected after review.
 func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p product.Product) (auth.Authenticator, error) {
+	// The site binding (final review C-1). The three store-backed paths
+	// enforce it where they read the credential — tokenFromStore below,
+	// newAtlassianOAuth and newBitbucketOAuth — and require a recorded
+	// binding to exist. The two sources that never touch the store have
+	// nowhere to record one, so they are checked here against whatever an
+	// earlier login left behind, and only when there is something to check
+	// against (checkRecordedSiteBinding).
+	if ctx.CredentialExec != nil || envToken(p) != "" {
+		if err := checkRecordedSiteBinding(cmd, name, ctx, p); err != nil {
+			return nil, err
+		}
+	}
+
 	switch kind := productConfig(ctx, p).CredentialKind; kind {
 	case "", kindAPIToken:
 		// Checked here, before the credential_exec branch, not only below:
@@ -280,14 +293,19 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 			return newExecAuthenticator(cmd, ctx.CredentialExec, auth.ExecBearer, kindBitbucketOAuth, "")
 		}
 		return newBitbucketOAuth(cmd, name, ctx, p)
+	case "exec":
+		// "exec" is not a kind, and this is now the only place that can
+		// say so: `atl config set` no longer writes credential_kind at all
+		// (config.go's refuseSecurityKey), so the value can only arrive by
+		// hand — which spec §4.2 treats as normal — and the guidance has to
+		// live where a hand-written config is read rather than where it
+		// used to be typed.
+		return nil, exitcode.NewError(fmt.Errorf("context %q: credential_kind %q for %s is not valid: exec is a token source, not a kind — set credential_kind to %s or %s as usual, and configure credential_exec on the context to source its token from a command instead of the store", name, kind, p, kindAPIToken, kindAtlassianOAuth))
 	default:
 		return nil, exitcode.NewError(fmt.Errorf("context %q: unknown credential_kind %q for %s: expected %q, %q or %q", name, kind, p, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth))
 	}
 
-	token := os.Getenv("ATL_" + strings.ToUpper(string(p)) + "_TOKEN")
-	if token == "" {
-		token = os.Getenv("ATL_TOKEN")
-	}
+	token := envToken(p)
 	if token == "" {
 		var err error
 		token, err = tokenFromStore(cmd, name, ctx, p)
@@ -344,5 +362,21 @@ func tokenFromStore(cmd *cobra.Command, name string, cc *config.Context, p produ
 	if err != nil {
 		return "", exitcode.NewAuth(fmt.Errorf("no %s credential stored for context %q: run atl login", p, name))
 	}
+	// Checked after the credential is found and before it is handed out:
+	// the binding is what stops a rewritten `site` from turning this token
+	// into a request to a host of someone else's choosing (C-1).
+	if err := verifySiteBinding(st, name, cc, p, true); err != nil {
+		return "", err
+	}
 	return token, nil
+}
+
+// envToken reads the credential a CI runner passes in the environment
+// (spec §4.2, §4.7). ATL_{PRODUCT}_TOKEN is the specific answer and beats
+// the catch-all ATL_TOKEN.
+func envToken(p product.Product) string {
+	if t := os.Getenv("ATL_" + strings.ToUpper(string(p)) + "_TOKEN"); t != "" {
+		return t
+	}
+	return os.Getenv("ATL_TOKEN")
 }

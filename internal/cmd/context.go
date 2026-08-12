@@ -10,6 +10,7 @@ import (
 	"github.com/visterion/atlassian-cli/internal/auth/store"
 	"github.com/visterion/atlassian-cli/internal/config"
 	"github.com/visterion/atlassian-cli/internal/exitcode"
+	"github.com/visterion/atlassian-cli/internal/product"
 	"github.com/visterion/atlassian-cli/internal/render"
 	"github.com/visterion/atlassian-cli/internal/transport"
 )
@@ -33,6 +34,7 @@ func NewContextCommand() *cobra.Command {
 		newContextDeleteCommand(),
 		newContextRenameCommand(),
 		newContextRefreshCloudIDCommand(),
+		newContextSetSiteCommand(),
 	)
 	return c
 }
@@ -438,6 +440,207 @@ func rollbackCopies(st store.Store, keys []string) {
 	for _, k := range keys {
 		_ = st.Delete(k)
 	}
+}
+
+// newContextSetSiteCommand builds `atl context set-site`, the one writer of
+// a context's site host (final review C-1).
+//
+// `atl config set contexts.<n>.site` used to be that writer, and it made
+// two supported edits enough to hand the stored credential to any host the
+// caller named. The site is not a preference: it is what the credential was
+// issued for, recorded next to the credential itself (store.KindSiteBinding),
+// and moving it means re-establishing that. So this command
+//
+//  1. says, out loud, that the credential is about to be sent to the new
+//     host, and refuses to continue without a confirmed answer — a prompt at
+//     a terminal, --yes anywhere else;
+//  2. resolves the new host's cloud id from its own /_edge/tenant_info
+//     (spec §4.2), which no credential is needed for;
+//  3. re-runs the §4.3 probe for every product whose credential is an API
+//     token, against the new host, and records the answer as token_base;
+//  4. only then writes the site and re-binds the credentials to it.
+//
+// A context with nothing to send — no stored credential and no
+// credential_exec — skips 1 and 3: there is no credential to endanger and
+// none to probe with, which is what keeps `atl context create` followed by
+// `set-site` usable on a fresh machine.
+//
+// The honest limit, in §4.7's sense: an agent that can run commands can run
+// this one too, --yes included. What it can no longer do is redirect the
+// credential with an edit that looks like configuration and asks nothing.
+func newContextSetSiteCommand() *cobra.Command {
+	var yes bool
+	c := &cobra.Command{
+		Use:   "set-site [NAME] HOST",
+		Short: "Point a context at a different site host, re-verifying its credentials",
+		Long: "Point a context at a different site host.\n\n" +
+			"The site is what a credential was issued for, so changing it re-runs\n" +
+			"the credential probe against the new host and re-binds the stored\n" +
+			"credentials to it. That means sending them there, which is why this\n" +
+			"asks first (or needs --yes). This is the supported way to move a\n" +
+			"context onto an Atlassian custom domain.",
+		Args: cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			arg, host := "", args[0]
+			if len(args) == 2 {
+				arg, host = args[0], args[1]
+			}
+			return runContextSetSite(cmd, arg, host, yes)
+		},
+	}
+	c.Flags().BoolVar(&yes, "yes", false, "skip the confirmation prompt (required when there is no terminal)")
+	return c
+}
+
+func runContextSetSite(cmd *cobra.Command, arg, host string, yes bool) error {
+	if strings.TrimSpace(host) == "" {
+		return exitcode.NewError(errors.New("name the site host to point the context at, e.g. acme.atlassian.net"))
+	}
+	if strings.Contains(host, "/") {
+		// A URL rather than a host would silently produce a base of
+		// https://https://… and an allowlist entry matching nothing.
+		return exitcode.NewError(fmt.Errorf("%q is a URL, not a site host: pass just the host, e.g. acme.atlassian.net", host))
+	}
+	cfg, _, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	name, err := resolveContextName(arg, contextName(cmd, cfg), cfg)
+	if err != nil {
+		return err
+	}
+	cc := cfg.Contexts[name]
+	if cc == nil {
+		return exitcode.NewError(fmt.Errorf("unknown context %q: run atl context list", name))
+	}
+	if siteBindingValue(cc.Site) == siteBindingValue(host) {
+		return exitcode.NewError(fmt.Errorf("context %q already uses site %s", name, host))
+	}
+
+	st, err := openStoreForContext(cmd, cc)
+	if err != nil {
+		return err
+	}
+	// Which products actually have a credential that would travel to the
+	// new host. Everything below — the confirmation, the probe, the
+	// re-binding — is about exactly this list.
+	var bound []product.Product
+	for _, p := range productsOf(cc) {
+		if hasCredentialSource(st, name, cc, p) {
+			bound = append(bound, p)
+		}
+	}
+
+	if len(bound) > 0 {
+		if err := confirmSetSite(cmd, name, host, bound, yes); err != nil {
+			return err
+		}
+	}
+
+	client := transport.New(transport.Options{Allowlist: transport.Allowlist{SiteHost: host}})
+	cloudID, err := fetchCloudID(cmd.Context(), client, "https://"+host)
+	if err != nil {
+		return exitcode.NewError(err)
+	}
+
+	// The probe runs against the new host with the credential the context
+	// holds *now*, which is why the config is still untouched at this
+	// point: authenticatorFor checks the credential's binding against the
+	// current site, and it has to pass.
+	bases := map[product.Product]string{}
+	for _, p := range bound {
+		if productConfig(cc, p).CredentialKind != kindAPIToken && productConfig(cc, p).CredentialKind != "" {
+			// An OAuth grant resolves against the gateway whatever the site
+			// is (spec §2.2), so there is no token_base to probe. It is
+			// still re-bound below: the site decides which hosts the
+			// transport allowlist accepts.
+			continue
+		}
+		a, err := authenticatorFor(cmd, name, cc, p)
+		if err != nil {
+			return err
+		}
+		base, err := probeTokenBase(cmd, client, p, host, cloudID, a)
+		if err != nil {
+			return err
+		}
+		bases[p] = base
+	}
+
+	err = withConfigCommit(func(cfg *config.File, _ string) (configCommit, error) {
+		cc := cfg.Contexts[name]
+		if cc == nil {
+			return configCommit{}, exitcode.NewError(fmt.Errorf("context %q disappeared while it was being updated", name))
+		}
+		cc.Site = host
+		cc.CloudID = cloudID
+		for p, base := range bases {
+			pc := cc.Products[string(p)]
+			if pc == nil {
+				continue
+			}
+			pc.TokenBase = base
+		}
+		// The bindings are rewritten only once the config naming the new
+		// site is on disk, still under the §4.6 lock. The other order would
+		// leave bindings pointing at a site the config does not have, and
+		// every credential of the context refused, if the save failed.
+		return configCommit{Commit: func() error {
+			for _, p := range bound {
+				if err := st.Set(siteBindingKey(name, cc, p), siteBindingValue(host)); err != nil {
+					return exitcode.NewError(fmt.Errorf("context %q now uses site %s, but the %s credential could not be re-bound to it (%w); it will be refused until you run `atl context set-site %s %s` again or `%s`", name, host, p, err, name, host, renewCommand(name, p)))
+				}
+			}
+			return nil
+		}}, nil
+	})
+	if err != nil {
+		return err
+	}
+
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "Context %q now uses site %s (cloud id %s).\n", name, host, cloudID)
+	if len(bound) > 0 {
+		fmt.Fprintf(out, "Re-verified and re-bound the stored credentials for %s.\n", joinProducts(bound))
+	} else {
+		fmt.Fprintln(out, "No credential is stored for this context, so nothing was verified or re-bound.")
+	}
+	return nil
+}
+
+// hasCredentialSource reports whether using product p of this context would
+// actually put a credential on the wire: one in the store, or a
+// credential_exec that would produce one on demand (spec §4.3).
+func hasCredentialSource(st store.Store, name string, cc *config.Context, p product.Product) bool {
+	if cc.CredentialExec != nil {
+		return true
+	}
+	_, err := st.Get(credentialKeyFor(name, cc, p, store.KindRefresh))
+	return err == nil
+}
+
+// confirmSetSite makes the consequence explicit before anything is sent.
+// Without a terminal the only way through is --yes, so a script or an agent
+// has to state the intent in the command line rather than inherit it from a
+// config edit nobody looked at.
+func confirmSetSite(cmd *cobra.Command, name, host string, bound []product.Product, yes bool) error {
+	warning := fmt.Sprintf("This sends the %s credential of context %q to %s to verify it there.", joinProducts(bound), name, host)
+	if yes {
+		fmt.Fprintln(cmd.ErrOrStderr(), "atl: "+warning)
+		return nil
+	}
+	if !stdinIsTerminal() {
+		return exitcode.NewError(fmt.Errorf("%s Re-run with --yes if that is what you want", warning))
+	}
+	fmt.Fprintln(cmd.ErrOrStderr(), "atl: "+warning)
+	answer, err := promptFor(cmd, "Continue? [y/N]: ")
+	if err != nil {
+		return err
+	}
+	if answer != "y" && answer != "Y" && !strings.EqualFold(answer, "yes") {
+		return exitcode.NewCancel(errors.New("cancelled; the context still uses its previous site"))
+	}
+	return nil
 }
 
 // newContextRefreshCloudIDCommand builds `atl context refresh-cloudid`,

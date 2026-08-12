@@ -533,6 +533,12 @@ func TestContextKeysUnionCoversAProductNoLongerInTheConfig(t *testing.T) {
 			want[store.Key("acme", p, k)] = true
 		}
 	}
+	// The site binding is swept with the credentials it vouches for, but
+	// only for the products the config still names: the bitbucket entries
+	// come from the store listing, and this fixture never wrote one.
+	for _, p := range []string{"jira", "confluence"} {
+		want[store.Key("acme", p, store.KindSiteBinding)] = true
+	}
 	if len(keys) != len(want) {
 		t.Fatalf("keys = %v, want %d entries", keys, len(want))
 	}

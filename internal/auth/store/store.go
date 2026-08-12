@@ -22,6 +22,17 @@ const (
 	KindRefresh      Kind = "refresh"       // refresh token or API token
 	KindAccess       Kind = "access"        // short-lived access token
 	KindClientSecret Kind = "client-secret" // OAuth client secret
+	// KindSiteBinding is the one entry that is not a secret: it records the
+	// site host the credential next to it was issued for, so a later
+	// invocation can refuse to send that credential anywhere else (spec
+	// §4.5, final review C-1). It lives in the store rather than in
+	// config.yml on purpose — config.yml is meant to be hand-editable
+	// (§4.2), so a binding kept there would be as easy to rewrite as the
+	// `site` field it is supposed to vouch for. Rewriting it needs write
+	// access to the credential store, which is the same access that would
+	// let an attacker read the credential outright: §4.7's honest limit,
+	// not a new one.
+	KindSiteBinding Kind = "site-binding"
 )
 
 var (

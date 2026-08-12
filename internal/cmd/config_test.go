@@ -114,78 +114,92 @@ func TestConfigSetValidatesValuesThatMeanSomething(t *testing.T) {
 	}
 }
 
-// TestConfigSetCredentialKindExecIsRejectedWithGuidance guards the spec
-// correction: an earlier draft listed "exec" as a fourth credential_kind
-// value, which contradicted the very next rule (the scheme is derived from
-// credential_kind, and "exec" answers neither Basic nor Bearer).
-// credential_exec is a token source layered on top of api-token or
-// atlassian-oauth, not a kind of its own, and `atl config set` must say so
-// rather than silently accepting the old shape.
-func TestConfigSetCredentialKindExecIsRejectedWithGuidance(t *testing.T) {
+// TestConfigSetRefusesTheSecurityKeys is the final review's C-1 half that
+// closes the supported door. `atl config set` used to accept site,
+// token_base and credential_kind, and three of those calls were a complete
+// credential-exfiltration recipe: token_base=site plus a site the caller
+// controls made the next request hand the stored token to that host, and
+// credential_kind downgraded a 3LO context so that it would.
+//
+// Each refusal is checked for naming a way forward, and the config is
+// checked for being unchanged — a refusal that still wrote the value would
+// be worse than none.
+func TestConfigSetRefusesTheSecurityKeys(t *testing.T) {
 	writeConfig(t, twoContexts)
 	t.Setenv("ATL_CONTEXT", "")
 
-	root := testRoot(t, NewConfigCommand())
-	_, stderr, err := runCommand(t, root, "", "config", "set", "contexts.acme.products.jira.credential_kind", "exec")
-	if exitcode.From(err) != exitcode.Error {
-		t.Fatalf("exit %d, want 1", exitcode.From(err))
+	refused := [][]string{
+		{"contexts.acme.site", "localhost:8443"},
+		{"contexts.acme.products.jira.token_base", tokenBaseGateway},
+		{"contexts.acme.products.jira.credential_kind", kindAtlassianOAuth},
 	}
-	msg := err.Error() + stderr
-	if !strings.Contains(msg, "credential_exec") {
-		t.Fatalf("message must point at credential_exec as the correct shape, got %q", msg)
-	}
-	if !strings.Contains(msg, "api-token") || !strings.Contains(msg, "atlassian-oauth") {
-		t.Fatalf("message must name the valid credential_kind values, got %q", msg)
+	for _, kv := range refused {
+		for _, verb := range []string{"set", "unset"} {
+			args := []string{"config", verb, kv[0]}
+			if verb == "set" {
+				args = append(args, kv[1])
+			}
+			_, stderr, err := runCommand(t, testRoot(t, NewConfigCommand()), "", args...)
+			if exitcode.From(err) != exitcode.Error {
+				t.Fatalf("%v: exit %d, want 1", args, exitcode.From(err))
+			}
+			msg := err.Error() + stderr
+			if len(backtickedCommands(msg)) == 0 {
+				t.Fatalf("%v: the refusal must name the command that does this instead, got %q", args, msg)
+			}
+		}
 	}
 
 	cfg := loadWrittenConfig(t)
-	if got := cfg.Contexts["acme"].Products["jira"].CredentialKind; got != "api-token" {
-		t.Fatalf("credential_kind was changed to %q despite the rejection", got)
+	if got := cfg.Contexts["acme"].Site; got != "acme.atlassian.net" {
+		t.Fatalf("site = %q: a refused write must not happen", got)
+	}
+	if got := cfg.Contexts["acme"].Products["jira"].TokenBase; got != tokenBaseSite {
+		t.Fatalf("token_base = %q: a refused write must not happen", got)
+	}
+	if got := cfg.Contexts["acme"].Products["jira"].CredentialKind; got != kindAPIToken {
+		t.Fatalf("credential_kind = %q: a refused write must not happen", got)
 	}
 }
 
-// TestConfigSetRefusesACredentialKindTheProductCannotHave is fix round 5's
-// NEW-3 regression test. The kind list was validated but never paired with
-// the product, so `credential_kind: bitbucket-oauth` on jira was accepted.
-// Since round 4 the renew routing reads credential_kind, which turned that
-// nonsensical config into a live cross-provider secret disclosure:
-// `atl login --renew --product jira --client-secret-stdin` took the
-// Bitbucket route, which ignores --product entirely, and posted the
-// Atlassian client secret to bitbucket.org as HTTP Basic auth. The
-// pairing, not the exit code, is the point — so the test also proves the
-// legal pairings still go through.
-func TestConfigSetRefusesACredentialKindTheProductCannotHave(t *testing.T) {
+// TestConfigSetSiteRefusalAdvisesACommandThatWorks runs the advice instead
+// of matching its wording: "advice that cannot work" is this project's
+// second defect class, and a refusal pointing at a command atl does not
+// have would be a new instance of it.
+func TestConfigSetSiteRefusalAdvisesACommandThatWorks(t *testing.T) {
 	writeConfig(t, twoContexts)
 	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	useFakeStore(t)
+	stubCloudID(t, "cid-custom")
 
-	illegal := [][]string{
-		{"contexts.acme.products.jira.credential_kind", kindBitbucketOAuth},
-		{"contexts.acme.products.confluence.credential_kind", kindBitbucketOAuth},
-		{"contexts.acme.products.bitbucket.credential_kind", kindAtlassianOAuth},
+	_, stderr, err := runCommand(t, testRoot(t, NewConfigCommand()), "", "config", "set", "contexts.acme.site", "go.jira.acme.com")
+	if err == nil {
+		t.Fatal("setting the site through config set must be refused")
 	}
-	for _, kv := range illegal {
-		_, stderr, err := runCommand(t, testRoot(t, NewConfigCommand()), "", "config", "set", kv[0], kv[1])
-		if exitcode.From(err) != exitcode.Error {
-			t.Fatalf("%v: exit %d, want 1", kv, exitcode.From(err))
-		}
-		if msg := err.Error() + stderr; !strings.Contains(msg, kv[1]) {
-			t.Fatalf("%v: the refusal must name the kind it rejected, got %q", kv, msg)
+	var advised string
+	for _, c := range backtickedCommands(err.Error() + stderr) {
+		if strings.HasPrefix(c, "atl context set-site") {
+			advised = c
 		}
 	}
-	if got := loadWrittenConfig(t).Contexts["acme"].Products["jira"].CredentialKind; got != kindAPIToken {
-		t.Fatalf("credential_kind = %q despite the rejection", got)
+	if advised == "" {
+		t.Fatalf("the refusal must point at atl context set-site, got %q", err.Error()+stderr)
 	}
 
-	legal := [][]string{
-		{"contexts.acme.products.jira.credential_kind", kindAtlassianOAuth},
-		{"contexts.acme.products.bitbucket.credential_kind", kindBitbucketOAuth},
-		{"contexts.acme.products.bitbucket.credential_kind", kindAPIToken},
-		{"contexts.acme.products.jira.credential_kind", kindAPIToken},
+	// Run it exactly as printed, with the placeholder filled in. The
+	// context has no stored credential here, so no confirmation is needed
+	// and nothing is probed -- that path is covered by
+	// TestContextSetSiteReprobesAndRebindsTheCredential.
+	args := strings.Fields(strings.Replace(advised, "<host>", "go.jira.acme.com", 1))
+	if args[0] != "atl" {
+		t.Fatalf("advice %q does not start with atl", advised)
 	}
-	for _, kv := range legal {
-		if _, _, err := runCommand(t, testRoot(t, NewConfigCommand()), "", "config", "set", kv[0], kv[1]); err != nil {
-			t.Fatalf("%v must be accepted: %v", kv, err)
-		}
+	if _, _, err := runCommand(t, testRoot(t, NewContextCommand()), "", args[1:]...); err != nil {
+		t.Fatalf("the advised command %q does not work: %v", advised, err)
+	}
+	if got := loadWrittenConfig(t).Contexts["acme"].Site; got != "go.jira.acme.com" {
+		t.Fatalf("site = %q; the advised command must be the one that changes it", got)
 	}
 }
 

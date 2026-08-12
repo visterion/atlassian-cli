@@ -28,6 +28,10 @@ func NewConfigCommand() *cobra.Command {
 			"  current-context\n" +
 			"  contexts.<name>.{site,cloud_id,bitbucket_workspace,email,store}\n" +
 			"  contexts.<name>.products.<product>.{credential_kind,token_base,token_expires_at}\n\n" +
+			"Three of them are read-only here: site, credential_kind and token_base\n" +
+			"decide where a credential is sent and how it is presented, so they are\n" +
+			"written by `atl context set-site` and `atl login`, which re-verify the\n" +
+			"credential against the new value instead of trusting it.\n\n" +
 			"Credentials are never part of the config and cannot be read or written here.",
 		Args: cobra.ArbitraryArgs,
 		RunE: rejectUnknownSubcommand,
@@ -123,7 +127,50 @@ func readKey(cfg *config.File, ref keyRef) (string, bool) {
 // writeKey sets ref to value, or clears it when value is empty. It refuses
 // to invent a context: a typo'd name would otherwise silently create a
 // second, half-configured context rather than reporting the typo.
+// refuseSecurityKey rejects the three keys that decide *where a credential
+// goes* and *how it is presented* (final review C-1).
+//
+// `atl config set` is a general-purpose editor for the config file, and
+// these three turned it into a credential-exfiltration tool: two supported
+// edits — token_base to "site" and site to a host the caller controls —
+// made the next `atl api` hand the stored token to that host as an
+// Authorization header, and credential_kind was the third, downgrading a
+// 3LO context into an API-token one so that it would. None of the three is
+// something a user works out by hand: `atl login` establishes
+// credential_kind, the §4.3 probe answers token_base, and the site is what
+// the credential was issued for. Each is refused with the command that
+// changes it *and re-verifies the credential afterwards*.
+//
+// It sits in writeKey rather than in parseConfigKey so `atl config get`
+// and `atl config list` still show them: reading them is how a user finds
+// out what is configured, and nothing is disclosed by it.
+func refuseSecurityKey(ref keyRef) error {
+	if ref.currentContext {
+		return nil
+	}
+	name := ref.context
+	switch {
+	case ref.product == "" && ref.field == "site":
+		return exitcode.NewError(fmt.Errorf("contexts.%s.site decides which host atl sends this context's credential to, so it is not editable here: run `atl context set-site %s <host>`, which re-verifies the stored credential against the new host before recording it", name, name))
+	case ref.field == "credential_kind":
+		return exitcode.NewError(fmt.Errorf("contexts.%s.products.%s.credential_kind records what `atl login` established, and editing it here would change how the credential is presented without anything re-checking it: run `%s` to re-establish it, or `atl login --oauth --context %s --product %s --client-id <id>` to move this product to an OAuth grant", name, ref.product, renewCommandName(name, ref.product), name, ref.product))
+	case ref.field == "token_base":
+		return exitcode.NewError(fmt.Errorf("contexts.%s.products.%s.token_base is the answer to atl's own probe (spec §4.3), not a preference, and editing it here redirects the credential at a different base: run `%s`, which probes it again", name, ref.product, renewCommandName(name, ref.product)))
+	}
+	return nil
+}
+
+// renewCommandName is renewCommand for a product that is still just a
+// string — parseConfigKey accepts any name here and reports an unknown one
+// further down, so this must not require a product.Product to exist.
+func renewCommandName(ctxName, prod string) string {
+	return fmt.Sprintf("atl login --renew --context %s --product %s", ctxName, prod)
+}
+
 func writeKey(cfg *config.File, ref keyRef, value string) error {
+	if err := refuseSecurityKey(ref); err != nil {
+		return err
+	}
 	if ref.currentContext {
 		if value != "" {
 			if _, ok := cfg.Contexts[value]; !ok {
@@ -138,9 +185,11 @@ func writeKey(cfg *config.File, ref keyRef, value string) error {
 		return exitcode.NewError(fmt.Errorf("unknown context %q: create it with `atl context create %s`", ref.context, ref.context))
 	}
 	if ref.product == "" {
+		// No "site" arm: refuseSecurityKey above rejects that key before
+		// this switch is reached, and an arm that can never run is the
+		// kind of logic-without-effect this codebase keeps paying for.
+		// `atl context set-site` is the writer.
 		switch ref.field {
-		case "site":
-			cc.Site = value
 		case "cloud_id":
 			cc.CloudID = value
 		case "bitbucket_workspace":
@@ -166,34 +215,14 @@ func writeKey(cfg *config.File, ref keyRef, value string) error {
 		pc = &config.Product{}
 		cc.Products[ref.product] = pc
 	}
+	// No "credential_kind" and no "token_base" arm: refuseSecurityKey
+	// above rejects both keys before this switch is reached, and an arm
+	// that can never run is the logic-without-effect this codebase keeps
+	// paying for. The value checks they used to carry did not disappear
+	// with them: `atl login` establishes credential_kind, and
+	// renewSelectionKind re-checks a hand-written one with
+	// checkKindForProduct before it turns it into a provider.
 	switch ref.field {
-	case "credential_kind":
-		if value == "exec" {
-			return exitcode.NewError(fmt.Errorf("credential_kind %q is not valid: exec is a token source, not a kind — set credential_kind to %s or %s as usual, and configure credential_exec on the context to source its token from a command instead of the store", value, kindAPIToken, kindAtlassianOAuth))
-		}
-		if value != "" && !contains([]string{kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth}, value) {
-			return exitcode.NewError(fmt.Errorf("credential_kind %q is not one of %s, %s, %s", value, kindAPIToken, kindAtlassianOAuth, kindBitbucketOAuth))
-		}
-		// The two OAuth kinds are two different systems (spec §2.1) and
-		// each authenticates only its own products: Atlassian 3LO never
-		// authenticates against Bitbucket, and a Bitbucket consumer never
-		// against a site. Accepting the wrong pairing here is not a
-		// harmless typo (fix round 5, NEW-3): since round 4 the renew
-		// routing reads credential_kind, so `credential_kind:
-		// bitbucket-oauth` on jira sends `atl login --renew --product jira
-		// --client-secret-stdin` into the Bitbucket flow, which ignores
-		// --product entirely and posts that secret to bitbucket.org as
-		// HTTP Basic auth — round 2's cross-provider disclosure, reached
-		// through the config instead of the flags.
-		if err := checkKindForProduct(ref.product, value); err != nil {
-			return exitcode.NewError(err)
-		}
-		pc.CredentialKind = value
-	case "token_base":
-		if value != "" && value != tokenBaseSite && value != tokenBaseGateway {
-			return exitcode.NewError(fmt.Errorf("token_base %q is not %q or %q", value, tokenBaseSite, tokenBaseGateway))
-		}
-		pc.TokenBase = value
 	case "token_expires_at":
 		if value == "" {
 			pc.TokenExpiresAt = nil

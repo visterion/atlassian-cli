@@ -350,6 +350,14 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 			undo.rollback(st)
 			return exitcode.NewError(fmt.Errorf("storing the %s credential: %w", p, err))
 		}
+		// The site this credential was just probed against, recorded next
+		// to it (C-1). Without it the credential is refused on the next
+		// invocation, so a failure here fails the login rather than
+		// producing a context that cannot be used.
+		if err := recordSiteBinding(&undo, st, store.Key(name, string(p), store.KindSiteBinding), site); err != nil {
+			undo.rollback(st)
+			return exitcode.NewError(fmt.Errorf("recording the site the %s credential belongs to: %w", p, err))
+		}
 		// A fresh credential invalidates any cached access token for the
 		// same product; leaving it would keep signing requests with the
 		// previous login's token until it expired. Recorded too, so a

@@ -1183,8 +1183,10 @@ func TestOneGrantForTwoProductsRotatesOnceEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(keys) != 3 {
-		t.Fatalf("two products of one grant must share three entries, got %v", keys)
+	// Three credential entries plus the site binding the login recorded
+	// next to them (final review C-1) -- still one set for both products.
+	if len(keys) != 4 {
+		t.Fatalf("two products of one grant must share four entries, got %v", keys)
 	}
 
 	// Drop the cached access token so the next call has to rotate.
