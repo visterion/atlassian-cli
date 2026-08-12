@@ -22,9 +22,9 @@ import (
 // the harness exercises the real entry point, not a parallel
 // reimplementation of it (fixed in review round 1, C-2).
 func TestMain(m *testing.M) {
-	os.Exit(testscript.RunMain(m, map[string]func() int{
-		"atl": cli.Main,
-	}))
+	testscript.Main(m, map[string]func(){
+		"atl": func() { os.Exit(cli.Main()) },
+	})
 }
 
 func TestScripts(t *testing.T) {
@@ -180,7 +180,7 @@ func cmdBlockAndSignal(ts *testscript.TestScript, neg bool, args []string) {
 	code := exitCodeOf(ts, waitErr)
 
 	ts.Check(os.WriteFile(ts.MkAbs(exitFile), []byte(strconv.Itoa(code)+"\n"), 0o644))
-	ts.Check(os.WriteFile(ts.MkAbs(stderrFile), []byte(stderrBuf.String()), 0o644))
+	ts.Check(os.WriteFile(ts.MkAbs(stderrFile), stderrBuf.Bytes(), 0o644))
 }
 
 // exitCodeOf extracts the numeric process exit code from err, which is

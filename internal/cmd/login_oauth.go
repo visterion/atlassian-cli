@@ -82,6 +82,7 @@ func runOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 		return err
 	}
 	if site == "" && cloudID == "" {
+		//lint:ignore ST1005 message starts with the product's proper noun
 		return exitcode.NewError(errors.New("Atlassian OAuth needs the site to derive its cloud id: pass --site acme.atlassian.net (or --cloud-id)"))
 	}
 
@@ -93,6 +94,7 @@ func runOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 		}
 	}
 	if clientID == "" {
+		//lint:ignore ST1005 message starts with the product's proper noun
 		return exitcode.NewError(errors.New("Atlassian OAuth is bring-your-own-app: pass --client-id (Atlassian 3LO has no PKCE and no device flow, so atl cannot ship one)"))
 	}
 
@@ -255,6 +257,7 @@ func oauthProducts(f *loginFlags, existing *config.Context) ([]product.Product, 
 	}
 	for _, p := range ps {
 		if p == product.Bitbucket {
+			//lint:ignore ST1005 message starts with the product's proper noun
 			return nil, exitcode.NewError(errors.New("Atlassian OAuth (3LO) does not authenticate against Bitbucket: use a scoped API token for bitbucket, or a Bitbucket OAuth consumer from the workspace settings"))
 		}
 	}
@@ -526,6 +529,7 @@ func runBitbucketOAuthLogin(cmd *cobra.Command, f *loginFlags) error {
 		}
 	}
 	if clientID == "" {
+		//lint:ignore ST1005 message starts with the product's proper noun
 		return exitcode.NewError(errors.New("Bitbucket OAuth is bring-your-own-app: pass --client-id (the consumer's key, from the workspace's own OAuth consumer settings — not the Atlassian Developer Console)"))
 	}
 

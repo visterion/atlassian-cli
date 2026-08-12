@@ -93,7 +93,8 @@ func TestKeyShapes(t *testing.T) {
 	if Fingerprint("client-1") == Fingerprint("client-2") {
 		t.Fatal("two apps in one context must not share a key")
 	}
-	if Fingerprint("client-1") != Fingerprint("client-1") {
+	first, second := Fingerprint("client-1"), Fingerprint("client-1")
+	if first != second {
 		t.Fatal("the fingerprint must be stable across runs, or every invocation loses the credential")
 	}
 }
