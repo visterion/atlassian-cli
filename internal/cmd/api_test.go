@@ -473,3 +473,64 @@ func TestApiNonJSONSuccessBodyIsPassedThroughUnchanged(t *testing.T) {
 		t.Fatalf("stdout = %q, want the body untouched", r.stdout)
 	}
 }
+
+// TestApiIncludeRedactsReflectedCredentials is final review I-2. `atl api
+// -i` wrote resp.Header straight to stdout, so a server or proxy that
+// reflects the Authorization header put the credential on the terminal of
+// the very tool whose headline promise is that no command hands the token
+// over (spec §4.7). The response body was untouched for the same reason.
+//
+// Both are asserted through the *wire form*: base64(email + ":" + token) is
+// what a reflection actually contains, and it is the form the encoding bug
+// in I-1 left unregistered.
+func TestApiIncludeRedactsReflectedCredentials(t *testing.T) {
+	blob := base64.StdEncoding.EncodeToString([]byte("me@example.com:t0ken"))
+	reflect := func(w http.ResponseWriter, r *http.Request) {
+		seen := r.Header.Get("Authorization")
+		w.Header().Set("X-Echoed-Auth", seen)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"ok":true,"seen":"`+seen+`"}`)
+	}
+
+	run := execAPI(t, reflect, "jira", "/x", "-i")
+	if run.err != nil {
+		t.Fatal(run.err)
+	}
+	if strings.Contains(run.stdout, blob) {
+		t.Fatalf("the reflected credential reached stdout:\n%s", run.stdout)
+	}
+	if !strings.Contains(run.stdout, "X-Echoed-Auth: Basic [REDACTED]") {
+		t.Fatalf("the reflected header must be printed masked, not dropped:\n%s", run.stdout)
+	}
+	if !strings.Contains(run.stdout, `"seen":"Basic [REDACTED]"`) {
+		t.Fatalf("the response body must be masked too, and must stay valid JSON:\n%s", run.stdout)
+	}
+
+	// An Authorization header reflected verbatim, carrying a credential
+	// atl never saw and therefore never registered -- an upstream proxy's
+	// own, say. Nothing but the header pattern can catch this one, which is
+	// what keeps the per-header Redact in writeStatusAndHeaders from being
+	// a second copy of what the output writer already does.
+	const foreign = "Basic dW5rbm93bjpjcmVkZW50aWFs"
+	run = execAPI(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Authorization", foreign)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"ok":true}`)
+	}, "jira", "/x", "-i")
+	if run.err != nil {
+		t.Fatal(run.err)
+	}
+	if strings.Contains(run.stdout, foreign) {
+		t.Fatalf("an Authorization header atl never registered reached stdout:\n%s", run.stdout)
+	}
+
+	// The same reflection with a jq filter selecting it: the filter output
+	// is a different write path and would otherwise be a hole of its own.
+	run = execAPI(t, reflect, "jira", "/x", "--jq", ".seen")
+	if run.err != nil {
+		t.Fatal(run.err)
+	}
+	if strings.Contains(run.stdout, blob) {
+		t.Fatalf("the credential reached stdout through --jq:\n%s", run.stdout)
+	}
+}

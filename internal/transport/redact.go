@@ -2,6 +2,7 @@ package transport
 
 import (
 	"encoding/base64"
+	"io"
 	"regexp"
 	"strings"
 	"sync"
@@ -26,7 +27,13 @@ var (
 // substring of the header value, so exact-match masking alone cannot catch
 // it (spec §4.5, I-1). Matches to the end of the line/string, deliberately
 // erring on the side of over-redaction.
-var authHeaderPattern = regexp.MustCompile(`(?i)(authorization:\s*).*`)
+//
+// The optional quote before the colon is final review M-2: a header
+// rendered as part of a JSON or Go-map dump reads `"Authorization": "Basic
+// …"`, and the colon follows the quote rather than the header name, so the
+// pattern missed exactly the form a debug dump produces. It matters now
+// that `atl api -i` runs its header lines through Redact (I-2).
+var authHeaderPattern = regexp.MustCompile(`(?i)(authorization"?\s*:\s*).*`)
 
 // RegisterSecret marks a value for masking in every output path, including
 // error messages and panics (spec §4.5). Values shorter than minSecretLen are
@@ -50,10 +57,47 @@ func RegisterSecret(s string) {
 }
 
 func Redact(s string) string {
+	return authHeaderPattern.ReplaceAllString(RedactSecrets(s), "${1}[REDACTED]")
+}
+
+// RedactSecrets masks registered secrets only, without the
+// Authorization-header pattern. It is what response *payloads* go through
+// (final review I-2): the header pattern deliberately eats everything to
+// the end of the line, which is right for a header line and destructive for
+// a body — a compact JSON document is one line, so a field named
+// "authorization" anywhere in it would blank the rest of the response.
+// Exact-match masking has no such reach: it can only remove a value that is
+// a credential, which is precisely what must not be printed.
+func RedactSecrets(s string) string {
 	mu.RLock()
+	defer mu.RUnlock()
 	for _, sec := range secrets {
 		s = strings.ReplaceAll(s, sec, "[REDACTED]")
 	}
-	mu.RUnlock()
-	return authHeaderPattern.ReplaceAllString(s, "${1}[REDACTED]")
+	return s
+}
+
+// RedactWriter wraps w so that everything written through it has registered
+// secrets masked (final review I-2). It exists so the answer to "does this
+// output path redact?" is a property of the writer rather than of every
+// call site that ever writes to it: `atl api -i` printed response headers
+// straight through, and a server or proxy that reflects the Authorization
+// header put the credential on stdout.
+//
+// The honest limit: masking is per Write call, so a secret split across two
+// writes is not seen. Everything atl writes here is a whole document or a
+// whole header line, and a body is never streamed in fragments.
+func RedactWriter(w io.Writer) io.Writer { return redactingWriter{w} }
+
+type redactingWriter struct{ w io.Writer }
+
+func (r redactingWriter) Write(p []byte) (int, error) {
+	out := RedactSecrets(string(p))
+	if _, err := io.WriteString(r.w, out); err != nil {
+		return 0, err
+	}
+	// The caller is told its whole buffer was consumed, which it was: the
+	// byte count of the *masked* form is not the caller's business and a
+	// short count would read as an error (io.Writer's contract).
+	return len(p), nil
 }

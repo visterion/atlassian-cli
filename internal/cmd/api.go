@@ -16,6 +16,7 @@ import (
 	"github.com/visterion/atlassian-cli/internal/exitcode"
 	"github.com/visterion/atlassian-cli/internal/product"
 	"github.com/visterion/atlassian-cli/internal/render"
+	"github.com/visterion/atlassian-cli/internal/transport"
 )
 
 // apiFlags holds the parsed flag set of `atl api`. The names and their
@@ -312,12 +313,22 @@ func filterFor(f *apiFlags) func([]byte) ([]byte, error) {
 // openOutput routes stdout through the pager when a human is watching and
 // no machine-readable filter was requested. The pager's exit status is
 // discarded: atl's exit code is its own (spec §3.3).
+//
+// Whatever it returns is wrapped in transport.RedactWriter (final review
+// I-2), so redaction is a property of the output path rather than something
+// each of the writers below has to remember. Response bodies, filtered
+// output and paginated pages all reach stdout through here, and all of them
+// are server-controlled: `atl api -i` on a server that reflects the
+// Authorization header used to print the credential outright.
 func openOutput(cmd *cobra.Command, opts render.Options) (io.Writer, func()) {
-	if !opts.PagerEnabled() {
-		return cmd.OutOrStdout(), func() {}
+	out, done := cmd.OutOrStdout(), func() {}
+	if opts.PagerEnabled() {
+		out, done = render.Pager(cmd.OutOrStdout(), "")
 	}
-	w, wait := render.Pager(cmd.OutOrStdout(), "")
-	return w, wait
+	// Wrapped once, after the branch rather than inside each arm: two
+	// wrapping sites would be two places to forget, and the pager arm is
+	// the one a test reaches least often.
+	return transport.RedactWriter(out), done
 }
 
 func doSingle(cmd *cobra.Command, target *apiTarget, req *http.Request, f *apiFlags, opts render.Options, out io.Writer, productName string) error {
@@ -348,6 +359,14 @@ func doSingle(cmd *cobra.Command, target *apiTarget, req *http.Request, f *apiFl
 	return writeJSON(out, body, opts.StdoutIsTTY)
 }
 
+// writeStatusAndHeaders prints the response status line and headers for
+// `atl api -i`. Each header goes through transport.Redact -- the full form,
+// pattern included -- rather than only through the RedactWriter openOutput
+// installed: a header line is exactly the shape the Authorization pattern
+// exists for, and it catches a reflected credential that nothing managed to
+// register (a proxy echoing an upstream Authorization header of its own,
+// say). On a response body the same pattern would be destructive, which is
+// why that one gets RedactSecrets only (transport.RedactSecrets).
 func writeStatusAndHeaders(out io.Writer, resp *http.Response) {
 	fmt.Fprintf(out, "%s %s\n", resp.Proto, resp.Status)
 	names := make([]string, 0, len(resp.Header))
@@ -357,7 +376,7 @@ func writeStatusAndHeaders(out io.Writer, resp *http.Response) {
 	sort.Strings(names)
 	for _, k := range names {
 		for _, v := range resp.Header[k] {
-			fmt.Fprintf(out, "%s: %s\n", k, v)
+			fmt.Fprintln(out, transport.Redact(k+": "+v))
 		}
 	}
 	fmt.Fprintln(out)
