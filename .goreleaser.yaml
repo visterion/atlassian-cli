@@ -4,7 +4,13 @@ version: 2
 
 before:
   hooks:
-    - go mod tidy
+    # go mod download/verify only, never `go mod tidy`: tidy can rewrite
+    # go.mod/go.sum as a side effect (it did, see commit 7542f0b, produced
+    # by running `goreleaser check`/`release` locally during this task),
+    # and a tagged release build must not mutate the source tree it is
+    # building from.
+    - go mod download
+    - go mod verify
 
 builds:
   - id: atl
@@ -47,8 +53,11 @@ sboms:
       - "{{ .ArtifactName }}.sbom.json"
 
 # Cosign signs every checksums.txt entry (archives + SBOMs) keylessly via
-# Sigstore's OIDC/Fulcio flow, run from the release workflow with
-# COSIGN_EXPERIMENTAL=1 — no long-lived private key is stored in CI.
+# Sigstore's OIDC/Fulcio flow (cosign v2+: no COSIGN_EXPERIMENTAL env var
+# needed, --yes below is what makes it non-interactive) — no long-lived
+# private key is stored in CI. The release workflow grants the job
+# `permissions: id-token: write`, which is what Cosign exchanges for the
+# short-lived signing certificate.
 signs:
   - id: atl-cosign
     cmd: cosign

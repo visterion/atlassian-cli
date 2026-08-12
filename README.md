@@ -257,13 +257,15 @@ corresponding `ATL_IT_*` environment variables are set — see `internal/**/*_in
 
 ### Release process
 
-Tags are built by [GoReleaser](.goreleaser.yaml): `-trimpath` for reproducible binaries,
-an SBOM per archive via Syft, and a Cosign keyless (Sigstore/Fulcio OIDC) signature over
-the release's checksum file — no long-lived signing key stored in CI. Verified locally
+Pushing a `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml),
+which builds the tag with [GoReleaser](.goreleaser.yaml): `-trimpath` for reproducible
+binaries, an SBOM per archive via Syft, and a Cosign keyless (Sigstore/Fulcio OIDC)
+signature over the release's checksum file — no long-lived signing key stored in CI; the
+job carries `permissions: id-token: write` for exactly that exchange. Verified locally
 with `goreleaser check` and `goreleaser release --snapshot --clean --skip=sign`, which
 builds and archives all four targets and confirms `-trimpath` took effect (`go version -m`
-on each binary shows `-trimpath=true`); the signing step itself needs CI's OIDC identity
-and so wasn't exercised outside CI.
+on each binary shows `-trimpath=true`); the signing step itself needs the workflow's real
+OIDC identity and so was not exercised outside CI.
 
 ## Open verification points
 
