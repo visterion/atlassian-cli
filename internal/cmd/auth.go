@@ -737,7 +737,7 @@ func loginContext(cmd *cobra.Command, cfg *config.File, f *loginFlags) (string, 
 	}
 	existing := cfg.Contexts[name]
 	if f.renew && existing == nil {
-		return "", nil, exitcode.NewError(fmt.Errorf("--renew: no context %q to renew; run atl login without --renew first", name))
+		return "", nil, exitcode.NewError(fmt.Errorf("--renew: no context %q to renew; run `atl login --context %[1]s` without --renew first", name))
 	}
 	return name, existing, nil
 }
@@ -1379,7 +1379,7 @@ func runWhoami(cmd *cobra.Command, resolve targetResolver) error {
 
 	p, path := whoamiEndpoint(cc)
 	if path == "" {
-		return exitcode.NewError(fmt.Errorf("context %q has no product configured to ask who you are: run atl login", name))
+		return exitcode.NewError(fmt.Errorf("context %q has no product configured to ask who you are: run `%s`", name, enrolCommand(name, cc, product.Jira)))
 	}
 	target, err := resolve(cmd, p)
 	if err != nil {

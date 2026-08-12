@@ -155,7 +155,7 @@ func newAtlassianOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 	}
 	pc := productConfig(cc, p)
 	if pc.OAuth == nil || pc.OAuth.ClientID == "" {
-		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no OAuth client id recorded for %s: run `atl login --oauth`", name, p))
+		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no OAuth client id recorded for %s: run `atl login --oauth --context %[1]s --product %[2]s --client-id <id> --client-secret-stdin`", name, p))
 	}
 	st, err := openStoreFor(cmd, cc)
 	if err != nil {
@@ -213,7 +213,7 @@ func newBitbucketOAuth(cmd *cobra.Command, name string, cc *config.Context, p pr
 		// I-2 defect reappeared here because this message lives in a
 		// different file, oauth.go, from the ones I-2 originally fixed in
 		// oauth_bitbucket.go).
-		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no Bitbucket OAuth client id recorded: run `atl login --oauth --product bitbucket --bitbucket-workspace <workspace>`", name))
+		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no Bitbucket OAuth client id recorded: run `atl login --oauth --context %[1]s --product bitbucket --client-id <id> --client-secret-stdin --bitbucket-workspace <workspace>`", name))
 	}
 	st, err := openStoreFor(cmd, cc)
 	if err != nil {

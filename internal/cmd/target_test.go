@@ -389,7 +389,9 @@ contexts:
 	if code := exitcode.From(err); code != exitcode.Auth {
 		t.Fatalf("exit %d, want 4", code)
 	}
-	if !strings.Contains(err.Error(), "--oauth --product bitbucket") {
+	// Flags, not adjacency: --context now sits between them (final
+	// review X-9).
+	if !strings.Contains(err.Error(), "--oauth") || !strings.Contains(err.Error(), "--product bitbucket") {
 		t.Fatalf("the message must name the real flag combination (--oauth --product bitbucket), got %q", err.Error())
 	}
 	if strings.Contains(err.Error(), "atl login --oauth --bitbucket-workspace") {

@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/visterion/atlassian-cli/internal/auth"
 	"github.com/visterion/atlassian-cli/internal/auth/store"
+	"github.com/visterion/atlassian-cli/internal/config"
 	"github.com/visterion/atlassian-cli/internal/product"
 )
 
@@ -442,5 +443,174 @@ contexts:
 	after := loadConfigFile(t)
 	if got := productConfig(after.Contexts["acme"], product.Jira).CredentialKind; !isOAuthKind(got) {
 		t.Fatalf("running the hint downgraded credential_kind to %q: the recorded client id and the stored refresh token are now unreachable", got)
+	}
+}
+
+// TestEveryHintOnAFailingTargetNamesItsContext is the sweep for final
+// review X-9, the "right provider, wrong context" half of the class. Twelve
+// messages named the context in prose and then printed a bare command, so
+// on a machine with more than one context the advice acted on whichever
+// one happened to be current — for an OAuth hint, that means a browser
+// flow authorising the wrong tenant.
+//
+// Rather than listing the twelve, this drives resolveTarget over the
+// context shapes §4.2 allows, with a second context configured and
+// *current*, and requires every command any resulting message prints to
+// name the context the message is about. A hint added later is covered
+// without anyone remembering to extend a list.
+func TestEveryHintOnAFailingTargetNamesItsContext(t *testing.T) {
+	// Each fixture is "acme", broken in one way, while "elsewhere" is the
+	// current context: a bare command would act on elsewhere.
+	const other = `
+  elsewhere:
+    site: elsewhere.atlassian.net
+    cloud_id: cid-9
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+`
+	cases := []struct {
+		name    string
+		acme    string
+		product product.Product
+		// seed runs against the fake store before resolveTarget, so a
+		// case can get past an earlier guard (the C-1 site binding) and
+		// reach the message it is actually about.
+		seed func(t *testing.T, st store.Store, cc *config.Context)
+	}{
+		{
+			name: "api-token context with no email",
+			acme: `    site: acme.atlassian.net
+    cloud_id: cid-1
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+`,
+			product: product.Jira,
+		},
+		{
+			name: "api-token context with nothing in the store",
+			acme: `    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: api-token
+        token_base: site
+`,
+			product: product.Jira,
+		},
+		{
+			name: "3LO context with no client id recorded",
+			acme: `    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+`,
+			product: product.Jira,
+		},
+		{
+			name: "3LO context with a bound site but no stored grant",
+			acme: `    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        oauth:
+          client_id: client-1
+`,
+			product: product.Jira,
+			seed: func(t *testing.T, st store.Store, cc *config.Context) {
+				bindSite(t, st, siteBindingKey("acme", cc, product.Jira), cc.Site)
+			},
+		},
+		{
+			name: "bitbucket-oauth context with no client id recorded",
+			acme: `    bitbucket_workspace: ws
+    products:
+      bitbucket:
+        credential_kind: bitbucket-oauth
+`,
+			product: product.Bitbucket,
+		},
+		{
+			name: "bitbucket-oauth context with a bound site but no stored grant",
+			acme: `    bitbucket_workspace: ws
+    products:
+      bitbucket:
+        credential_kind: bitbucket-oauth
+        oauth:
+          client_id: bb-client-1
+`,
+			product: product.Bitbucket,
+			seed: func(t *testing.T, st store.Store, cc *config.Context) {
+				bindSite(t, st, siteBindingKey("acme", cc, product.Bitbucket), cc.Site)
+			},
+		},
+		{
+			name: "mixed context: jira over 3LO and bitbucket over an api token",
+			acme: `    site: acme.atlassian.net
+    cloud_id: cid-1
+    email: me@example.com
+    bitbucket_workspace: ws
+    products:
+      jira:
+        credential_kind: atlassian-oauth
+        oauth:
+          client_id: client-1
+      bitbucket:
+        credential_kind: api-token
+        token_base: site
+`,
+			product: product.Bitbucket,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeConfig(t, "version: 1\ncurrent-context: elsewhere\ncontexts:\n  acme:\n"+tc.acme+other)
+			t.Setenv("ATL_CONTEXT", "")
+			t.Setenv("ATL_TOKEN", "")
+			stubProbe(t, product.KindClassicToken, nil)
+			fake := useFakeStore(t)
+			if tc.seed != nil {
+				tc.seed(t, fake, loadConfigFile(t).Contexts["acme"])
+			}
+
+			// Two stages, because half of these shapes only fail when
+			// the credential is actually reached: an OAuth context with
+			// a recorded client id resolves fine and fails inside
+			// Authenticator.Apply, which is where internal/auth's own
+			// mustGet messages live.
+			target, err := resolveTarget(flagCmd(t, "acme"), tc.product)
+			if err == nil {
+				req, reqErr := http.NewRequest(http.MethodGet, "https://example.com", nil)
+				if reqErr != nil {
+					t.Fatal(reqErr)
+				}
+				err = target.Auth.Apply(req)
+			}
+			if err == nil {
+				t.Fatal("this fixture is broken on purpose and must not produce a usable credential")
+			}
+			cmds := backtickedCommands(err.Error())
+			if len(cmds) == 0 {
+				t.Fatalf("a message about a broken context must say what to run: %v", err)
+			}
+			for _, c := range cmds {
+				if len(strings.Fields(c)) < 2 || strings.Fields(c)[0] != "atl" {
+					continue // prose in backticks, e.g. a config key
+				}
+				if !strings.Contains(c, "--context acme") {
+					t.Errorf("advice %q names no context, so it acts on %q, the current one, instead of the context the message is about (%v)", c, "elsewhere", err)
+				}
+			}
+		})
 	}
 }

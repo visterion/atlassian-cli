@@ -156,7 +156,7 @@ func NewBitbucketOAuth(o BitbucketOAuthOptions) (Authenticator, error) {
 		return nil, exitcode.NewError(errors.New("a Bitbucket OAuth authenticator needs the cross-process lock: rotating a refresh token unlocked can revoke the whole grant"))
 	}
 	if o.ClientID == "" {
-		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no Bitbucket OAuth client id: run `atl login --oauth --product bitbucket`", o.Context))
+		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no Bitbucket OAuth client id: run `%s`", o.Context, bitbucketOAuthLogin(o.Context, false)))
 	}
 	if o.Client == nil {
 		o.Client = http.DefaultClient
@@ -345,9 +345,9 @@ func (a *bitbucketOAuth) mustGet(kind store.Kind, what string) (string, error) {
 		transport.RegisterSecret(v)
 		return v, nil
 	case err == nil:
-		return "", exitcode.NewAuth(fmt.Errorf("the stored Bitbucket %s for context %q is empty: run `atl login --oauth --product bitbucket`", what, a.opts.Context))
+		return "", exitcode.NewAuth(fmt.Errorf("the stored Bitbucket %s for context %q is empty: run `%s`", what, a.opts.Context, bitbucketOAuthLogin(a.opts.Context, a.opts.ClientID != "")))
 	case errors.Is(err, store.ErrNotFound):
-		return "", exitcode.NewAuth(fmt.Errorf("no Bitbucket %s stored for context %q: run `atl login --oauth --product bitbucket`", what, a.opts.Context))
+		return "", exitcode.NewAuth(fmt.Errorf("no Bitbucket %s stored for context %q: run `%s`", what, a.opts.Context, bitbucketOAuthLogin(a.opts.Context, a.opts.ClientID != "")))
 	default:
 		return "", exitcode.NewError(fmt.Errorf("reading the stored Bitbucket %s for context %q: %w (this is a store failure, not a missing credential)", what, a.opts.Context, err))
 	}

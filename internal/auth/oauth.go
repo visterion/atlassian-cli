@@ -120,8 +120,40 @@ func exchange(ctx context.Context, c *http.Client, tokenURL string, allow transp
 }
 
 // atlassianReloginHint is the command exchange's own credential-rejection
-// message points at (spec §2.1: this is the Atlassian 3LO exchange).
+// message points at (spec §2.1: this is the Atlassian 3LO exchange). It
+// carries no --context because exchange runs on both the login path
+// (ExchangeAuthorizationCode, where the user is at the command line and
+// there is no resolved context yet) and the refresh path; every message
+// that *does* know a context name spells it, through the two helpers
+// below.
 const atlassianReloginHint = "atl login --oauth"
+
+// atlassianOAuthLogin and bitbucketOAuthLogin spell the login that
+// re-authorises one grant, naming the context and the product it is about
+// (final review X-9). A hint that names the context in prose and then
+// prints a bare `atl login --oauth` sends the user at whichever context
+// happens to be current -- and on a machine with more than one, that is a
+// browser flow authorising the wrong tenant.
+//
+// clientID is included only when the context has none recorded: with one,
+// `atl login --oauth` reuses it (internal/cmd's existingClientID), and
+// asking for a value the user would have to look up when atl already has
+// it is how advice stops being followed.
+func atlassianOAuthLogin(ctxName, prod string, haveClientID bool) string {
+	cmd := fmt.Sprintf("atl login --oauth --context %s --product %s", ctxName, prod)
+	if !haveClientID {
+		cmd += " --client-id <id> --client-secret-stdin"
+	}
+	return cmd
+}
+
+func bitbucketOAuthLogin(ctxName string, haveClientID bool) string {
+	cmd := fmt.Sprintf("atl login --oauth --context %s --product bitbucket", ctxName)
+	if !haveClientID {
+		cmd += " --client-id <id> --client-secret-stdin"
+	}
+	return cmd
+}
 
 // parseTokenExchangeResponse turns a token endpoint's raw HTTP response into
 // a TokenResponse or a classified error. It is shared by every provider's

@@ -474,7 +474,11 @@ func TestBitbucketOAuthMissingAndUnreadableCredentialsAreDifferentVerdicts(t *te
 	// protection without this — reverting it to the old, nonexistent
 	// `--oauth --bitbucket` flag leaves every other assertion in this test
 	// green.
-	if !strings.Contains(missingErr.Error(), "atl login --oauth --product bitbucket") {
+	// Checked as a set of flags rather than as one contiguous string:
+	// the command now also carries --context (final review X-9), and a
+	// substring match on the old adjacency would break on any further
+	// flag added between them while proving nothing extra.
+	if !namesBitbucketOAuthRoute(missingErr.Error()) {
 		t.Fatalf("a missing refresh token must name the real flag combination, got %q", missingErr.Error())
 	}
 
@@ -520,7 +524,7 @@ func TestNewBitbucketOAuthWithoutClientIDNamesTheRealFlagCombination(t *testing.
 	if code := exitcode.From(err); code != exitcode.Auth {
 		t.Fatalf("exit %d, want 4", code)
 	}
-	if !strings.Contains(err.Error(), "atl login --oauth --product bitbucket") {
+	if !namesBitbucketOAuthRoute(err.Error()) {
 		t.Fatalf("the message must name the real flag combination, got %q", err.Error())
 	}
 }
@@ -545,7 +549,7 @@ func TestBitbucketOAuthMustGetMessagesNameTheRealFlagCombination(t *testing.T) {
 	}
 	req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
 	notFoundErr := a.Apply(req)
-	if !strings.Contains(notFoundErr.Error(), "atl login --oauth --product bitbucket") {
+	if !namesBitbucketOAuthRoute(notFoundErr.Error()) {
 		t.Fatalf("mustGet's not-found message must name the real flag combination, got %q", notFoundErr.Error())
 	}
 
@@ -564,7 +568,7 @@ func TestBitbucketOAuthMustGetMessagesNameTheRealFlagCombination(t *testing.T) {
 	}
 	req2, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
 	emptyErr := a2.Apply(req2)
-	if !strings.Contains(emptyErr.Error(), "atl login --oauth --product bitbucket") {
+	if !namesBitbucketOAuthRoute(emptyErr.Error()) {
 		t.Fatalf("mustGet's empty-value message must name the real flag combination, got %q", emptyErr.Error())
 	}
 }
@@ -754,4 +758,16 @@ func TestExchangeBitbucketAuthorizationCode(t *testing.T) {
 	if res.ExpiresIn != 7200 {
 		t.Fatalf("ExpiresIn = %d, want 7200 (spec §2.1: two hours)", res.ExpiresIn)
 	}
+}
+
+// namesBitbucketOAuthRoute reports whether msg advises a login that
+// actually reaches Bitbucket's OAuth flow: --oauth alone is Atlassian 3LO,
+// which can never re-authorise a Bitbucket consumer, so --product bitbucket
+// has to be there too. Checked as flags rather than as one fixed string so
+// the assertion survives --context being added between them (final review
+// X-9) without weakening.
+func namesBitbucketOAuthRoute(msg string) bool {
+	return strings.Contains(msg, "atl login ") &&
+		strings.Contains(msg, "--oauth") &&
+		strings.Contains(msg, "--product bitbucket")
 }

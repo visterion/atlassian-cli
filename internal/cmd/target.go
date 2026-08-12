@@ -279,7 +279,7 @@ func authenticatorFor(cmd *cobra.Command, name string, ctx *config.Context, p pr
 		// Basic base64(":token") — a request that fails opaquely at the
 		// server instead of atl saying what is missing.
 		if ctx.Email == "" {
-			return nil, exitcode.NewAuth(fmt.Errorf("context %q has no email, which an API token needs as its Basic-auth user: run atl login", name))
+			return nil, exitcode.NewAuth(fmt.Errorf("context %q has no email, which an API token needs as its Basic-auth user: run `%s`", name, enrolCommand(name, ctx, p)))
 		}
 		if ctx.CredentialExec != nil {
 			return newExecAuthenticator(cmd, ctx.CredentialExec, auth.ExecBasic, kindAPIToken, ctx.Email)

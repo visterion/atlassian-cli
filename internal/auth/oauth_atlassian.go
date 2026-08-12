@@ -128,7 +128,7 @@ func NewAtlassianOAuth(o AtlassianOAuthOptions) (Authenticator, error) {
 		return nil, exitcode.NewError(errors.New("an OAuth authenticator needs the cross-process lock: rotating a refresh token unlocked can revoke the whole grant"))
 	}
 	if o.ClientID == "" {
-		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no OAuth client id for %s: run `atl login --oauth`", o.Context, o.Product))
+		return nil, exitcode.NewAuth(fmt.Errorf("context %q has no OAuth client id for %s: run `%s`", o.Context, o.Product, atlassianOAuthLogin(o.Context, o.Product, false)))
 	}
 	if o.Client == nil {
 		o.Client = http.DefaultClient
@@ -336,9 +336,9 @@ func (a *atlassianOAuth) mustGet(kind store.Kind, what string) (string, error) {
 		transport.RegisterSecret(v)
 		return v, nil
 	case err == nil:
-		return "", exitcode.NewAuth(fmt.Errorf("the stored %s for %s in context %q is empty: run `atl login --oauth`", what, a.opts.Product, a.opts.Context))
+		return "", exitcode.NewAuth(fmt.Errorf("the stored %s for %s in context %q is empty: run `%s`", what, a.opts.Product, a.opts.Context, atlassianOAuthLogin(a.opts.Context, a.opts.Product, a.opts.ClientID != "")))
 	case errors.Is(err, store.ErrNotFound):
-		return "", exitcode.NewAuth(fmt.Errorf("no %s stored for %s in context %q: run `atl login --oauth`", what, a.opts.Product, a.opts.Context))
+		return "", exitcode.NewAuth(fmt.Errorf("no %s stored for %s in context %q: run `%s`", what, a.opts.Product, a.opts.Context, atlassianOAuthLogin(a.opts.Context, a.opts.Product, a.opts.ClientID != "")))
 	default:
 		return "", exitcode.NewError(fmt.Errorf("reading the stored %s for %s in context %q: %w (this is a store failure, not a missing credential — do not assume you are logged out)", what, a.opts.Product, a.opts.Context, err))
 	}
