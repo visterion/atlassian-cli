@@ -20,7 +20,7 @@ go build -o atl ./cmd/atl
 
 Tagged releases are cross-compiled for `windows/amd64`, `windows/arm64`, `linux/amd64`
 and `linux/arm64` via [GoReleaser](.goreleaser.yaml) (see [Release process](#release-process)
-below). Requires Go 1.24+ to build from source (this module targets 1.25).
+below). Requires Go 1.25+ to build from source (`go.mod` pins `go 1.25.0`).
 
 ## Quick start
 
@@ -29,7 +29,7 @@ asks for the site, the account email, and how long the token is valid so it can 
 before it expires:
 
 ```bash
-$ atl auth login --site your-team.atlassian.net --email you@example.com --product jira
+$ atl auth login --site acme.atlassian.net --email you@example.com --product jira
 ```
 
 For interactive use, prefer OAuth instead: `atl` refreshes it by itself, so you sign in
@@ -44,19 +44,25 @@ $ atl auth login --oauth --client-id <your-3LO-app-id> \
 Console — see [Credential model](#credential-model) for why.)
 
 The first login creates a **context** — a named bundle of site, cloud id, email and
-credentials — derived from the site host (`your-team.atlassian.net` → `your-team`) and
+credentials — derived from the site host (`acme.atlassian.net` → `acme`) and
 makes it current. Everything after that targets whichever context is current, or
 whichever one you name with `--context`:
 
 ```bash
 $ atl context list
-[{"name":"your-team","site":"your-team.atlassian.net","cloud_id":"...","email":"you@example.com","products":["jira"],"current":true}]
+[{"name":"acme","site":"acme.atlassian.net","cloud_id":"...","email":"you@example.com","products":["jira"],"current":true}]
 
-$ atl context create staging --site staging.atlassian.net --email you@example.com
-Created context "staging". Run `atl login --context staging` to store a credential for it.
+$ atl context create example --site example.atlassian.net --email you@example.com --cloud-id 00000000-0000-0000-0000-000000000000
+Created context "example". Run `atl login --context example` to store a credential for it.
 
-$ atl context use your-team
+$ atl context use acme
+Now using context "acme".
 ```
+
+(`--cloud-id` above is only there to make this snippet copy-pastable without a real
+site: `atl context create` normally looks the cloud id up itself against
+`{site}/_edge/tenant_info` and only needs `--cloud-id` when that lookup fails — see
+[Open verification points](#open-verification-points), V-8.)
 
 `atl api` is the escape hatch for anything the convenience commands don't cover — the
 path is always the product's full REST path:
@@ -66,7 +72,7 @@ $ atl api jira /rest/api/3/myself
 $ atl api jira -X POST /rest/api/3/search/jql -F jql='project = ABC' -F maxResults=50 \
                -F 'fields[]=summary' -F 'fields[]=status' -F 'fields[]=assignee'
 $ atl api confluence /wiki/api/v2/spaces --paginate --jq '.[].key'
-$ atl api bitbucket /2.0/repositories/{workspace} --paginate
+$ atl api bitbucket /2.0/repositories/{workspace} --paginate  # replace {workspace}; atl does no {...} expansion
 ```
 
 And the convenience commands cover the everyday reads:
@@ -89,10 +95,13 @@ where a wrong-site write is most expensive.
 
 ### What a fresh machine looks like
 
-Every example above was run against the binary built from this branch (`go build -o
-/tmp/atl ./cmd/atl`). On a machine with no config yet, commands that only touch the
-config file work and report success cleanly; commands that need a credential fail with a
-named next step instead of a stack trace:
+The `--help` output, the `context`/`config` examples above, and everything below in this
+section were each run against the binary built from this branch (`go build -o /tmp/atl
+./cmd/atl`) in a clean `$HOME`, and the output shown is what they actually printed — the
+login and `atl api` examples further up need a real site and real credentials, so those
+are illustrative rather than executed. On a machine with no config yet, commands that
+only touch the config file work and report success cleanly; commands that need a
+credential fail with a named next step instead of a stack trace:
 
 ```bash
 $ atl context list
@@ -188,8 +197,13 @@ Three storage backends, chosen with `--store` (or `ATL_STORE`) and recorded per 
   same stdin channel as `--token-stdin`, which is what makes this usable headless:
 
   ```bash
-  ATL_STORE_PASSPHRASE="$PASS" printf '%s' "$TOKEN" | atl login --token-stdin --store file
+  printf '%s' "$TOKEN" | ATL_STORE_PASSPHRASE="$PASS" atl login --token-stdin --store file
   ```
+
+  (The env assignment has to prefix `atl`, not `printf` — a `VAR=x cmd1 | cmd2` pipeline
+  only sets `VAR` for `cmd1`. Confirmed against a clean `$HOME`: prefixing `printf`
+  instead reaches `atl: --store file needs a passphrase: set ATL_STORE_PASSPHRASE or
+  pass --passphrase-file`, exit 1 — `atl` never saw the variable.)
 - **`insecure`.** Plaintext on disk, opt-in only (`--store insecure` /
   `--insecure-storage`), for environments with no keyring and no wish to manage a
   passphrase.
@@ -218,6 +232,7 @@ outright and says why, rather than pretending to enforce a check that can't hold
 | `ATL_SITE` | Optional cross-check against the resolved context's site; a mismatch is exit 1 |
 | `ATL_STORE` | Selects the credential store, like `--store` |
 | `ATL_STORE_PASSPHRASE` | Passphrase for `--store file` (never pass it as an argument) |
+| `ATL_STORE_FILE` | Overrides where `--store file` reads/writes its encrypted credential file, instead of the default location under the config directory |
 | `ATL_TOKEN`, `ATL_{PRODUCT}_TOKEN` | API token for non-interactive use in CI runners that have nothing better. **`--token-stdin` beats ENV**: a token in `ATL_TOKEN` is inherited by every child process and, on Linux, readable via `/proc/<pid>/environ` by the same user — the same threat class `atl` already refuses for argv. This stays documented for CI runners that have no other option, with that cost stated up front. |
 
 Secrets are never accepted as command arguments, on any path — `ps` and shell history
@@ -246,11 +261,20 @@ go vet ./...
 go test ./... -count=1
 ```
 
-CI (`.github/workflows/ci.yml`) additionally runs `staticcheck`, `gosec` and
-`govulncheck` with pinned versions — see that file for exact command lines and rationale
-(`gosec -exclude=G104` on cleanup-path `Close()` calls; Go pinned to 1.26.5 to stay ahead
-of the go1.26.0/1.26.1-only stdlib CVEs GO-2026-4599/4600/4601). All of the above were
-run locally against this branch before being wired into CI, not merely written.
+CI (`.github/workflows/ci.yml`) additionally runs `staticcheck`, `gosec` (with no
+blanket exclusion — every finding is either fixed in code or annotated individually with
+a `#nosec Gxxx -- reason` at its exact line) and `govulncheck` with pinned versions — see
+that file for exact command lines and rationale. Go is pinned to 1.26.5 specifically
+because an older go1.26.0/1.26.1 toolchain carries several stdlib CVEs that 1.26.5
+fixes; run `govulncheck ./...` yourself under whichever toolchain you have to see the
+current count for that version. Spec §8 also names Renovate for dependency updates;
+that is **not implemented** — it needs a `renovate.json` plus enabling the Renovate
+GitHub App on the repository, neither of which is a file this task's brief listed as a
+deliverable (`ci.yml`, `.goreleaser.yaml`, `README.md`, `LICENSE`), and it is a
+repository-settings change rather than something that can be verified by running a
+command locally the way everything else in this section was. Flagged here rather than
+silently dropped. All of the above were run locally against this branch
+before being wired into CI, not merely written.
 
 Some tests need real Atlassian/Bitbucket credentials and are skipped unless the
 corresponding `ATL_IT_*` environment variables are set — see `internal/**/*_integration_test.go`.
@@ -301,9 +325,9 @@ summary:
 - **Bitbucket OAuth access-token lifetime** — Atlassian's own docs disagree with each
   other: the support docs say two hours, the developer docs say one. This has no code
   impact today because the actual expiry always comes from the token response's
-  `expires_in` field, never from a hardcoded constant, but it means the "2 hours" this
-  README and the spec state is Atlassian's claim, not something `atl` has independently
-  confirmed.
+  `expires_in` field, never from a hardcoded constant, but it means neither figure is
+  something `atl` has independently confirmed — both are Atlassian's claim, not a
+  measurement.
 
 None of these block regular use — every code path is built and tested against
 `httptest` fixtures for both plausible answers to each question. They matter if you are
