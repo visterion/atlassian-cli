@@ -948,7 +948,12 @@ func validityDate(days int) (*time.Time, error) {
 func NewLogoutCommand() *cobra.Command {
 	var purge bool
 	c := &cobra.Command{
-		Use:   "logout",
+		// The optional positional context name is spelled out, like
+		// every sibling that takes one (`context show [NAME]`,
+		// `context delete [NAME]`). Both this command and `auth refresh`
+		// accepted one and documented neither, so the only way to learn
+		// it was to read runLogout (final review X-7).
+		Use:   "logout [NAME]",
 		Short: "Delete the stored credentials of a context",
 		Long: "Delete every stored credential of a context: the refresh/API token,\n" +
 			"the cached access token and the OAuth client secret.\n\n" +
@@ -1023,7 +1028,7 @@ func runLogout(cmd *cobra.Command, args []string, purge bool) error {
 // what would otherwise keep serving the old one for up to two hours).
 func newAuthRefreshCommand() *cobra.Command {
 	c := &cobra.Command{
-		Use:   "refresh",
+		Use:   "refresh [NAME]",
 		Short: "Drop cached access tokens so the next call re-derives them",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
