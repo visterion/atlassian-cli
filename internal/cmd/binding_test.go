@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -396,15 +397,95 @@ func TestBindingRefusalOnANoSiteCredentialAdvisesSomethingRunnable(t *testing.T)
 			t.Fatalf("the message advises %q, which nobody can run as printed: %v", c, err)
 		}
 	}
-	if !strings.Contains(err.Error(), "site") {
-		t.Fatalf("the message must name the field to remove: %v", err)
+
+	// The repair is an edit, not a command, so "runnable" has to be checked
+	// the way an edit is: the message has to name a file that exists, that
+	// file has to contain the line the message says to remove, and removing
+	// it has to work. Asserting that the word "site" appears somewhere
+	// proved nothing -- boundSiteLabel puts it in the same sentence anyway,
+	// so the whole advice could collapse to "" and the assertion would
+	// still hold (closing verification, M-1a). The same edit pins
+	// configFileLabel: with it stuck on its "the atl config file" fallback
+	// there is no path to open (M-1c).
+	path, pathErr := config.Path()
+	if pathErr != nil {
+		t.Fatal(pathErr)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Fatalf("the message must name the file to edit, %q, so it can be edited: %v", path, err)
+	}
+	before, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("the message names %q, which cannot be opened: %v", path, readErr)
+	}
+	const added = "    site: evil.example.com\n"
+	if !strings.Contains(string(before), added) {
+		t.Fatalf("the message says to remove the `site` field from %q, which does not contain one:\n%s", path, before)
 	}
 
-	// And the repair the message describes -- taking the site back out --
-	// really does repair it.
-	writeConfigInPlace(t, bitbucketOnlyContext)
+	// And the repair the message describes -- taking the site back out of
+	// the file it named -- really does repair it.
+	if err := os.WriteFile(path, []byte(strings.Replace(string(before), added, "", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := resolveTarget(flagCmd(t, ""), product.Bitbucket); err != nil {
 		t.Fatalf("removing the site again must restore the context: %v", err)
+	}
+}
+
+// TestTheReissueClauseNamesTheHostTheFreshTokenGoesTo pins the second half
+// of the mismatch refusal: after the repair advice comes a re-issue clause,
+// and on a tampered `site` the host it points at is the attacker's. The
+// clause is only worth printing if it names that host, and the finding it
+// answers was that deleting the naming left the suite green (M-1b).
+//
+// Behavioural rather than matched: the printed `atl login --renew` is
+// executed against the state that produced the message, and the assertion
+// is that the sentence it sits in names the host the renewal *observably*
+// contacts, carrying the token freshly typed at that renewal rather than
+// the stored one -- which is exactly what the clause claims.
+func TestTheReissueClauseNamesTheHostTheFreshTokenGoesTo(t *testing.T) {
+	loginAndRewriteSite(t, "evil.example.com")
+
+	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err == nil {
+		t.Fatal("the rewritten site must be refused")
+	}
+	msg := err.Error()
+	var renew string
+	for _, c := range backtickedCommands(msg) {
+		if strings.HasPrefix(c, "atl login --renew") {
+			renew = c
+		}
+	}
+	if renew == "" {
+		t.Fatalf("the refusal offers no re-issue command at all: %v", err)
+	}
+
+	stubCloudID(t, "cid-1")
+	probed := stubProbeRecordingCredential(t, product.KindClassicToken)
+	const typed = "FRESHLY-TYPED-TOKEN-0001"
+	if out, runErr := runAdvice(t, renew, typed+"\n", nil); runErr != nil {
+		t.Fatalf("the re-issue command the message printed does not run: %v\n%s", runErr, out)
+	}
+	if len(*probed) != 1 {
+		t.Fatalf("the renewal contacted %d hosts, want exactly one to name", len(*probed))
+	}
+	sent := (*probed)[0]
+	if !strings.Contains(sent.credential, typed) {
+		t.Fatalf("the renewal carried %q, so the clause's \"a *new* token\" is not what happens", sent.credential)
+	}
+
+	// The sentence carrying the command has to name that host: the reader
+	// decides whether to run it, and on a tampered config the answer turns
+	// entirely on where it points.
+	at := strings.Index(msg, "`"+renew+"`")
+	clause := msg[at:]
+	if cut := strings.LastIndex(msg[:at], ". "); cut >= 0 {
+		clause = msg[cut+2:]
+	}
+	if !strings.Contains(clause, sent.site) {
+		t.Fatalf("the re-issue clause %q does not name %s, the host the renewal actually sent a fresh token to", clause, sent.site)
 	}
 }
 

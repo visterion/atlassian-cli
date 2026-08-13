@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -98,6 +99,49 @@ func stubProbeRecordingSite(t *testing.T, kind product.CredentialKind) *[]string
 	}
 	t.Cleanup(func() { probeCredentialKind = prev })
 	return &sites
+}
+
+// probedCredential is one probe call seen from the outside: the host it
+// was aimed at and the Authorization header the authenticator it was given
+// actually produces. Recording both is what lets a test compare a message's
+// promise ("that sends a *new* token there") against what happens.
+type probedCredential struct {
+	site       string
+	credential string
+}
+
+// stubProbeRecordingCredential is stubProbeRecordingSite that also applies
+// the authenticator to a request, so the credential travelling to that host
+// is observable rather than assumed.
+func stubProbeRecordingCredential(t *testing.T, kind product.CredentialKind) *[]probedCredential {
+	t.Helper()
+	var seen []probedCredential
+	prev := probeCredentialKind
+	probeCredentialKind = func(_ context.Context, _ *http.Client, _ product.Product, site, _ string, a auth.Authenticator) (product.CredentialKind, error) {
+		got := probedCredential{site: site}
+		if a != nil {
+			req, err := http.NewRequest(http.MethodGet, "https://"+site+"/probe", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Apply(req); err != nil {
+				t.Fatal(err)
+			}
+			raw := req.Header.Get("Authorization")
+			if rest, ok := strings.CutPrefix(raw, "Basic "); ok {
+				dec, err := base64.StdEncoding.DecodeString(rest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw = string(dec)
+			}
+			got.credential = raw
+		}
+		seen = append(seen, got)
+		return kind, nil
+	}
+	t.Cleanup(func() { probeCredentialKind = prev })
+	return &seen
 }
 
 func loadWrittenConfig(t *testing.T) *config.File {
