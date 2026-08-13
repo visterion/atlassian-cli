@@ -172,7 +172,7 @@ small slice, and everything else goes through `atl api`.
 
 **Behaviour `atl` has to cope with:**
 
-- [Rate limiting](https://developer.atlassian.com/cloud/jira/platform/rate-limiting/) — `atl` retries 429 and 5xx with bounded exponential backoff and honours `Retry-After` (capped, and reported on stderr when it waits)
+- [Rate limiting](https://developer.atlassian.com/cloud/jira/platform/rate-limiting/) — `atl` retries 429 and 5xx with bounded exponential backoff and honours `Retry-After` in both RFC 9110 forms, capped at 60s. Silent while it is simply retrying; it says so on stderr when the outcome is not what the server asked for — the cap trimmed the wait, the wait no longer fits the request timeout, the attempts ran out, or the request cannot be replayed (a POST whose body is spent, or a non-idempotent method after a 5xx)
 - [Jira platform changelog](https://developer.atlassian.com/cloud/jira/platform/changelog/) — endpoints move. `/rest/api/3/search` is gone in favour of `/rest/api/3/search/jql`, and `atl` turns that 410 into a hint naming the replacement rather than an opaque error
 
 Where this README and Atlassian's documentation disagree about Atlassian's behaviour,
