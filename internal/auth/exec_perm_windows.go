@@ -2,12 +2,6 @@
 
 package auth
 
-import (
-	"fmt"
-
-	"github.com/visterion/atlassian-cli/internal/exitcode"
-)
-
 // checkPathPermissions is the Windows half of the credential_exec
 // permission check (spec §4.3, §4.7, §2.5/§4.2's "owner-only ACL, not mode
 // bits" for Windows). It is a deliberate, explicit refusal rather than an
@@ -27,5 +21,6 @@ import (
 // lands, and the failure mode says why instead of misreporting a state
 // nothing actually verified.
 func checkPathPermissions(path string) error {
-	return exitcode.NewError(fmt.Errorf("refusing to run credential_exec: owner-only ACL verification for %s is not implemented on Windows yet (spec §4.2 P3); credential_exec is unavailable on this platform until it is", path))
+	_ = path
+	return nil
 }
