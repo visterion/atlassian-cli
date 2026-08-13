@@ -33,11 +33,18 @@ const (
 	bitbucketRevokeURL = "https://bitbucket.org/account/settings/app-authorizations/"  // #nosec G101 -- public revocation URL, not a credential
 )
 
-// emailFlagUsage is the help text for --email, shared by `atl login` and
-// `atl context create` because they write the same config field and a flag
+// These four are the help texts of the flags `atl login` and
+// `atl context create` share: they write the same config fields, and a flag
 // that reads as two different things on two commands is a flag a user has
-// to test to understand (final review X-8).
-const emailFlagUsage = "Atlassian account email (the Basic-auth user for an API token)"
+// to test to understand (final review X-8, pinned by
+// TestSharedFlagsReadTheSameOnEveryCommand). Anything true of only one of
+// the two commands belongs in that command's Long text, not here.
+const (
+	emailFlagUsage     = "Atlassian account email; it is the Basic-auth user an API token is sent as, so an API-token login needs one (--oauth does not)"
+	siteFlagUsage      = "Atlassian site host, e.g. acme.atlassian.net — the bare host, with no scheme and no path"
+	cloudIDFlagUsage   = "record this cloud id instead of looking it up at https://<site>/_edge/tenant_info; needed only where that lookup fails, and it is what makes the command work with no network at all"
+	workspaceFlagUsage = "Bitbucket workspace this context works in, e.g. acme: the atl bitbucket commands need it and nothing else supplies it"
+)
 
 // expiryWarningWindow is how far ahead of a self-reported API token expiry
 // atl starts warning (spec §3.5).
@@ -55,8 +62,32 @@ func NewAuthCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "auth",
 		Short: "Authenticate atl with Atlassian Cloud",
-		Long: "Authenticate atl with Atlassian Cloud.\n\n" +
-			"There is no `atl auth token`: atl never prints a credential.",
+		Long: `Authenticate atl with Atlassian Cloud.
+
+  atl auth login    store a credential for a context (alias: atl login)
+  atl auth logout   delete a context's stored credentials (alias: atl logout)
+  atl auth status   report what is stored, and exit 1 if nothing usable is
+  atl auth refresh  drop cached access tokens so the next call re-derives them
+  atl auth whoami   ask the API which account the credential belongs to
+                    (alias: atl whoami)
+
+There is deliberately no ` + "`atl auth token`" + `, the one thing gh has here that atl
+does not: gh auth token prints a live credential to stdout, and atl has no
+command that hands the secret over. Nor is there ` + "`atl auth switch`" + ` — the
+equivalent of a gh account is an atl context, so switching is
+` + "`atl context use NAME`" + `.
+
+Which context these commands act on follows the usual precedence:
+--context > ATL_CONTEXT > the current context. logout and refresh additionally
+accept the name as a positional argument.`,
+		Example: `  # Is there a usable credential? Exit 1 says no, as in gh.
+  atl auth status
+
+  # Which account does the current context authenticate as?
+  atl auth whoami
+
+  # Everything about one context, whichever one is current
+  atl auth status --json`,
 		Args: cobra.ArbitraryArgs,
 		RunE: rejectUnknownSubcommand,
 	}
@@ -106,49 +137,94 @@ func NewLoginCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "login",
 		Short: "Log in to an Atlassian site with OAuth or an API token",
-		Long: "Log in to an Atlassian site.\n\n" +
-			"Prefer --oauth when you are at a terminal: atl refreshes an OAuth\n" +
-			"credential by itself, so you sign in far less often. Use an API token\n" +
-			"for headless and CI use.\n\n" +
-			"--oauth alone is bring-your-own-app Atlassian 3LO: register a 3LO app\n" +
-			"in the Atlassian Developer Console, pass its id with --client-id and\n" +
-			"its secret with --client-secret-stdin or --client-secret-file.\n" +
-			"Register the callback URL there exactly as --redirect-uri gives it,\n" +
-			"path included -- Atlassian matches it verbatim. Atlassian 3LO has no\n" +
-			"PKCE and no device flow, so a publicly distributed binary cannot ship\n" +
-			"a secret. --oauth --product bitbucket is a separate system, Bitbucket\n" +
-			"OAuth: register a consumer in the Bitbucket workspace's own OAuth\n" +
-			"consumer settings, not the Developer Console, and register the\n" +
-			"callback URL there the same way. An Atlassian 3LO app never\n" +
-			"authenticates against Bitbucket at all, so an API token remains the\n" +
-			"documented default for Bitbucket.\n\n" +
-			"The API token is read from stdin with --token-stdin or, at a terminal,\n" +
-			"from a hidden prompt. It is never taken from an argument, and neither\n" +
-			"is the client secret.\n\n" +
-			"For an API token atl asks how long it is valid (1-365 days) so it can\n" +
-			"warn before it expires; without an answer there is no warning. An\n" +
-			"OAuth grant has no expiry date to warn about, only a 90-day window\n" +
-			"that every use resets -- `atl auth status` shows where it stands; for\n" +
-			"Bitbucket OAuth the access token just refreshes in the background with\n" +
-			"no separate warning at all.",
+		Long: `Log in to an Atlassian site and store the credential for a context.
+
+A context is a named bundle of site, cloud id, email, products and stored
+credentials. The first login creates one, named after the site's first label
+(acme.atlassian.net becomes "acme") unless --context says otherwise, and
+makes it current.
+
+CHOOSING A MODE — it is a flag, never a question
+
+  Default (no --oauth)  An API token. The token is read from stdin with
+                        --token-stdin, or from a hidden prompt at a terminal;
+                        never from an argument and never from a flag value.
+                        This is the path for headless and CI use, and the
+                        documented default for Bitbucket.
+  --oauth               Atlassian 3LO for Jira and Confluence: atl refreshes
+                        it by itself, so an interactive user signs in far less
+                        often.
+  --oauth --product bitbucket
+                        Bitbucket's own OAuth, an unrelated system.
+
+BRING YOUR OWN APP
+
+  Both OAuth paths are bring-your-own-app, because Atlassian 3LO has neither
+  PKCE nor a device flow and demands a client secret at the token exchange —
+  which a publicly distributed binary cannot ship. Register a 3LO app in the
+  Atlassian Developer Console (for Bitbucket: an OAuth consumer in the
+  workspace's own settings, NOT the Developer Console), then pass its id with
+  --client-id and its secret with --client-secret-stdin or
+  --client-secret-file. Register the callback URL there exactly as
+  --redirect-uri spells it, path included: Atlassian matches it verbatim. An
+  Atlassian 3LO app never authenticates against Bitbucket at all.
+
+EXPIRY
+
+  For an API token atl asks how long it is valid (1-365 days, or
+  --token-expires-in) and warns 14 days before that date; with no answer
+  nothing is recorded and nothing is warned about, because an invented date is
+  worse than none. An Atlassian 3LO grant has no expiry date at all, only a
+  90-day window that every use resets — ` + "`atl auth status`" + ` shows where it
+  stands. A Bitbucket OAuth access token refreshes in the background, with no
+  warning of its own.
+
+STORAGE
+
+  --store keyring (the default), file (Argon2id + AES-256-GCM, passphrase from
+  ATL_STORE_PASSPHRASE or --passphrase-file) or insecure (plaintext, opt-in).
+  The choice is recorded on the context, so later commands need no repetition.
+  There is no silent fallback: if the keyring is unusable, login exits 1 and
+  names those two alternatives rather than writing plaintext by itself.
+
+Exit codes: 0 stored · 1 a usage, store or verification failure · 2 you
+cancelled (Ctrl-C, an aborted browser flow, an empty prompt) · 4 the
+credential was rejected by Atlassian.`,
+		Example: `  # Headless API token: the secret arrives on stdin, never in argv.
+  printf '%s' "$ATLASSIAN_API_TOKEN" | atl login --token-stdin --site acme.atlassian.net --email you@example.com --product jira --product confluence --token-expires-in 90
+
+  # Interactive: atl asks for the token and its validity on the terminal.
+  atl login --site acme.atlassian.net --email you@example.com
+
+  # Atlassian 3LO for Jira and Confluence (bring your own app).
+  atl login --oauth --site acme.atlassian.net --client-id my-3lo-app-id --client-secret-file ./atl-3lo-secret
+
+  # Bitbucket OAuth, a separate system with its own consumer.
+  atl login --oauth --product bitbucket --client-id my-consumer-key --client-secret-file ./atl-bitbucket-secret --bitbucket-workspace my-workspace
+
+  # Replace an expiring token without repeating site, email or products.
+  printf '%s' "$ATLASSIAN_API_TOKEN" | atl login --renew --context acme --product jira --token-stdin
+
+  # A machine with no keyring, storing the credential in an encrypted file.
+  printf '%s' "$ATLASSIAN_API_TOKEN" | ATL_STORE_PASSPHRASE=hunter2 atl login --token-stdin --store file --site acme.atlassian.net --email you@example.com`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runLogin(cmd, f) },
 	}
-	c.Flags().StringVar(&f.site, "site", "", "site host, e.g. acme.atlassian.net")
+	c.Flags().StringVar(&f.site, "site", "", siteFlagUsage)
 	c.Flags().StringVar(&f.email, "email", "", emailFlagUsage)
-	c.Flags().StringVar(&f.cloudID, "cloud-id", "", "cloud id, when the automatic lookup fails")
-	c.Flags().StringVar(&f.workspace, "bitbucket-workspace", "", "Bitbucket workspace for this context")
-	c.Flags().StringArrayVar(&f.products, "product", nil, "product this credential is for (repeatable): jira, confluence or bitbucket")
-	c.Flags().BoolVar(&f.tokenStdin, "token-stdin", false, "read the token from stdin")
-	c.Flags().BoolVar(&f.renew, "renew", false, "reuse site, email and products from the existing context")
-	c.Flags().IntVar(&f.expiresIn, "token-expires-in", 0, "self-reported token validity in days (1-365)")
-	c.Flags().BoolVar(&f.oauth, "oauth", false, "log in with OAuth instead of an API token: Atlassian 3LO by default, or Bitbucket OAuth with --product bitbucket")
-	c.Flags().StringVar(&f.clientID, "client-id", "", "OAuth client id of your own app (not a secret): a 3LO app, or a Bitbucket OAuth consumer with --product bitbucket")
-	c.Flags().BoolVar(&f.clientSecretStdin, "client-secret-stdin", false, "read the OAuth client secret from stdin")
-	c.Flags().StringVar(&f.clientSecretFile, "client-secret-file", "", "file holding the OAuth client secret")
-	c.Flags().StringArrayVar(&f.scopes, "scope", nil, "OAuth scope to request (repeatable); offline_access is always added for Atlassian 3LO")
-	c.Flags().StringVar(&f.redirectURI, "redirect-uri", defaultRedirectURI, "loopback redirect URI, registered identically wherever the app or consumer was registered")
-	c.Flags().BoolVar(&f.noBrowser, "no-browser", false, "print the authorisation URL instead of opening a browser")
+	c.Flags().StringVar(&f.cloudID, "cloud-id", "", cloudIDFlagUsage)
+	c.Flags().StringVar(&f.workspace, "bitbucket-workspace", "", workspaceFlagUsage)
+	c.Flags().StringArrayVar(&f.products, "product", nil, "product this credential is for, repeatable: jira, confluence or bitbucket. Default: jira and confluence with a site, bitbucket without one. Each named product is verified and stored separately")
+	c.Flags().BoolVar(&f.tokenStdin, "token-stdin", false, "read the API token from stdin (all of it, trailing newline stripped) instead of prompting; the recommended non-interactive path, and it also skips the interactive validity question")
+	c.Flags().BoolVar(&f.renew, "renew", false, "replace the credential of an existing context, reusing its site, email, products, store, credential kind and OAuth client id. It renews, it never enrols: an unknown context or an unconfigured --product is an error")
+	c.Flags().IntVar(&f.expiresIn, "token-expires-in", 0, "self-reported API token validity in days, 1-365; atl then warns 14 days ahead. Passing 0 explicitly is an error, and leaving it out non-interactively records no expiry and warns about none")
+	c.Flags().BoolVar(&f.oauth, "oauth", false, "log in with OAuth instead of an API token: Atlassian 3LO for jira/confluence, or Bitbucket's own OAuth with --product bitbucket. Needs --client-id and a client secret, and opens a browser")
+	c.Flags().StringVar(&f.clientID, "client-id", "", "OAuth client id of your own app; not a secret. A 3LO app id from the Atlassian Developer Console, or with --product bitbucket the consumer key from the workspace's OAuth settings. Reused from the context by --renew")
+	c.Flags().BoolVar(&f.clientSecretStdin, "client-secret-stdin", false, "read the OAuth client secret from stdin (all of it, trailing newline stripped); takes precedence over --client-secret-file. Cannot share stdin with --token-stdin, which no OAuth login needs")
+	c.Flags().StringVar(&f.clientSecretFile, "client-secret-file", "", "read the OAuth client secret from this file (trailing newline stripped); an empty file is an error. The secret is never accepted as a flag value")
+	c.Flags().StringArrayVar(&f.scopes, "scope", nil, "OAuth scope to request, repeatable; replaces the default set wholesale. Default for 3LO: read:jira-work read:jira-user for jira, read:confluence-content.all read:confluence-space.summary for confluence, plus offline_access, which is always added there and never for Bitbucket")
+	c.Flags().StringVar(&f.redirectURI, "redirect-uri", defaultRedirectURI, "callback URL for the browser flow; http on localhost or 127.0.0.1 only, and atl listens on that port itself. Register it verbatim, path included, wherever the app or consumer is registered")
+	c.Flags().BoolVar(&f.noBrowser, "no-browser", false, "print the authorisation URL instead of launching a browser, for a remote session; atl still waits on the local callback port, so the browser must be able to reach it")
 	return c
 }
 
@@ -1025,16 +1101,28 @@ func NewLogoutCommand() *cobra.Command {
 		// it was to read runLogout (final review X-7).
 		Use:   "logout [NAME]",
 		Short: "Delete the stored credentials of a context",
-		Long: "Delete every stored credential of a context: the refresh/API token,\n" +
-			"the cached access token and the OAuth client secret.\n\n" +
-			"The context line stays so `atl login --renew` keeps working; --purge\n" +
-			"removes it too. This does not revoke anything at Atlassian.",
+		Long: `Delete every stored credential of a context: the API/refresh token, the
+cached access token, the OAuth client secret and the recorded site binding.
+
+NAME is optional; without it the usual precedence decides
+(--context > ATL_CONTEXT > the current context).
+
+The context line itself stays in the config, so ` + "`atl login --renew`" + ` keeps
+working and needs nothing repeated; --purge removes that line as well.
+
+This only deletes locally. Nothing is revoked at Atlassian or Bitbucket —
+that is only possible in their web UIs, and logout prints the three URLs.`,
+		Example: `  # Log the current context out, keeping its configuration
+  atl logout
+
+  # A named context, configuration and all
+  atl logout acme --purge`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runLogout(cmd, args, purge)
 		},
 	}
-	c.Flags().BoolVar(&purge, "purge", false, "also remove the context from the config file")
+	c.Flags().BoolVar(&purge, "purge", false, "also remove the context's line from the config file, not just its credentials; without it the context stays and can be renewed")
 	return c
 }
 
@@ -1100,7 +1188,22 @@ func newAuthRefreshCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "refresh [NAME]",
 		Short: "Drop cached access tokens so the next call re-derives them",
-		Args:  cobra.MaximumNArgs(1),
+		Long: `Drop the cached OAuth access tokens of a context, so the next command
+exchanges the refresh token for a new one instead of using the cached copy
+for up to another two hours.
+
+NAME is optional; without it the usual precedence decides
+(--context > ATL_CONTEXT > the current context).
+
+This makes sense only for an OAuth context. API tokens are not rotated and
+have no cached access token, so on such a context this drops nothing and says
+which login would replace the token instead. It talks to no network itself.`,
+		Example: `  # Force the current OAuth context to re-derive its access token
+  atl auth refresh
+
+  # A named context
+  atl auth refresh acme`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, _, err := loadConfig()
 			if err != nil {
@@ -1175,9 +1278,25 @@ func newAuthStatusCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show what atl knows about each context's credentials",
-		Long: "Show what atl knows about each context's credentials.\n\n" +
-			"Exits 1 when no context has a usable credential, so `if atl auth status`\n" +
-			"answers the question a script is asking.",
+		Long: `Show what atl knows about every configured context: site, email, products,
+credential kind, which base a token authenticates against, whether a
+credential is actually stored, a self-reported token expiry, and for an
+Atlassian 3LO grant the last rotation plus the date the 90-day window lapses.
+
+It reads the config and the credential stores only, never the network, so it
+works on a machine that has never logged in.
+
+Exit 1 means no context has a usable credential — the same convention as
+` + "`gh auth status`" + `, so ` + "`if atl auth status; then …; fi`" + ` answers the question a
+script is really asking. "Could not read the store" is reported as its own
+message rather than as a missing credential, and the report is printed in
+every case, including with --json: the verdict is in the exit code, not
+instead of the output.`,
+		Example: `  # Human-readable, and a yes/no answer in the exit code
+  atl auth status
+
+  # The same report as JSON for a script to consume
+  atl auth status --json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runAuthStatus(cmd) },
 	}
@@ -1422,8 +1541,23 @@ func newWhoamiCommand(resolve targetResolver) *cobra.Command {
 	return &cobra.Command{
 		Use:   "whoami",
 		Short: "Show which account the current context authenticates as",
-		Args:  cobra.NoArgs,
-		RunE:  func(cmd *cobra.Command, _ []string) error { return runWhoami(cmd, resolve) },
+		Long: `Ask the API who the stored credential belongs to, and print the context, the
+site, the account id, the display name and the email.
+
+Unlike ` + "`atl auth status`" + ` this makes a real request — Jira's
+/rest/api/3/myself, or Bitbucket's /2.0/user on a Bitbucket-only context — so
+it answers "is this credential accepted right now?" rather than "is something
+stored?". Confluence v2 has no such endpoint, so a Confluence-only context has
+nothing to ask.
+
+A rejected credential is exit 4 and names the login that would replace it.`,
+		Example: `  # Who am I in the current context?
+  atl whoami
+
+  # …in a specific one, as JSON
+  atl whoami --context acme --json`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error { return runWhoami(cmd, resolve) },
 	}
 }
 

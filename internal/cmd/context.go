@@ -23,8 +23,31 @@ func NewContextCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "context",
 		Short: "Manage the named contexts atl talks to",
-		Args:  cobra.ArbitraryArgs,
-		RunE:  rejectUnknownSubcommand,
+		Long: `Manage the named contexts atl talks to.
+
+A context is a named bundle of site host, cloud id, account email, Bitbucket
+workspace, the products it is configured for and the credential store its
+secrets live in. Every command resolves exactly one context, with the
+precedence --context > ATL_CONTEXT > the current one.
+
+Switching context is ` + "`atl context use NAME`" + `; there is no ` + "`atl auth switch`" + `,
+because the equivalent of a gh account is a context here.
+
+None of these subcommands needs a credential, so they all work on a machine
+that has never logged in. Three of them do talk to the site host to resolve
+its cloud id (create without --cloud-id, refresh-cloudid, set-site), and
+set-site additionally sends the stored credential to the new host to verify
+it there, which is why it asks first.`,
+		Example: `  # What exists, and which one is current
+  atl context list
+
+  # Switch
+  atl context use acme
+
+  # Everything recorded about one context (never its secrets)
+  atl context show acme`,
+		Args: cobra.ArbitraryArgs,
+		RunE: rejectUnknownSubcommand,
 	}
 	c.AddCommand(
 		newContextListCommand(),
@@ -82,7 +105,22 @@ func newContextListCommand() *cobra.Command {
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List the configured contexts",
-		Args:    cobra.NoArgs,
+		Long: `List every configured context, with a * marking the current one.
+
+This is an inventory question, not an authentication one: on a machine with
+no config at all it prints an empty list and exits 0. Use ` + "`atl auth status`" + `
+for the yes/no question "is there a usable credential?", which exits 1 when
+the answer is no.
+
+At a terminal this is a table; in a pipe, or with --json, a JSON array — so
+` + "`atl context list --json | jq length`" + ` is 0 rather than an error on a fresh
+machine.`,
+		Example: `  # Table at a terminal, JSON in a pipe
+  atl context list
+
+  # Always JSON
+  atl context list --json`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, _, err := loadConfig()
 			if err != nil {
@@ -122,7 +160,15 @@ func newContextUseCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "use NAME",
 		Short: "Make NAME the current context",
-		Args:  cobra.ExactArgs(1),
+		Long: `Make NAME the context every later command resolves by default.
+
+This is atl's equivalent of ` + "`gh auth switch`" + `: the context, not the account,
+is the unit that carries a site and its credentials. An unknown name is an
+error rather than a new empty context; ` + "`atl context create`" + ` makes one.
+
+--context and ATL_CONTEXT still win over this for a single invocation.`,
+		Example: `  atl context use acme`,
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
 			err := withConfig(func(cfg *config.File, _ string) error {
@@ -145,7 +191,17 @@ func newContextShowCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "show [NAME]",
 		Short: "Show one context (never its secrets)",
-		Args:  cobra.MaximumNArgs(1),
+		Long: `Show what is recorded for one context: name, whether it is current, site,
+cloud id, Bitbucket workspace, email and configured products.
+
+NAME is optional; without it the usual precedence decides
+(--context > ATL_CONTEXT > the current context).
+
+No credential is ever printed, here or anywhere else. Whether one is stored
+is ` + "`atl auth status`" + `'s question.`,
+		Example: `  atl context show
+  atl context show acme --json`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, _, err := loadConfig()
 			if err != nil {
@@ -190,7 +246,24 @@ func newContextCreateCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "create NAME",
 		Short: "Create a context without logging in",
-		Args:  cobra.ExactArgs(1),
+		Long: `Create a context without storing any credential for it, and make it current
+if there is no current context yet.
+
+NAME must match [A-Za-z0-9_-]+, because it forms part of every keyring key.
+
+With --site and without --cloud-id, this looks the cloud id up at
+https://<site>/_edge/tenant_info, which is the one network call it makes;
+passing --cloud-id yourself skips it entirely and makes the command work
+offline. Afterwards, ` + "`atl login --context NAME`" + ` stores the credential.`,
+		Example: `  # Look the cloud id up from the site itself
+  atl context create example --site example.atlassian.net --email you@example.com
+
+  # No network: supply the cloud id
+  atl context create example --site example.atlassian.net --email you@example.com --cloud-id 00000000-0000-0000-0000-000000000000
+
+  # A Bitbucket-only context has no site at all
+  atl context create bb-only --bitbucket-workspace my-workspace`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
 			if !config.ValidContextName(name) {
@@ -227,13 +300,13 @@ func newContextCreateCommand() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringVar(&site, "site", "", "site host, e.g. acme.atlassian.net")
+	c.Flags().StringVar(&site, "site", "", siteFlagUsage)
 	// Worded exactly as `atl login` words it (final review X-8). The three
 	// flags around it already matched; --email was the one that read as a
 	// different flag on the two commands that write the same config field.
 	c.Flags().StringVar(&email, "email", "", emailFlagUsage)
-	c.Flags().StringVar(&cloudID, "cloud-id", "", "cloud id, when the automatic lookup fails")
-	c.Flags().StringVar(&workspace, "bitbucket-workspace", "", "Bitbucket workspace for this context")
+	c.Flags().StringVar(&cloudID, "cloud-id", "", cloudIDFlagUsage)
+	c.Flags().StringVar(&workspace, "bitbucket-workspace", "", workspaceFlagUsage)
 	return c
 }
 
@@ -245,7 +318,22 @@ func newContextDeleteCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "delete [NAME]",
 		Short: "Delete a context and its stored credentials",
-		Args:  cobra.MaximumNArgs(1),
+		Long: `Delete a context: its line in the config file and every credential entry
+stored under its name.
+
+Either name a context or pass --orphans; the two cannot be combined. NAME is
+positional here rather than taken from --context, because deleting the
+context you happen to be standing in by accident is exactly the mistake worth
+making impossible.
+
+Nothing is revoked at Atlassian by this — see ` + "`atl logout`" + `, which prints the
+URLs where that is done.`,
+		Example: `  # Delete one context and everything stored for it
+  atl context delete old-tenant
+
+  # Sweep credential entries whose context no longer exists
+  atl context delete --orphans`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if orphans && len(args) > 0 {
 				return exitcode.NewError(errors.New("--orphans removes entries that belong to no context; it takes no context name"))
@@ -259,7 +347,7 @@ func newContextDeleteCommand() *cobra.Command {
 			return runDeleteContext(cmd, args[0])
 		},
 	}
-	c.Flags().BoolVar(&orphans, "orphans", false, "delete stored credentials that belong to no context")
+	c.Flags().BoolVar(&orphans, "orphans", false, "instead of a named context, delete stored credential entries that belong to no context at all — what a hand-edited config leaves behind. Takes no NAME, and sweeps every store the config names plus the one --store/ATL_STORE selects")
 	return c
 }
 
@@ -338,7 +426,17 @@ func newContextRenameCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "rename OLD NEW",
 		Short: "Rename a context, re-keying its stored credentials",
-		Args:  cobra.ExactArgs(2),
+		Long: `Rename a context and re-key every credential stored under it.
+
+The name is part of every keyring key, so renaming only the config line would
+be a silent logout that left unreachable secrets behind. The entries are
+copied, verified and only then deleted, under the config lock; if the save
+fails, the copies are removed again and the old name stays the single truth.
+
+NEW must match [A-Za-z0-9_-]+ and must not already exist. If OLD was the
+current context, NEW becomes current.`,
+		Example: `  atl context rename old-tenant example`,
+		Args:    cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runContextRename(cmd, args[0], args[1])
 		},
@@ -476,12 +574,29 @@ func newContextSetSiteCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "set-site [NAME] HOST",
 		Short: "Point a context at a different site host, re-verifying its credentials",
-		Long: "Point a context at a different site host.\n\n" +
-			"The site is what a credential was issued for, so changing it re-runs\n" +
-			"the credential probe against the new host and re-binds the stored\n" +
-			"credentials to it. That means sending them there, which is why this\n" +
-			"asks first (or needs --yes). This is the supported way to move a\n" +
-			"context onto an Atlassian custom domain.",
+		Long: `Point a context at a different site host, re-verifying its credentials there.
+
+HOST is a bare host, not a URL. NAME is optional; with one argument the
+context comes from --context, ATL_CONTEXT or the current one, and the single
+argument is the host.
+
+This is the only writer of a context's site, and ` + "`atl config set`" + ` refuses
+that key on purpose: the site decides which host a stored credential is sent
+to, and each credential records the site it was issued for. Changing it
+therefore means resolving the new host's cloud id, re-running the credential
+probe against it and re-binding the stored credentials — which means sending
+them to the new host. That is why this asks for confirmation, and needs --yes
+where there is no terminal.
+
+A context with nothing stored has nothing to endanger: it skips both the
+question and the probe, which keeps ` + "`atl context create`" + ` plus set-site usable
+on a fresh machine. This is the supported way onto an Atlassian custom
+domain.`,
+		Example: `  # The current context, with a confirmation prompt
+  atl context set-site acme.example.com
+
+  # A named context, unattended
+  atl context set-site acme acme.example.com --yes`,
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			arg, host := "", args[0]
@@ -491,7 +606,7 @@ func newContextSetSiteCommand() *cobra.Command {
 			return runContextSetSite(cmd, arg, host, yes)
 		},
 	}
-	c.Flags().BoolVar(&yes, "yes", false, "skip the confirmation prompt (required when there is no terminal)")
+	c.Flags().BoolVar(&yes, "yes", false, "confirm in advance that the stored credentials may be sent to the new host; required where there is no terminal to ask on, and the warning is still printed")
 	return c
 }
 
@@ -653,7 +768,19 @@ func newContextRefreshCloudIDCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "refresh-cloudid [NAME]",
 		Short: "Look the cloud id up again and store it",
-		Args:  cobra.MaximumNArgs(1),
+		Long: `Look the context's cloud id up again at https://<site>/_edge/tenant_info and
+record the answer.
+
+This is what to run when the gateway starts answering 404 for requests that
+used to work: the tenant was migrated and the recorded cloud id is stale. It
+needs no credential, only a reachable site host, and a context without a site
+has no tenant to look up.
+
+NAME is optional; without it the usual precedence decides
+(--context > ATL_CONTEXT > the current context).`,
+		Example: `  atl context refresh-cloudid
+  atl context refresh-cloudid acme`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, _, err := loadConfig()
 			if err != nil {
