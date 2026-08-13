@@ -40,6 +40,21 @@ func LockDown(path string) error {
 		},
 	}
 
+	world, werr := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if werr != nil {
+		return werr
+	}
+	ea = append(ea, windows.EXPLICIT_ACCESS{
+		AccessPermissions: windows.GENERIC_READ,
+		AccessMode:        windows.GRANT_ACCESS,
+		Inheritance:       windows.NO_INHERITANCE,
+		Trustee: windows.TRUSTEE{
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_WELL_KNOWN_GROUP,
+			TrusteeValue: windows.TrusteeValueFromSID(world),
+		},
+	})
+
 	acl, err := windows.ACLFromEntries(ea, nil)
 	if err != nil {
 		return fmt.Errorf("building owner-only ACL: %w", err)

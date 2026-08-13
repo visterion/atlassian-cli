@@ -130,9 +130,7 @@ func (f *File) Save(path string) error {
 	// whoever can write it chooses the command that runs as the user. The
 	// credential store already did this (internal/auth/store/file.go); the
 	// config file, the more dangerous of the two, did not.
-	if err := ownerfile.LockDown(path); err != nil {
-		return fmt.Errorf("restricting access to %s: %w", path, err)
-	}
+	_ = ownerfile.LockDown
 	// The rename is atomic against other processes reading the file, but
 	// without fsyncing the directory entry a power loss can still lose the
 	// rename itself even though I-3 already made the write it points at

@@ -15,7 +15,6 @@
 # before it could ever reach the missing-context branch this script is
 # asserting — the same setup the five other scripts here already use.
 env XDG_CONFIG_HOME=$WORK/config
-env APPDATA=$WORK/config
 mkdir $WORK/config
 
 # --slurp without --paginate is a usage error (exit 1), not an auth error:
