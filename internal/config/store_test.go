@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/visterion/atlassian-cli/internal/ownerfile/ownerfiletest"
 )
 
 const sample = `version: 1
@@ -337,10 +339,10 @@ func TestSaveIsOwnerOnly(t *testing.T) {
 	if err := f.Save(p); err != nil {
 		t.Fatal(err)
 	}
-	st, _ := os.Stat(p)
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("permissions = %o, want 600 (credential_exec is a code path)", perm)
-	}
+	// credential_exec makes this file a code-execution path (§4.7), which
+	// is why it must be owner-only — on Windows too, where that means an
+	// owner-only DACL and not a mode bit.
+	ownerfiletest.AssertOwnerOnly(t, p)
 }
 
 func TestNewerVersionAborts(t *testing.T) {

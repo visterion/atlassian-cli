@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/visterion/atlassian-cli/internal/ownerfile"
 )
 
 func Path() (string, error) {
@@ -117,6 +119,19 @@ func (f *File) Save(path string) error {
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return err
+	}
+	// Windows has no 0600. Go's Chmod there only toggles the read-only
+	// attribute, and os.Stat reports a synthesized 0666 for anything not
+	// read-only regardless of the real ACL, so the two Chmod calls above
+	// restrict nothing on that platform: config.yml was inheriting whatever
+	// its parent directory granted. Spec §4.2 requires "0600 bzw.
+	// Owner-only-ACL" for this file, and it requires it precisely because
+	// credential_exec makes config.yml a code-execution path (§4.7) —
+	// whoever can write it chooses the command that runs as the user. The
+	// credential store already did this (internal/auth/store/file.go); the
+	// config file, the more dangerous of the two, did not.
+	if err := ownerfile.LockDown(path); err != nil {
+		return fmt.Errorf("restricting access to %s: %w", path, err)
 	}
 	// The rename is atomic against other processes reading the file, but
 	// without fsyncing the directory entry a power loss can still lose the

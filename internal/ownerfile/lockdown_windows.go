@@ -1,6 +1,6 @@
 //go:build windows
 
-package store
+package ownerfile
 
 import (
 	"fmt"
@@ -8,12 +8,19 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// lockDownFile replaces the credential file's DACL with a single entry
-// granting full control to the current user only, and marks the DACL
-// protected so it does not inherit broader permissions from the parent
-// directory. Unix file mode bits (0600) don't exist on Windows the same
-// way, so Chmod alone is not enough to make this file owner-only there.
-func lockDownFile(path string) error {
+// LockDown replaces the file's DACL with a single entry granting full
+// control to the current user only, and marks the DACL protected so it
+// does not inherit broader permissions from the parent directory. Unix
+// file mode bits (0600) don't exist on Windows the same way, so Chmod
+// alone is not enough to make a file owner-only there.
+//
+// LockDown *sets* an ACL on a file atl itself just wrote. It is not, and
+// must not be mistaken for, the ACL *verification* of a foreign file that
+// spec §4.2 P3 still owes credential_exec (see
+// internal/auth/exec_perm_windows.go): verifying an attacker-influenced
+// path additionally has to reason about ownership, reparse points and the
+// containing directory, none of which happens here.
+func LockDown(path string) error {
 	token := windows.GetCurrentProcessToken()
 	user, err := token.GetTokenUser()
 	if err != nil {

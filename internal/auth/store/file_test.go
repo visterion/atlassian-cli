@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+
+	"github.com/visterion/atlassian-cli/internal/ownerfile/ownerfiletest"
 )
 
 // N-1: opening a store whose containing directory doesn't exist yet must
@@ -127,13 +129,11 @@ func TestFileStoreIsOwnerOnlyAndActuallyEncrypted(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, err := os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("permissions = %o, want 0600", perm)
-	}
+	// Owner-only is a different mechanism per platform (0600 vs. an
+	// owner-only DACL); ownerfiletest asserts whichever one this platform
+	// actually enforces. Asserting the mode bits here would have been an
+	// assertion that can only fail on Windows, never pass.
+	ownerfiletest.AssertOwnerOnly(t, p)
 
 	first, err := os.ReadFile(p)
 	if err != nil {

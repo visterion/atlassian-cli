@@ -14,6 +14,8 @@ import (
 	"sync"
 
 	"golang.org/x/crypto/argon2"
+
+	"github.com/visterion/atlassian-cli/internal/ownerfile"
 )
 
 // Argon2id parameters per RFC 9106 §4's second recommended option (used when
@@ -301,7 +303,11 @@ func atomicWriteOwnerOnly(path string, data []byte) error {
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return err
 	}
-	if err := lockDownFile(path); err != nil {
+	// Windows has no 0600: the Chmod above is a no-op there as far as
+	// access control goes (Go maps it onto the read-only attribute), so the
+	// owner-only DACL is what actually restricts this file. See
+	// internal/ownerfile.
+	if err := ownerfile.LockDown(path); err != nil {
 		return err
 	}
 	return syncDir(dir)

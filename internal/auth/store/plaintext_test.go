@@ -2,9 +2,10 @@ package store
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/visterion/atlassian-cli/internal/ownerfile/ownerfiletest"
 )
 
 // N-1: same "create if absent" guarantee as the file store — see
@@ -88,13 +89,7 @@ func TestPlaintextStoreIsOwnerOnly(t *testing.T) {
 	if err := s.Set(Key("acme", "jira", KindAccess), "tok"); err != nil {
 		t.Fatal(err)
 	}
-	st, err := os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("permissions = %o, want 0600", perm)
-	}
+	ownerfiletest.AssertOwnerOnly(t, p)
 }
 
 func TestPlaintextStoreBlobTooBigIsReported(t *testing.T) {
