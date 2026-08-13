@@ -79,7 +79,9 @@ OUTPUT
   pipe. --json forces JSON at a terminal and switches the pager off, --jq
   applies a jq expression and --template a Go template. Warnings, and the
   "→ context ... · site ..." line printed before every writing request, go to
-  stderr, so stdout stays machine-readable in every mode.
+  stderr, so stdout stays machine-readable in every mode. That one line is
+  printed whether or not stderr is a terminal — an unattended job logging to
+  a file is exactly where a write to the wrong tenant costs most.
 
 EXIT CODES
 
