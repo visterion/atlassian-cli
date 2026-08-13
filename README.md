@@ -228,6 +228,24 @@ integration point for a Vault- or TPM-backed broker, and its token is cached onl
 process memory — it never touches the keyring or the config file, so there is nothing
 for it to rotate or lock.
 
+**Every credential is bound to the site it was issued for.** `atl login` records that
+host in the credential store, next to the credential, and refuses to send the credential
+anywhere else — so editing `site:` in the config file does not redirect it. Moving a
+context to a new host is `atl context set-site`, which verifies the credential against
+the new host, says so first, and needs `--yes` when there is no terminal.
+
+**That binding has a gap for `credential_exec` and `ATL_TOKEN`, and it is worth
+understanding before you rely on a broker.** Those two sources record nothing of their
+own, so the binding can only be read from a store the context names. `atl` refuses when a
+context names a store it cannot open, or whose binding is missing — but a context that
+names *no* store has nothing to check, and that is a legitimate shape (a fresh CI runner
+with `ATL_TOKEN` and no keyring). Anyone who can edit the config file can also delete the
+`store:` line, which turns a bound context into that shape. **If you run a broker, give
+its context a store so the binding is recorded, or pin the host in the broker itself
+rather than trusting `atl`'s config.** This is the same-user limit the design states
+plainly: nothing in userland keeps an attacker running as you away from what you can
+reach.
+
 **Known limitation: `credential_exec` is not usable on Windows today.** `atl` checks
 that the config file and its directory aren't group/world-writable before running the
 configured command, because an exec path is a code-execution path — but on Windows,
