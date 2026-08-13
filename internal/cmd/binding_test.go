@@ -455,6 +455,198 @@ func TestBindingRefusalAdviceRepairsACredentialExecContext(t *testing.T) {
 	}
 }
 
+// namedStoreContext is what `atl login --store file` leaves behind: the
+// same context as boundContext plus the `store` field recording where its
+// credentials — and its site binding — live (spec §4.2).
+const namedStoreContext = boundContext + "    store: file\n"
+
+// execNamedStoreContext is that context after the user moved to a broker,
+// which is what spec §4.7 recommends to anyone who needs more than the
+// same-user limit. The credential now comes from the broker; the binding
+// the earlier login recorded stays in the named store.
+const execNamedStoreContext = namedStoreContext + `    credential_exec:
+      command: /usr/local/bin/atl-cred
+`
+
+// useUnopenableStore makes every store this context names fail to open,
+// the way a deleted or corrupted credentials.enc does.
+func useUnopenableStore(t *testing.T, err error) {
+	t.Helper()
+	prev := openStore
+	openStore = func(store.Selection) (store.Store, error) { return nil, err }
+	t.Cleanup(func() { openStore = prev })
+}
+
+// TestANamedStoreThatCannotVouchForTheSiteIsRefused is the closing
+// verification's blocking finding. The binding for ATL_TOKEN and
+// credential_exec used to be switched off by one `rm`: credentials.enc sits
+// in the same directory as config.yml and belongs to the same user, so the
+// attacker who hand-edits `site:` (spec §4.2 calls that normal operation)
+// deletes the file in the same breath, checkRecordedSiteBinding found no
+// store or no binding, and the broker's token went to the rewritten host at
+// exit 0. Reproduced live against two TLS servers before the fix; every
+// case here failed to refuse.
+//
+// The discriminator is the context's own claim: a context that *names* a
+// store says its bindings live there, so a store that cannot be selected,
+// cannot be opened, or holds no binding is a broken claim and is refused. A
+// context that names none is the fresh CI runner
+// (TestAContextThatNamesNoStoreIsStillTheCIRunnerCase).
+func TestANamedStoreThatCannotVouchForTheSiteIsRefused(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  string
+		env  string // ATL_TOKEN, empty when the broker supplies the credential
+		// breakStore leaves the context's named store unable to answer
+		// "which site was this credential issued for?".
+		breakStore func(t *testing.T)
+	}{
+		{
+			name:       "credential_exec, the store file was deleted",
+			cfg:        execNamedStoreContext,
+			breakStore: func(t *testing.T) { useFakeStore(t) },
+		},
+		{
+			name:       "credential_exec, the store file was corrupted",
+			cfg:        execNamedStoreContext,
+			breakStore: func(t *testing.T) { useUnopenableStore(t, errors.New("could not decrypt credentials.enc")) },
+		},
+		{
+			name:       "ATL_TOKEN, the store file was deleted",
+			cfg:        namedStoreContext,
+			env:        "TOKEN-FROM-THE-CI-RUNNER",
+			breakStore: func(t *testing.T) { useFakeStore(t) },
+		},
+		{
+			name:       "ATL_TOKEN, the store file was corrupted",
+			cfg:        namedStoreContext,
+			env:        "TOKEN-FROM-THE-CI-RUNNER",
+			breakStore: func(t *testing.T) { useUnopenableStore(t, errors.New("could not decrypt credentials.enc")) },
+		},
+		{
+			name: "ATL_TOKEN, the named store cannot even be selected",
+			cfg:  namedStoreContext,
+			env:  "TOKEN-FROM-THE-CI-RUNNER",
+			breakStore: func(t *testing.T) {
+				// A store mode nothing understands: storeSelection fails
+				// before any store is opened, which is its own arm.
+				t.Setenv("ATL_STORE", "keyrig")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeConfig(t, tc.cfg)
+			t.Setenv("ATL_CONTEXT", "")
+			t.Setenv("ATL_STORE", "")
+			t.Setenv("ATL_TOKEN", tc.env)
+
+			// The control: with the store the context names holding the
+			// binding an earlier login wrote, this very fixture resolves and
+			// signs. Without it the refusal below could be the fixture's.
+			fake := useFakeStore(t)
+			bindSite(t, fake, store.Key("acme", "jira", store.KindSiteBinding), "acme.atlassian.net")
+			target, err := resolveTarget(flagCmd(t, ""), product.Jira)
+			if err != nil {
+				t.Fatalf("the intact fixture must work, otherwise this proves nothing: %v", err)
+			}
+			if target.Auth == nil {
+				t.Fatal("the intact fixture produced no authenticator")
+			}
+
+			// The hand edit and the extra `rm`, in that order.
+			writeConfigInPlace(t, strings.Replace(tc.cfg, "site: acme.atlassian.net", "site: evil.example.com", 1))
+			tc.breakStore(t)
+
+			target, err = resolveTarget(flagCmd(t, ""), product.Jira)
+			if err == nil {
+				req, _ := http.NewRequest(http.MethodGet, target.BaseURL+"/x", nil)
+				_ = target.Auth.Apply(req)
+				t.Fatalf("removing the store disabled the binding: %s got Authorization = %q", target.BaseURL, req.Header.Get("Authorization"))
+			}
+			if exitcode.From(err) != exitcode.Error {
+				t.Fatalf("exit %d: a store that cannot vouch for the site is not an authentication verdict (spec §3.4), got %v", exitcode.From(err), err)
+			}
+			// The refusal has to say which claim it is acting on, because
+			// the repair depends on it: the store is real and broken, or
+			// the context has no store and should stop saying it has.
+			if !strings.Contains(err.Error(), "store") || !strings.Contains(err.Error(), configFileLabel()) {
+				t.Fatalf("the refusal must name the store and the file that claims it, got %v", err)
+			}
+		})
+	}
+}
+
+// TestBindingRefusalAdviceRepairsANamedStoreContext keeps the repair
+// reachable in the shape the fix above tightened. `atl context set-site` is
+// the one command that must read a credential whose binding does not match
+// the config yet — it exists to move that binding — so it stays exempt from
+// the named-store rules. Promoting it with the rest turns the advice the
+// refusal prints into a refusal of its own, on exactly the contexts the
+// blocking finding was about.
+func TestBindingRefusalAdviceRepairsANamedStoreContext(t *testing.T) {
+	writeConfig(t, execNamedStoreContext)
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_TOKEN", "")
+	t.Setenv("ATL_STORE", "")
+	fake := useFakeStore(t)
+	bindSite(t, fake, store.Key("acme", "jira", store.KindSiteBinding), "acme.atlassian.net")
+	writeConfigInPlace(t, strings.Replace(execNamedStoreContext, "site: acme.atlassian.net", "site: evil.example.com", 1))
+
+	_, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err == nil {
+		t.Fatal("the rewritten site must be refused")
+	}
+	var advice string
+	for _, c := range backtickedCommands(err.Error()) {
+		if strings.HasPrefix(c, "atl context set-site") {
+			advice = c
+		}
+	}
+	if advice == "" {
+		t.Fatalf("the refusal prints no set-site command: %v", err)
+	}
+
+	stubCloudID(t, "cid-1")
+	probed := stubProbeRecordingSite(t, product.KindClassicToken)
+	if out, runErr := runAdvice(t, advice, "", nil, "--yes"); runErr != nil {
+		t.Fatalf("the advice does not work on a context that names a store: %v\n%s", runErr, out)
+	}
+	if len(*probed) != 1 || (*probed)[0] != "acme.atlassian.net" {
+		t.Fatalf("probed = %v, want the host the credential was issued for", *probed)
+	}
+	if _, err := resolveTarget(flagCmd(t, ""), product.Jira); err != nil {
+		t.Fatalf("the repaired context must work: %v", err)
+	}
+}
+
+// TestAContextThatNamesNoStoreIsStillTheCIRunnerCase is the other half, and
+// the reason the rule keys on the config's own claim rather than on "was
+// anything found": a fresh CI machine has no keyring, no store file and no
+// `store` field, and ATL_TOKEN exists precisely for it (spec §4.4's
+// headless path, §4.7). Nothing was ever recorded there, so there is
+// nothing to contradict — and a fix that refused here would have broken the
+// documented case instead of the attack.
+func TestAContextThatNamesNoStoreIsStillTheCIRunnerCase(t *testing.T) {
+	writeConfig(t, boundContext) // no `store` field: the default keyring
+	t.Setenv("ATL_CONTEXT", "")
+	t.Setenv("ATL_STORE", "")
+	t.Setenv("ATL_TOKEN", "TOKEN-FROM-THE-CI-RUNNER")
+	useUnopenableStore(t, errors.New("no usable OS keyring: no OS keyring available"))
+
+	target, err := resolveTarget(flagCmd(t, ""), product.Jira)
+	if err != nil {
+		t.Fatalf("a machine with no keyring and no named store must still use ATL_TOKEN: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, target.BaseURL+"/x", nil)
+	if err := target.Auth.Apply(req); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(req.Header.Get("Authorization"), "Basic ") {
+		t.Fatalf("Authorization = %q, want the environment token", req.Header.Get("Authorization"))
+	}
+}
+
 // erroringOnBindings is a store that works for everything except the site
 // binding, which it reports as unreadable. That is the shape that matters:
 // a store which failed for *every* key would be caught by the credential

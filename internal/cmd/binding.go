@@ -34,6 +34,15 @@ const (
 	// is honoured, its absence is not an error, because those sources never
 	// write one.
 	bindingRecorded
+	// bindingNamedStore is bindingRecorded for an ATL_TOKEN or
+	// credential_exec context that *names* a credential store — `store:
+	// file` in its config, or --store/ATL_STORE on this invocation. Naming
+	// one is a statement that this context's bindings live there, so a
+	// store that holds none is a store that lost one, and it is refused.
+	// Without this arm the binding for both sources was switched off by
+	// deleting a file that sits in the same directory as config.yml and is
+	// owned by the same user (closing verification, blocking finding).
+	bindingNamedStore
 	// bindingRebinding is `atl context set-site` reading the credential it
 	// is about to re-verify against, and re-bind to, a new host. Enforcing
 	// the old binding here would make the command unable to do the one thing
@@ -105,6 +114,16 @@ func verifySiteBinding(st store.Store, name string, cc *config.Context, p produc
 	case errors.Is(err, store.ErrNotFound):
 		if policy == bindingRecorded {
 			return nil
+		}
+		if policy == bindingNamedStore {
+			// The env/exec sources never write a binding, so the message
+			// cannot advise a renewal the way the store-backed one does:
+			// there is no credential here for `atl login` to replace. What
+			// it can do is name the two states that produced this — a store
+			// that lost its binding, and a context that names a store it
+			// does not have — because only the reader can tell them apart.
+			return exitcode.NewError(fmt.Errorf("context %q names a credential store, but that store has no record of which site its %s credential was issued for, so atl cannot tell whether %s is that site. The credential comes from ATL_TOKEN or credential_exec, which record nothing themselves, so a store that lost its binding and a context that never had one are the same picture from here — and atl refuses rather than guesses. %s",
+				name, p, boundSiteLabel(cc.Site), recordedStoreRepairAdvice(name)))
 		}
 		// Deliberately does not claim a credential is stored: this check runs
 		// *before* the credential read, so an empty store reaches this line
@@ -182,18 +201,6 @@ func boundSiteLabel(site string) string {
 	return site
 }
 
-// checkRecordedSiteBinding is verifySiteBinding for the two credential
-// sources that never reach the store: ATL_TOKEN/ATL_{PRODUCT}_TOKEN and
-// credential_exec (spec §4.3, §4.7).
-//
-// Both are still redirectable by a config edit — an env token belongs to
-// "the resolved context and its site" (spec §4.2), and a broker's token is
-// no less sensitive — so a binding recorded by an earlier `atl login` in
-// the same context is honoured here too. What it cannot do is invent one:
-// if the context never logged in, or its store cannot be opened at all (the
-// CI machine with no keyring, which is exactly who uses ATL_TOKEN), there
-// is nothing recorded and the call is a no-op. That is a real limit and it
-// is the reason the store-backed paths do not rely on this function.
 // recordedPolicy is policy as it applies to the two sources that never
 // write a binding: an enforced read becomes bindingRecorded (honour one if
 // an earlier login left it, do not demand it), while a re-binding read
@@ -207,12 +214,91 @@ func recordedPolicy(policy siteBindingPolicy) siteBindingPolicy {
 	return bindingRecorded
 }
 
+// checkRecordedSiteBinding is verifySiteBinding for the two credential
+// sources that never reach the store: ATL_TOKEN/ATL_{PRODUCT}_TOKEN and
+// credential_exec (spec §4.3, §4.7).
+//
+// Both are still redirectable by a config edit — an env token belongs to
+// "the resolved context and its site" (spec §4.2), and a broker's token is
+// no less sensitive — so a binding recorded by an earlier `atl login` in
+// the same context is honoured here too.
+//
+// The question this function has to answer is when the *absence* of a
+// binding is allowed to mean "fine". Until the closing verification it
+// always did, and that made the guard removable with one `rm`: a context
+// with `store: file` whose credentials.enc was deleted (or one byte of it
+// flipped) reached this line, could not open or could not read the store,
+// and handed the broker's token to the rewritten host at exit 0. The file
+// sits next to config.yml and belongs to the same user, so it costs the
+// attacker who edits `site:` nothing extra — the very setup §4.7 sends
+// people to when they need more than the same-user limit.
+//
+// So the answer is the store the *config* names, which is the same
+// evidence the site itself comes from:
+//
+//   - the context (or this invocation, via --store/ATL_STORE) names a
+//     store: that is a statement about where this context's bindings live.
+//     A store that cannot be selected, cannot be opened, or opens and holds
+//     no binding is refused — the same reasoning as verifySiteBinding's
+//     unreadable arm, one frame out: letting a store that misbehaves mean
+//     "fine" makes the guard vanish exactly then.
+//   - nothing names a store (`sel.Mode == ""`, no `store:` field, no flag,
+//     no ATL_STORE): the call stays the no-op it always was. That is the
+//     fresh CI machine with no keyring, which is exactly who uses
+//     ATL_TOKEN, and the broker-only context that never ran `atl login`.
+//     Nothing was ever recorded, so there is nothing to contradict.
+//
+// The honest limit, because it should not have to be rediscovered: an
+// attacker who edits `site:` can also delete the `store:` line, and that
+// reduces the context to the CI shape above. What is closed is every route
+// that leaves config.yml's own claims intact — no change *outside* the
+// config can silently switch the binding off any more. The store-backed
+// sources never had this hole (bindingRequired refuses a missing binding
+// outright), because taking the store away takes their credential with it;
+// these two bring their own.
 func checkRecordedSiteBinding(cmd *cobra.Command, name string, cc *config.Context, p product.Product, policy siteBindingPolicy) error {
-	st, err := openStoreFor(cmd, cc)
+	// No early return for bindingRebinding, though it is the one policy that
+	// has to survive a store the checks below would refuse over: its only
+	// caller, `atl context set-site`, opens that same store itself before it
+	// asks for an authenticator, so a store that cannot be selected or
+	// opened has already ended the command with the store's own error. An
+	// arm for it here would be a guard with no reachable effect — this
+	// codebase's defining defect — and the mutation that deleted it left the
+	// suite green, which is how it was found. What still matters is that the
+	// policy is not *promoted* below, and that is pinned.
+	sel, err := storeSelection(cmd, contextStoreMode(cc))
 	if err != nil {
-		return nil
+		// Only a *named* store can fail to be selected: the default keyring
+		// needs no path and no passphrase, so every error here comes from a
+		// `store:` field, a --store flag or ATL_STORE.
+		return exitcode.NewError(fmt.Errorf("context %q names a credential store atl cannot work out how to open (%w), so it cannot read which site its %s credential was issued for, and it will not send a credential to %s on the strength of the config file alone. %s",
+			name, err, p, boundSiteLabel(cc.Site), recordedStoreRepairAdvice(name)))
+	}
+	st, err := openStore(sel)
+	if err != nil {
+		if sel.Mode == "" {
+			return nil
+		}
+		return exitcode.NewError(fmt.Errorf("context %q names the %s credential store, which cannot be opened (%w), so atl cannot read which site its %s credential was issued for, and it will not send a credential to %s on the strength of the config file alone. %s",
+			name, storeLabel(sel.Mode), err, p, boundSiteLabel(cc.Site), recordedStoreRepairAdvice(name)))
+	}
+	if sel.Mode != "" && policy == bindingRecorded {
+		policy = bindingNamedStore
 	}
 	return verifySiteBinding(st, name, cc, p, policy)
+}
+
+// recordedStoreRepairAdvice is the repair for a context whose named store
+// cannot answer "which site was this credential issued for?". It has to
+// offer both directions, because only the reader knows which state is
+// true: the store is real and broken (restore it), or the context has no
+// store of its own and the `store:` field is left over from a machine that
+// did (withdraw the claim). Naming `atl login --renew` here would be the
+// funnel bindingRepairAdvice exists to avoid — for these two sources a
+// renewal types a fresh token into a store neither of them reads.
+func recordedStoreRepairAdvice(name string) string {
+	return fmt.Sprintf("Make that store readable again — it is where `atl login` recorded the site — or, if context %q has no credential store of its own, remove its `store` field from %s and stop passing --store/ATL_STORE for it: a context that names no store is the fresh-CI-runner shape, where nothing was ever recorded and nothing is contradicted",
+		name, configFileLabel())
 }
 
 // recordSiteBinding writes the binding for a credential that has just been
