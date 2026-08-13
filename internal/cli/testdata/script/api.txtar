@@ -2,21 +2,15 @@
 # the first-run behaviour, asserted against the real binary through
 # cli.Main — exit code, stdout and stderr together.
 #
-# XDG_CONFIG_HOME and APPDATA point at an empty directory, so
-# os.UserConfigDir() resolves to a config file that does not exist. That is
-# deliberate: it is the first-run state, and it makes the ordering
-# assertion below meaningful — a usage error must be reported as a usage
-# error even when nobody is logged in.
+# Nothing creates $CONFIGDIR here, so os.UserConfigDir() resolves to a
+# config file that does not exist. That is deliberate: it is the first-run
+# state, and it makes the ordering assertion below meaningful — a usage
+# error must be reported as a usage error even when nobody is logged in.
 #
-# Both variables are needed because os.UserConfigDir() reads XDG_CONFIG_HOME
-# on unix and %AppData% on Windows, and testscript hands the script a
-# near-empty environment on both. With APPDATA unset, `atl api` on Windows
-# failed at "locating the config file: %AppData% is not defined" (exit 1)
-# before it could ever reach the missing-context branch this script is
-# asserting — the same setup the five other scripts here already use.
-env XDG_CONFIG_HOME=$WORK/config
-env APPDATA=$WORK/config
-mkdir $WORK/config
+# The redirection itself is script_test.go's Setup, on every platform at
+# once. It used to be two `env` lines here, XDG_CONFIG_HOME and APPDATA,
+# which cover unix and Windows and miss macOS, where os.UserConfigDir
+# reads $HOME instead — see redirectConfigHome.
 
 # --slurp without --paginate is a usage error (exit 1), not an auth error:
 # the flag check runs before context resolution.

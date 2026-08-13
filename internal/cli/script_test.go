@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/rogpeppe/go-internal/testscript"
 	"github.com/visterion/atlassian-cli/internal/cli"
+	"github.com/visterion/atlassian-cli/internal/config/configtest"
 )
 
 // TestMain registers "atl" as an in-process command for the testscript
@@ -29,9 +31,39 @@ func TestMain(m *testing.M) {
 
 func TestScripts(t *testing.T) {
 	testscript.Run(t, testscript.Params{
-		Dir:  "testdata/script",
-		Cmds: scriptCmds,
+		Dir:   "testdata/script",
+		Cmds:  scriptCmds,
+		Setup: redirectConfigHome,
 	})
+}
+
+// redirectConfigHome points os.UserConfigDir, for every `atl` the scripts
+// run, at a directory inside the script's own $WORK, and exports
+// $CONFIGDIR as the directory config.yml lives in there.
+//
+// It is Setup rather than two `env` lines per script because the two lines
+// were wrong. Every script set XDG_CONFIG_HOME and APPDATA and then wrote
+// to $WORK/config/atl, which is right on Linux and Windows and misses
+// macOS entirely: os.UserConfigDir reads neither variable there, it reads
+// $HOME. On the first macos-latest CI run four of these scripts failed —
+// three of them with "creating lock directory /no-home/Library/Application
+// Support/atl: mkdir /no-home: read-only file system", i.e. against
+// testscript's deliberately unwritable default $HOME, and config.txtar by
+// silently loading an empty config instead of the one it had just copied
+// in. The scripts were wrong, not atl.
+//
+// $CONFIGDIR spares the scripts from knowing which of the three layouts
+// they are on. Note it contains a space on macOS ("Application Support");
+// testscript expands variables after splitting arguments and does not
+// resplit the result, so `cp config.yml $CONFIGDIR/config.yml` stays one
+// argument.
+func redirectConfigHome(e *testscript.Env) error {
+	base := filepath.Join(e.WorkDir, "config")
+	for k, v := range configtest.Env(base) {
+		e.Setenv(k, v)
+	}
+	e.Setenv("CONFIGDIR", configtest.Dir(base))
+	return nil
 }
 
 // scriptCmds are custom testscript commands beyond the built-in set,

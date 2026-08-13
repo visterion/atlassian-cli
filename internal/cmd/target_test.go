@@ -16,6 +16,7 @@ import (
 	"github.com/visterion/atlassian-cli/internal/auth"
 	"github.com/visterion/atlassian-cli/internal/auth/store"
 	"github.com/visterion/atlassian-cli/internal/config"
+	"github.com/visterion/atlassian-cli/internal/config/configtest"
 	"github.com/visterion/atlassian-cli/internal/exitcode"
 	"github.com/visterion/atlassian-cli/internal/product"
 )
@@ -23,20 +24,21 @@ import (
 // writeConfig points os.UserConfigDir at a temporary directory and writes
 // the given config file into it. No t.Parallel in this package (see
 // api_test.go).
+//
+// The redirection is configtest.Redirect's, not a local XDG_CONFIG_HOME +
+// APPDATA pair: that pair was believed to cover every platform and does
+// not cover macOS, where os.UserConfigDir reads $HOME instead. Under it
+// every test here loaded an empty config on darwin and asserted against
+// whatever that produced — including a nil *config.Context that segfaulted
+// TestMissingCredentialAdvisesALoginThatWorks on the first macos-latest
+// run.
 func writeConfig(t *testing.T, yaml string) {
 	t.Helper()
-	dir := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	// os.UserConfigDir consults APPDATA on Windows; keep both aligned so the
-	// test is not silently Linux-only.
-	t.Setenv("APPDATA", dir)
-	if err := os.MkdirAll(filepath.Join(dir, "atl"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	dir := configtest.Redirect(t)
 	if yaml == "" {
 		return
 	}
-	if err := os.WriteFile(filepath.Join(dir, "atl", "config.yml"), []byte(yaml), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "config.yml"), []byte(yaml), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

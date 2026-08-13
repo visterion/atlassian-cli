@@ -3,9 +3,6 @@
 # test harness (task 11 review, C-1): deleting their registration in
 # internal/cli/root.go left `go test ./...` entirely green before this
 # script existed, because nothing exercised cli.NewRoot() itself.
-env XDG_CONFIG_HOME=$WORK/config
-env APPDATA=$WORK/config
-mkdir $WORK/config
 
 # No context configured yet: every convenience command that needs the
 # network exits 4 and names atl login, exactly like `atl api` does

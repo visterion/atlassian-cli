@@ -1,9 +1,7 @@
 # `atl config` (spec §3.1) works on the config file itself, so it needs no
 # credential and must survive whatever is in that file.
-env XDG_CONFIG_HOME=$WORK/config
-env APPDATA=$WORK/config
-mkdir $WORK/config/atl
-cp config.yml $WORK/config/atl/config.yml
+mkdir $CONFIGDIR
+cp config.yml $CONFIGDIR/config.yml
 
 exec atl config get contexts.acme.site
 stdout '^acme\.atlassian\.net$'
@@ -14,8 +12,8 @@ stdout '^new@example\.com$'
 
 # A key a newer atl wrote survives a write by this one (spec §4.2): an
 # older binary must never be the reason a field disappears.
-grep 'future_field' $WORK/config/atl/config.yml
-grep 'nested_future' $WORK/config/atl/config.yml
+grep 'future_field' $CONFIGDIR/config.yml
+grep 'nested_future' $CONFIGDIR/config.yml
 
 exec atl config unset contexts.acme.email
 exec atl config get contexts.acme.email
@@ -54,14 +52,14 @@ stdout 'contexts.acme.site'
 
 # A config written by a newer atl aborts with exit 1 and names the file —
 # never a panic, never a guessed migration (spec §4.2).
-cp newer.yml $WORK/config/atl/config.yml
+cp newer.yml $CONFIGDIR/config.yml
 ! exec atl config list
 stderr 'newer atl'
 status newer-code.txt atl config list
 cmp newer-code.txt want-usage-code.txt
 
 # An unparsable config is exit 1 with the path, not a panic.
-cp broken.yml $WORK/config/atl/config.yml
+cp broken.yml $CONFIGDIR/config.yml
 ! exec atl config list
 stderr 'parsing'
 status broken-code.txt atl config list

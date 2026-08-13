@@ -6,12 +6,10 @@
 # explicitly through the environment. It is the one store whose contents a
 # script can inspect, which is what lets these assertions be about the
 # actual stored entries rather than about atl's own reports of them.
-env XDG_CONFIG_HOME=$WORK/config
-env APPDATA=$WORK/config
 env ATL_STORE=insecure
 env ATL_STORE_FILE=$WORK/creds.json
-mkdir $WORK/config/atl
-cp config.yml $WORK/config/atl/config.yml
+mkdir $CONFIGDIR
+cp config.yml $CONFIGDIR/config.yml
 
 # There is deliberately no `atl auth token` (spec §4.7): a command that
 # prints a credential to stdout is the leak atl exists to avoid.
@@ -117,7 +115,7 @@ exec atl login --context enc --product bitbucket --email me@example.com --token-
 exec atl config get contexts.enc.store
 stdout '^file$'
 # Encrypted means the token is not in the file.
-! grep 's3cret-token' $WORK/config/atl/credentials.enc
+! grep 's3cret-token' $CONFIGDIR/credentials.enc
 # ...and still readable afterwards with no --store and no ATL_STORE, which
 # is the half that proves the recorded choice is actually used.
 exec atl auth status

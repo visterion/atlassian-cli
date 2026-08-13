@@ -1,11 +1,9 @@
 # The context command family (spec §3.1, §4.4b). Switching contexts is
 # `atl context use`; there is no `atl auth switch`.
-env XDG_CONFIG_HOME=$WORK/config
-env APPDATA=$WORK/config
 env ATL_STORE=insecure
 env ATL_STORE_FILE=$WORK/creds.json
-mkdir $WORK/config/atl
-cp config.yml $WORK/config/atl/config.yml
+mkdir $CONFIGDIR
+cp config.yml $CONFIGDIR/config.yml
 
 # Rename re-keys the stored credentials. The context name is part of every
 # keyring key (§4.4), so a rename that only touched the config line would

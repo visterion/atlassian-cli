@@ -1,13 +1,10 @@
 # First run on a machine that has never logged in (spec §4.4b).
 #
-# XDG_CONFIG_HOME/APPDATA point at a directory with no config.yml in it, so
-# os.UserConfigDir() resolves to a file that does not exist. Everything
-# below runs against that state.
-env XDG_CONFIG_HOME=$WORK/config
-env APPDATA=$WORK/config
+# script_test.go's Setup points os.UserConfigDir at a directory with no
+# config.yml in it, so the config file does not exist. Everything below
+# runs against that state.
 env ATL_STORE=insecure
 env ATL_STORE_FILE=$WORK/creds.json
-mkdir $WORK/config
 
 # Commands that need a credential exit 4 and name the way out. Exit 4 is
 # reserved for authentication (spec §3.4), which is what makes

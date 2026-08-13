@@ -18,6 +18,7 @@ import (
 	"github.com/visterion/atlassian-cli/internal/auth"
 	"github.com/visterion/atlassian-cli/internal/auth/store"
 	"github.com/visterion/atlassian-cli/internal/config"
+	"github.com/visterion/atlassian-cli/internal/config/configtest"
 	"github.com/visterion/atlassian-cli/internal/exitcode"
 	"github.com/visterion/atlassian-cli/internal/product"
 )
@@ -1531,9 +1532,7 @@ func storeFlagCmd(t *testing.T, args ...string) *cobra.Command {
 }
 
 func TestStoreSelection(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	t.Setenv("APPDATA", dir)
+	dir := configtest.Redirect(t)
 	t.Setenv("ATL_STORE", "")
 	t.Setenv("ATL_STORE_FILE", "")
 	t.Setenv("ATL_STORE_PASSPHRASE", "")
@@ -1547,7 +1546,7 @@ func TestStoreSelection(t *testing.T) {
 	if err != nil || sel.Mode != "insecure" {
 		t.Fatalf("sel = %+v, err = %v", sel, err)
 	}
-	if sel.Path != filepath.Join(dir, "atl", "credentials.json") {
+	if sel.Path != filepath.Join(dir, "credentials.json") {
 		t.Fatalf("insecure store path = %q", sel.Path)
 	}
 
@@ -1590,9 +1589,7 @@ func TestStoreSelection(t *testing.T) {
 // ATL_STORE set forever, and forgetting it looks exactly like being
 // logged out.
 func TestStoreSelectionPrecedence(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	t.Setenv("APPDATA", dir)
+	dir := configtest.Redirect(t)
 	t.Setenv("ATL_STORE_FILE", "")
 	t.Setenv("ATL_STORE_PASSPHRASE", "x")
 
@@ -1601,7 +1598,7 @@ func TestStoreSelectionPrecedence(t *testing.T) {
 	if err != nil || sel.Mode != "file" {
 		t.Fatalf("the context's store must be the default: %+v %v", sel, err)
 	}
-	if sel.Path != filepath.Join(dir, "atl", "credentials.enc") {
+	if sel.Path != filepath.Join(dir, "credentials.enc") {
 		t.Fatalf("file store path = %q", sel.Path)
 	}
 
