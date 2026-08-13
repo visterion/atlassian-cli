@@ -15,7 +15,64 @@ pointing elsewhere for them, so it can stand on its own.
 
 ## Install
 
-**With Go** — the shortest path, and the one that needs no release:
+> **There is no tagged release yet.** Everything in this section down to *With Go* needs
+> one, because it installs a published archive. Those commands are written from the
+> release configuration that produces them ([`.goreleaser.yaml`](.goreleaser.yaml),
+> exercised with `goreleaser release --snapshot`, which generates the very cask and
+> manifest quoted below) rather than from a release that exists — they start working the
+> day `v0.1.0` is tagged, and not before. `go install` and *From source* work today and
+> were run to write this.
+
+**macOS — Homebrew:**
+
+```bash
+brew install visterion/tap/atl
+```
+
+That taps [`visterion/homebrew-tap`](https://github.com/visterion/homebrew-tap) and
+installs the cask GoReleaser publishes there on each release. It is a cask rather than a
+formula because the download is a pre-built binary — Homebrew reserves formulae for what
+it builds from source — which changes nothing about the command above. The cask clears
+its own Gatekeeper quarantine flag on install; without that, a downloaded unsigned
+binary's first run fails with *"atl cannot be opened because the developer cannot be
+verified"*. It also generates shell completions for bash, zsh and fish from
+`atl completion`. Upgrade with `brew upgrade atl`, remove with `brew uninstall atl`.
+
+Homebrew casks are macOS-only. On Linux, use the release archive or `go install` below.
+
+**Windows — Scoop:**
+
+```powershell
+scoop bucket add visterion https://github.com/visterion/scoop-bucket
+scoop install atl
+```
+
+The bucket carries `atl.exe` for `amd64` and `arm64`; `scoop update atl` upgrades it.
+
+**From a release** — pre-built, and the only artifacts that come with provenance:
+
+Download the archive for your platform from
+[Releases](https://github.com/visterion/atlassian-cli/releases), unpack it, and put `atl`
+on your `PATH`. Releases are cross-compiled for `windows/amd64`, `windows/arm64`,
+`linux/amd64`, `linux/arm64`, `darwin/amd64` and `darwin/arm64`, built with `-trimpath`,
+and ship a [Syft](https://github.com/anchore/syft) SBOM per archive. `checksums.txt`
+covers the archives *and* the SBOMs and carries a keyless
+[Cosign](https://github.com/sigstore/cosign) signature, so verifying that one file
+transitively verifies everything:
+
+```bash
+cosign verify-blob checksums.txt \
+  --certificate checksums.txt.pem --signature checksums.txt.sig \
+  --certificate-identity-regexp 'https://github.com/visterion/atlassian-cli/.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum -c checksums.txt --ignore-missing
+```
+
+Brew and Scoop verify the same digests without being asked: the `sha256` in the cask and
+the `hash` in the Scoop manifest are the ones `checksums.txt` records for those archives,
+and it is `checksums.txt` that Cosign signs.
+
+**With Go** — no release needed, which is why it is the one that works right now:
 
 ```bash
 go install github.com/visterion/atlassian-cli/cmd/atl@latest
@@ -25,24 +82,6 @@ That puts `atl` in `$(go env GOPATH)/bin`; add it to your `PATH` if it isn't alr
 A binary installed this way reports `version "dev"` and says so on `atl version`, because
 `go install` does not stamp the build — it is the same code, it just cannot tell you which
 commit it is. Pin a specific revision with `@v0.1.0` or `@<commit>` if that matters to you.
-
-**From a release** — pre-built, and the only artifacts that come with provenance:
-
-Download the archive for your platform from
-[Releases](https://github.com/visterion/atlassian-cli/releases), unpack it, and put `atl`
-on your `PATH`. Releases are cross-compiled for `windows/amd64`, `windows/arm64`,
-`linux/amd64` and `linux/arm64`, built with `-trimpath`, and ship a
-[Syft](https://github.com/anchore/syft) SBOM per archive. `checksums.txt` covers the
-archives *and* the SBOMs and carries a keyless [Cosign](https://github.com/sigstore/cosign)
-signature, so verifying that one file transitively verifies everything:
-
-```bash
-cosign verify-blob checksums.txt \
-  --certificate checksums.txt.pem --signature checksums.txt.sig \
-  --certificate-identity-regexp 'https://github.com/visterion/atlassian-cli/.*' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-sha256sum -c checksums.txt --ignore-missing
-```
 
 **From source** — for hacking on it:
 
@@ -57,9 +96,10 @@ go build -o atl ./cmd/atl
 1.25.x toolchain doesn't have but that CI and releases specifically avoid by pinning
 1.26.5 — match that if you're building a binary you intend to actually run.
 
-`atl` is a single static binary with no runtime dependencies. On Linux it will use a
-D-Bus Secret Service keyring if one is present and fall back to its own encrypted file
-store if not; see [Credential model](#credential-model).
+`atl` is a single static binary with no runtime dependencies. It stores credentials in
+the OS secret store — the Keychain on macOS, Credential Manager on Windows, a D-Bus
+Secret Service keyring on Linux — and where none is available it refuses rather than
+falling back silently; see [Credential model](#credential-model).
 
 ## Quick start
 
@@ -388,11 +428,26 @@ Pushing a `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/rele
 which builds the tag with [GoReleaser](.goreleaser.yaml): `-trimpath` for reproducible
 binaries, an SBOM per archive via Syft, and a Cosign keyless (Sigstore/Fulcio OIDC)
 signature over the release's checksum file — no long-lived signing key stored in CI; the
-job carries `permissions: id-token: write` for exactly that exchange. Verified locally
-with `goreleaser check` and `goreleaser release --snapshot --clean --skip=sign`, which
-builds and archives all four targets and confirms `-trimpath` took effect (`go version -m`
-on each binary shows `-trimpath=true`); the signing step itself needs the workflow's real
-OIDC identity and so was not exercised outside CI.
+job carries `permissions: id-token: write` for exactly that exchange. The same run
+updates the two install channels: the Homebrew cask in `visterion/homebrew-tap` and the
+Scoop manifest in `visterion/scoop-bucket`.
+
+Those two are pushed to *other* repositories, which the workflow's default `GITHUB_TOKEN`
+cannot do — it is scoped to this one. They read the repository secret
+**`PACKAGES_GITHUB_TOKEN`**, a fine-grained PAT with `Contents: read and write` on
+`visterion/homebrew-tap` and `visterion/scoop-bucket` and nothing else. The release job's
+first step, before the checkout, refuses to run without it and says which secret and
+which scope are missing, so a missing token cannot end with signed archives published and
+`brew install` silently left on the previous version.
+
+Verified locally with `goreleaser check` and
+`goreleaser release --snapshot --clean --skip=sign --skip=publish`, which builds and
+archives all six targets, writes `dist/homebrew/Casks/atl.rb` and
+`dist/scoop/bucket/atl.json`, and confirms `-trimpath` took effect (`go version -m` on
+each binary shows `-trimpath=true`). The `sha256`/`hash` values in those two files were
+checked against `dist/checksums.txt` and match. Signing itself needs the workflow's real
+OIDC identity and so was not exercised outside CI, and neither was the push to the tap
+and the bucket, which needs the PAT.
 
 ## Open verification points
 
