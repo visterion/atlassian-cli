@@ -442,13 +442,8 @@ func TestAuthenticatorFor_APITokenWithCredentialExec_IsReachableAsBasic(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Apply(req); err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
 	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("me@example.com:exec-token"))
-	if got := req.Header.Get("Authorization"); got != want {
-		t.Fatalf("Authorization = %q, want %q", got, want)
-	}
+	assertExecSourcedAuthorization(t, req, a.Apply(req), want)
 }
 
 // TestAuthenticatorFor_APITokenWithCredentialExec_NoEmailIsExit4 is I-3's
@@ -525,12 +520,7 @@ func TestAuthenticatorFor_OAuthWithCredentialExec_UsesBearer_NoTokenEndpointCall
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Apply(req); err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-	if got, want := req.Header.Get("Authorization"), "Bearer access-from-vault"; got != want {
-		t.Fatalf("Authorization = %q, want %q", got, want)
-	}
+	assertExecSourcedAuthorization(t, req, a.Apply(req), "Bearer access-from-vault")
 	if n := tokenEndpointCalls.Load(); n != 0 {
 		t.Fatalf("token endpoint was called %d times, want 0: an exec-sourced OAuth credential must never rotate or refresh", n)
 	}
@@ -714,13 +704,8 @@ contexts:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := target.Auth.Apply(req); err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
 	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("me@example.com:vault-token"))
-	if got := req.Header.Get("Authorization"); got != want {
-		t.Fatalf("Authorization = %q, want %q", got, want)
-	}
+	assertExecSourcedAuthorization(t, req, target.Auth.Apply(req), want)
 }
 
 // TestResolveTarget_APITokenWithCredentialExec_NoTokenBase_ReachesProbe is
@@ -783,13 +768,8 @@ contexts:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := target.Auth.Apply(req); err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
 	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("me@example.com:vault-token"))
-	if got := req.Header.Get("Authorization"); got != want {
-		t.Fatalf("Authorization = %q, want %q", got, want)
-	}
+	assertExecSourcedAuthorization(t, req, target.Auth.Apply(req), want)
 }
 
 // TestAuthenticatorFor_UnknownCredentialKindExecIsRejected guards the
