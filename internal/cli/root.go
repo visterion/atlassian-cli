@@ -23,10 +23,13 @@ import (
 // auth, config, context, jira, confluence and bitbucket via root.AddCommand.
 func NewRoot() *cobra.Command {
 	root := &cobra.Command{
-		Use:   "atl",
-		Short: "atl is a unified CLI for Jira, Confluence and Bitbucket Cloud",
-		Long: "atl is a unified CLI for Jira, Confluence and Bitbucket Cloud,\n" +
-			"modelled on GitHub's gh.",
+		// The help text itself lives in internal/cmd (root_help.go), with
+		// the rest of atl's help and within reach of the test that runs
+		// every example in the tree.
+		Use:     "atl",
+		Short:   cmd.RootShort,
+		Long:    cmd.RootLong,
+		Example: cmd.RootExample,
 		// Errors and usage text are printed by our own error mapping in
 		// main, not by cobra: SilenceErrors keeps cobra from writing
 		// "Error: ..." to stderr itself (main does that, after passing the
@@ -37,12 +40,12 @@ func NewRoot() *cobra.Command {
 		SilenceErrors: true,
 	}
 
-	root.PersistentFlags().String("context", "", "context to use (defaults to the current context)")
-	root.PersistentFlags().Bool("json", false, "force JSON output even at a terminal")
 	// The credential-store flags are global, not login-only: every command
 	// that reaches a credential needs to be able to say which store it
-	// lives in (spec §3.1's flag table).
-	cmd.RegisterStoreFlags(root.PersistentFlags())
+	// lives in (spec §3.1's flag table). --context and --json are global for
+	// the same reason. All of them, and their help text, come from
+	// internal/cmd so the help lives in one place.
+	cmd.RegisterGlobalFlags(root.PersistentFlags())
 
 	root.AddCommand(cmd.NewAPICommand())
 	root.AddCommand(cmd.NewVersionCommand())

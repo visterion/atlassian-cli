@@ -43,28 +43,132 @@ func newAPICommand(resolve targetResolver) *cobra.Command {
 	f := &apiFlags{}
 	c := &cobra.Command{
 		Use:   "api {jira|confluence|bitbucket} <path>",
-		Short: "Make an authenticated request to a product API",
-		Long: "Make an authenticated request to a Jira, Confluence or Bitbucket API.\n\n" +
-			"The path is always the product's full API path, e.g. /rest/api/3/myself.\n" +
-			"-F/--field adds a typed parameter and -f/--raw-field a string one, as in gh;\n" +
-			"key[]=value builds an array and key[sub]=value a nested object.\n" +
-			"Adding parameters switches the request to POST unless -X says otherwise.",
+		Short: "Make an authenticated request to a Jira, Confluence or Bitbucket API",
+		Long: `Make an authenticated request to a Jira, Confluence or Bitbucket API.
+
+This is atl's escape hatch and its most general command: everything the
+convenience commands do not cover is reachable through it. It is gh api with
+the product named first — the same flags, the same field typing, the same
+automatic POST — so what you know from gh api applies here.
+
+ARGUMENTS
+
+  <product>  jira, confluence or bitbucket. It decides which credential and
+             which base URL are used; the site itself always comes from the
+             resolved context (there is no --hostname).
+  <path>     Atlassian's own full REST path, starting with /. atl neither
+             rewrites nor completes it, and it expands nothing: a {workspace}
+             or {issueIdOrKey} in Atlassian's documentation is a placeholder
+             YOU substitute, unlike gh's {owner}/{repo}. Examples:
+             /rest/api/3/search/jql, /wiki/api/v2/pages,
+             /2.0/repositories/my-workspace.
+
+PARAMETERS: -F VERSUS -f
+
+  This is gh's assignment and not the intuitive one; getting it the wrong way
+  round is the mistake worth avoiding:
+
+    -F, --field      TYPED.  true, false, null and JSON numbers are sent as
+                     JSON values; anything else is sent as a string.
+                     -F maxResults=50  ->  "maxResults": 50
+    -f, --raw-field  STRING. The value is always a JSON string.
+                     -f maxResults=50  ->  "maxResults": "50"
+
+  Both accept two suffix forms on the key:
+
+    key[]=value      appends to a JSON array; repeat the flag to add elements
+                     (-F 'fields[]=summary' -F 'fields[]=status')
+    key[sub]=value   sets a member of a JSON object under key
+
+  Using one key in two shapes (key=… and key[]=…) is a usage error rather
+  than a silent overwrite. Values are never read from files: -F key=@file
+  sends the literal text "@file", where gh would read the file — use --input
+  for a body that comes from a file or stdin.
+
+  Where the parameters end up depends on the method, again as in gh: on GET
+  they become the query string, on every other method a JSON body. Adding any
+  parameter, or --input, switches the method to POST unless -X says
+  otherwise — and the "→ context … · site …" line printed before a writing
+  request keys on that effective method, so an implicit POST cannot slip past
+  it.
+
+PAGINATION
+
+  --paginate follows the product's own pagination scheme to the end and
+  prints ONE JSON array of the merged items. That is a deliberate divergence
+  from gh, which emits the raw page documents: every Atlassian response is an
+  envelope with an items field, so concatenating envelopes would be useless.
+  --paginate --slurp gives you the page objects instead, envelope metadata
+  (total, size, _links) included.
+
+  --max-pages caps the run (default 100). Hitting a limit you set yourself is
+  exit 0 with a warning on stderr; hitting the default limit with pages still
+  pending is exit 1, because nobody chose that number. In both cases the
+  items fetched so far are already on stdout as a complete, valid array.
+
+  Two combinations are usage errors (exit 1) rather than half-sensible
+  behaviour: --paginate with -i/--include (header blocks between array
+  elements would not be valid JSON) and --slurp without --paginate.
+
+OUTPUT
+
+  Always JSON: indented at a terminal and through the pager, compact in a
+  pipe. There is no table renderer here — an arbitrary response has no column
+  schema, and switching shape by TTY would mean the same call returns
+  different data depending on where it runs. --jq and --template transform it
+  (they cannot be combined); with --paginate the filter runs on the finished
+  array. A successful response that is not JSON at all is passed through
+  untouched.
+
+EXIT CODES
+
+  0 success · 1 usage error or an HTTP 4xx/5xx after normalisation ·
+  2 cancelled · 4 the credential is missing, invalid or expired.`,
+		Example: `  # A plain GET. The path is Atlassian's, in full.
+  atl api jira /rest/api/3/myself
+
+  # Typed parameters on a POST: maxResults is the number 50, and the two
+  # fields[] occurrences build the JSON array the endpoint documents.
+  atl api jira -X POST /rest/api/3/search/jql -F jql='project = ABC' -F maxResults=50 -F 'fields[]=summary' -F 'fields[]=status'
+
+  # The same parameters on a GET go into the query string instead.
+  atl api confluence -X GET /wiki/api/v2/pages -F limit=25 -F status=current
+
+  # -f keeps a numeric-looking value a string: {"fields":{"summary":"2024"}}
+  # rather than the number 2024 that -F would send.
+  atl api jira -X POST /rest/api/3/issue -f 'fields[summary]=2024'
+
+  # Every page, merged into one array of items, filtered with jq.
+  atl api confluence /wiki/api/v2/pages --paginate --jq '.[].title'
+
+  # The whole page objects instead, when the envelope metadata matters.
+  atl api confluence /wiki/api/v2/pages --paginate --slurp
+
+  # {workspace} is a placeholder to substitute: atl expands nothing.
+  atl api bitbucket /2.0/repositories/my-workspace --paginate --max-pages 5
+
+  # Status line and headers of one request (never together with --paginate).
+  atl api jira -i /rest/api/3/myself
+
+  # A request body from a file, or from stdin with -
+  atl api jira -X POST /rest/api/3/issue --input ./issue.json
+  atl api jira -X POST /rest/api/3/issue --input -`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runAPI(cmd, args, f, resolve)
 		},
 	}
-	c.Flags().StringVarP(&f.method, "method", "X", "", "HTTP method (default GET, or POST when parameters are given)")
-	c.Flags().StringArrayVarP(&f.fields, "field", "F", nil, "add a typed parameter in key=value format")
-	c.Flags().StringArrayVarP(&f.rawFields, "raw-field", "f", nil, "add a string parameter in key=value format")
-	c.Flags().StringArrayVarP(&f.headers, "header", "H", nil, "add an HTTP header in key:value format")
-	c.Flags().BoolVar(&f.paginate, "paginate", false, "fetch all pages and emit one merged JSON array")
-	c.Flags().IntVar(&f.maxPages, "max-pages", api.DefaultMaxPages, "page limit for --paginate")
-	c.Flags().StringVar(&f.jq, "jq", "", "filter the response with a jq expression")
-	c.Flags().StringVar(&f.template, "template", "", "format the response with a Go template")
-	c.Flags().BoolVarP(&f.include, "include", "i", false, "print the response status line and headers")
-	c.Flags().StringVar(&f.input, "input", "", "read the request body from a file, or - for stdin")
-	c.Flags().BoolVar(&f.slurp, "slurp", false, "with --paginate: emit the page objects instead of the merged items")
+	c.Flags().StringVarP(&f.method, "method", "X", "", "HTTP method, case-insensitive (default GET, or POST as soon as -F/-f or --input supplies data). On GET the parameters become the query string, on any other method a JSON body")
+	c.Flags().StringArrayVarP(&f.fields, "field", "F", nil, "typed parameter key=value, repeatable: true, false, null and JSON numbers keep their type, anything else is a string. key[]=v appends to an array, key[sub]=v sets an object member. As in gh, -F is the typed one")
+	c.Flags().StringArrayVarP(&f.rawFields, "raw-field", "f", nil, "string parameter key=value, repeatable: the value is always a JSON string, even 50 or true. Same key[]= and key[sub]= forms as -F. As in gh, -f is the string one")
+	c.Flags().StringArrayVarP(&f.headers, "header", "H", nil, "extra request header key:value, repeatable; a value without a colon is a usage error. Naming Accept or Content-Type replaces the one atl sets")
+	c.Flags().BoolVar(&f.paginate, "paginate", false, "follow the product's pagination to the end and print one JSON array of the merged items (gh prints the page documents instead; --slurp gets those). Usage error together with -i/--include")
+	c.Flags().IntVar(&f.maxPages, "max-pages", api.DefaultMaxPages, "how many pages --paginate may fetch; usage error without --paginate, and must be at least 1. Reaching a limit you set is exit 0 with a warning, reaching this default with pages left is exit 1")
+	c.Flags().StringVar(&f.jq, "jq", "", "filter the JSON response through this jq expression; with --paginate it runs on the finished array. Usage error together with --template")
+	c.Flags().StringVar(&f.template, "template", "", "render the JSON response through this Go text/template. Usage error together with --jq")
+	c.Flags().BoolVarP(&f.include, "include", "i", false, "print the response status line and headers before the body, with credential-shaped values redacted. Single requests only: usage error together with --paginate")
+	c.Flags().StringVar(&f.input, "input", "", "send this file as the request body, or - for stdin; implies POST unless -X says otherwise. Usage error together with -F/-f, which would be a second source for the same body")
+	c.Flags().BoolVar(&f.slurp, "slurp", false, "with --paginate, print the array of whole page objects instead of the merged items — the way to keep envelope metadata such as total. Usage error without --paginate")
 	return c
 }
 
