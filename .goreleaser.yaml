@@ -1,5 +1,12 @@
-# GoReleaser config for atl (spec §8: windows/amd64, windows/arm64,
-# linux/amd64, linux/arm64; -trimpath; SBOM via Syft; signatures via Cosign).
+# GoReleaser config for atl: windows/amd64, windows/arm64, linux/amd64,
+# linux/arm64, darwin/amd64, darwin/arm64; -trimpath; SBOM via Syft;
+# signatures via Cosign.
+#
+# darwin is not in spec §8's original list — it is here because the Homebrew
+# tap below exists, and a tap that cannot serve macOS is a tap for nobody.
+# Adding the target also added a macos-latest leg to ci.yml and to
+# release.yml's gate: a released binary for a platform no job ever compiles
+# or tests is the same hole the missing Windows leg was.
 version: 2
 
 before:
@@ -27,6 +34,7 @@ builds:
     goos:
       - windows
       - linux
+      - darwin
     goarch:
       - amd64
       - arm64
