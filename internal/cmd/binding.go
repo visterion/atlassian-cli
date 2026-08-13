@@ -159,7 +159,7 @@ func bindingRepairAdvice(name, recorded string) string {
 		// hand-added `site` line back out.
 		return fmt.Sprintf("Remove the `site` field of context %q from %s, which is where it was added: this credential was issued for a context with no site", name, configFileLabel())
 	}
-	return fmt.Sprintf("Run `atl context set-site %s %s` to put the site back to the host the credential was issued for, re-verifying it there; from that state the same command is also how you move the context to a new host on purpose", name, recorded+"")
+	return fmt.Sprintf("Run `atl context set-site %s %s` to put the site back to the host the credential was issued for, re-verifying it there; from that state the same command is also how you move the context to a new host on purpose", name, recorded)
 }
 
 // configFileLabel names the config file in a message, degrading to a
