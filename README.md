@@ -15,16 +15,51 @@ pointing elsewhere for them, so it can stand on its own.
 
 ## Install
 
+**With Go** — the shortest path, and the one that needs no release:
+
 ```bash
+go install github.com/visterion/atlassian-cli/cmd/atl@latest
+```
+
+That puts `atl` in `$(go env GOPATH)/bin`; add it to your `PATH` if it isn't already.
+A binary installed this way reports `version "dev"` and says so on `atl version`, because
+`go install` does not stamp the build — it is the same code, it just cannot tell you which
+commit it is. Pin a specific revision with `@v0.1.0` or `@<commit>` if that matters to you.
+
+**From a release** — pre-built, and the only artifacts that come with provenance:
+
+Download the archive for your platform from
+[Releases](https://github.com/visterion/atlassian-cli/releases), unpack it, and put `atl`
+on your `PATH`. Releases are cross-compiled for `windows/amd64`, `windows/arm64`,
+`linux/amd64` and `linux/arm64`, built with `-trimpath`, and ship a
+[Syft](https://github.com/anchore/syft) SBOM per archive. `checksums.txt` covers the
+archives *and* the SBOMs and carries a keyless [Cosign](https://github.com/sigstore/cosign)
+signature, so verifying that one file transitively verifies everything:
+
+```bash
+cosign verify-blob checksums.txt \
+  --certificate checksums.txt.pem --signature checksums.txt.sig \
+  --certificate-identity-regexp 'https://github.com/visterion/atlassian-cli/.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum -c checksums.txt --ignore-missing
+```
+
+**From source** — for hacking on it:
+
+```bash
+git clone https://github.com/visterion/atlassian-cli.git
+cd atlassian-cli
 go build -o atl ./cmd/atl
 ```
 
-Tagged releases are cross-compiled for `windows/amd64`, `windows/arm64`, `linux/amd64`
-and `linux/arm64` via [GoReleaser](.goreleaser.yaml) (see [Release process](#release-process)
-below). `go.mod` pins a floor of `go 1.25.0`, but build with **Go 1.26.5 or newer**:
-earlier 1.26.x patch releases carry stdlib CVEs (see [Development](#development)) that a
-plain 1.25.x toolchain doesn't have but that CI and releases specifically avoid by
-pinning 1.26.5 — match that if you're building a binary you intend to actually run.
+`go.mod` pins a floor of `go 1.25.0`, but build with **Go 1.26.5 or newer**: earlier
+1.26.x patch releases carry stdlib CVEs (see [Development](#development)) that a plain
+1.25.x toolchain doesn't have but that CI and releases specifically avoid by pinning
+1.26.5 — match that if you're building a binary you intend to actually run.
+
+`atl` is a single static binary with no runtime dependencies. On Linux it will use a
+D-Bus Secret Service keyring if one is present and fall back to its own encrypted file
+store if not; see [Credential model](#credential-model).
 
 ## Quick start
 
