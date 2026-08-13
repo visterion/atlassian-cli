@@ -149,6 +149,38 @@ atl bitbucket   repo list  | pr list | pr view
 `atl login`, `atl logout` and `atl whoami` are top-level aliases for the corresponding
 `atl auth …` subcommands.
 
+## Official Atlassian documentation
+
+`atl` is a typed front-end to Atlassian's Cloud REST APIs; it does not wrap or rename
+their endpoints. The path you pass to `atl api` is the path in Atlassian's reference, so
+that reference is the thing to keep open — the convenience commands cover a deliberately
+small slice, and everything else goes through `atl api`.
+
+**API references** — the endpoint you want, and its exact response shape:
+
+- [Jira Cloud platform REST v3](https://developer.atlassian.com/cloud/jira/platform/rest/v3/intro/) — e.g. [issue search](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-search/)
+- [Confluence Cloud REST v2](https://developer.atlassian.com/cloud/confluence/rest/v2/intro/) — e.g. [pages](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-page/)
+- [Bitbucket Cloud REST](https://developer.atlassian.com/cloud/bitbucket/rest/intro/) — e.g. [repositories](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-repositories/)
+- [Admin / organization REST](https://developer.atlassian.com/cloud/admin/organization/rest/)
+
+**Authentication** — what `atl login` is talking to:
+
+- [Manage API tokens](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/), including [tokens with scopes](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/#Create-an-API-token-with-scopes) — a scoped token reaches the gateway (`api.atlassian.com/ex/…`), an unscoped one your site host; `atl` probes which and records the answer
+- [OAuth 2.0 (3LO)](https://developer.atlassian.com/cloud/jira/platform/oauth-2-3lo-apps/) and its [scope list](https://developer.atlassian.com/cloud/jira/platform/scopes-for-oauth-2-3LO-and-forge-apps/) — what `atl login --oauth` implements. Note Atlassian 3LO has no PKCE and no device flow, so a client secret is mandatory
+- [Bitbucket OAuth 2.0](https://developer.atlassian.com/cloud/bitbucket/oauth-2/) — a **separate** system: consumers live in Bitbucket workspace settings, not the Developer Console, and the endpoints are on `bitbucket.org`. This is why `atl login --oauth --product bitbucket` is its own path
+- [Basic-auth deprecation notice](https://developer.atlassian.com/cloud/jira/platform/deprecation-notice-basic-auth-and-cookie-based-auth/) — the reason API tokens, not passwords
+
+**Behaviour `atl` has to cope with:**
+
+- [Rate limiting](https://developer.atlassian.com/cloud/jira/platform/rate-limiting/) — `atl` retries 429 and 5xx with bounded exponential backoff and honours `Retry-After` (capped, and reported on stderr when it waits)
+- [Jira platform changelog](https://developer.atlassian.com/cloud/jira/platform/changelog/) — endpoints move. `/rest/api/3/search` is gone in favour of `/rest/api/3/search/jql`, and `atl` turns that 410 into a hint naming the replacement rather than an opaque error
+
+Where this README and Atlassian's documentation disagree about Atlassian's behaviour,
+Atlassian is right and this is a bug — with one caveat worth knowing: their own pages
+disagree with each other about the Bitbucket access-token lifetime (support says two
+hours, developer says one). `atl` reads the expiry from the `expires_in` of the actual
+response and never from a constant, so the disagreement has no effect on it.
+
 ## Deliberate divergences from `gh`
 
 `atl` follows `gh`'s conventions closely on purpose — same flag names, same `-F`/`-f`
