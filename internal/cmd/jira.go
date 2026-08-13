@@ -19,10 +19,22 @@ func newJiraCommand(resolve targetResolver) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "jira",
 		Short: "Work with Jira issues",
+		Long: `Work with Jira issues.
+
+This is a deliberately small convenience layer over the same request builder
+` + "`atl api jira`" + ` uses — everything it does not cover is reachable there, with
+Atlassian's Jira Cloud platform REST v3 as the reference.`,
+		Example: `  atl jira issue list
+  atl jira issue view PROJ-123
+
+  # Anything else goes through the escape hatch
+  atl api jira /rest/api/3/project/search`,
 	}
 	issue := &cobra.Command{
 		Use:   "issue",
 		Short: "List and view Jira issues",
+		Example: `  atl jira issue list
+  atl jira issue view PROJ-123`,
 	}
 	issue.AddCommand(newJiraIssueListCommand(resolve))
 	issue.AddCommand(newJiraIssueViewCommand(resolve))
@@ -40,7 +52,28 @@ func newJiraIssueListCommand(resolve targetResolver) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "List Jira issues",
-		Args:  cobra.NoArgs,
+		Long: `List the issues visible to this credential, most recently updated first, 50
+per page, following Jira's pagination to the end (or to the default limit of
+100 pages).
+
+It is exactly this request, which is also the way to change it:
+
+  atl api jira -X POST /rest/api/3/search/jql -F 'jql=order by updated DESC' \
+    -F maxResults=50 -F 'fields[]=summary' -F 'fields[]=status' \
+    -F 'fields[]=assignee' -F 'fields[]=updated' --paginate
+
+The field list is explicit on purpose: /rest/api/3/search/jql may return bare
+ids without one. There is no --jql, --limit or --max-pages flag here — a
+different query is an ` + "`atl api`" + ` call, not another flag.
+
+The search is a POST because a JQL query is too large for a query string, so
+the "→ context … · site …" line appears even though nothing is written.
+Output is a table at a terminal and a JSON array of issues otherwise. If the
+result runs past the default page limit, the items already fetched are
+printed and the exit code is 1 with the ` + "`atl api`" + ` command that can raise it.`,
+		Example: `  atl jira issue list
+  atl jira issue list --json --context acme`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fields := &api.Fields{}
 			// Mirrors spec §3.2's own example verbatim:
@@ -69,7 +102,20 @@ func newJiraIssueViewCommand(resolve targetResolver) *cobra.Command {
 	return &cobra.Command{
 		Use:   "view <issue-key>",
 		Short: "View a Jira issue",
-		Args:  cobra.ExactArgs(1),
+		Long: `Show one issue: key, summary, status, assignee, reporter, priority, created
+and updated.
+
+<issue-key> is an issue key such as PROJ-123 (an issue id works too, as
+/rest/api/3/issue/{issueIdOrKey} accepts both). Equivalent to:
+
+  atl api jira /rest/api/3/issue/PROJ-123
+
+which is also how to get the full issue object, comments and all — this
+command prints a fixed set of fields as a table at a terminal, and the whole
+response as JSON otherwise.`,
+		Example: `  atl jira issue view PROJ-123
+  atl jira issue view PROJ-123 --json`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runView(cmd, resolve, viewSpec{
 				product: product.Jira,

@@ -25,11 +25,30 @@ func newBitbucketCommand(resolve targetResolver) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "bitbucket",
 		Short: "Work with Bitbucket repositories and pull requests",
+		Long: `Work with Bitbucket Cloud repositories and pull requests.
+
+Every command here works inside the context's bitbucket_workspace, which is
+recorded once (` + "`atl login --bitbucket-workspace`" + `, or
+` + "`atl config set contexts.<name>.bitbucket_workspace <ws>`" + `) rather than
+passed per call; a context without one is an error naming that command.
+
+Bitbucket is a separate system from Jira and Confluence: its own API host,
+its own OAuth consumers, no cloud id and no site. Anything these commands do
+not cover goes through ` + "`atl api bitbucket`" + `, with Bitbucket Cloud REST as the
+reference.`,
+		Example: `  atl bitbucket repo list
+  atl bitbucket pr list my-repo
+  atl bitbucket pr view my-repo 42
+
+  # Anything else goes through the escape hatch; {workspace} is yours to fill
+  atl api bitbucket /2.0/repositories/my-workspace --paginate`,
 	}
 	root.AddCommand(newBitbucketRepoCommand(resolve))
 	pr := &cobra.Command{
 		Use:   "pr",
 		Short: "List and view Bitbucket pull requests",
+		Example: `  atl bitbucket pr list my-repo
+  atl bitbucket pr view my-repo 42`,
 	}
 	pr.AddCommand(newBitbucketPRListCommand(resolve))
 	pr.AddCommand(newBitbucketPRViewCommand(resolve))
@@ -39,13 +58,27 @@ func newBitbucketCommand(resolve targetResolver) *cobra.Command {
 
 func newBitbucketRepoCommand(resolve targetResolver) *cobra.Command {
 	repo := &cobra.Command{
-		Use:   "repo",
-		Short: "List Bitbucket repositories",
+		Use:     "repo",
+		Short:   "List Bitbucket repositories",
+		Example: `  atl bitbucket repo list`,
 	}
 	repo.AddCommand(&cobra.Command{
 		Use:   "list",
 		Short: "List repositories in the context's workspace",
-		Args:  cobra.NoArgs,
+		Long: `List the repositories of the context's bitbucket_workspace, 50 per page,
+following Bitbucket's pagination to the end (or to the default limit of 100
+pages).
+
+It is exactly this request, with <workspace> taken from the context:
+
+  atl api bitbucket -X GET /2.0/repositories/<workspace> -F pagelen=50 --paginate
+
+There is no --workspace flag: the workspace comes from the context alone, so
+one command cannot silently act on another workspace. Output is a table
+(NAME, SLUG, PRIVATE, UPDATED) at a terminal and a JSON array otherwise.`,
+		Example: `  atl bitbucket repo list
+  atl bitbucket repo list --json`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fields := &api.Fields{}
 			must(fields.AddTyped("pagelen=50"))
@@ -72,7 +105,22 @@ func newBitbucketPRListCommand(resolve targetResolver) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list <repo-slug>",
 		Short: "List pull requests in a repository",
-		Args:  cobra.ExactArgs(1),
+		Long: `List the pull requests of one repository in the context's workspace, 50 per
+page, following Bitbucket's pagination to the end (or to the default limit of
+100 pages).
+
+<repo-slug> is the repository slug alone, not workspace/slug: the workspace
+comes from the context. It is exactly this request:
+
+  atl api bitbucket -X GET /2.0/repositories/<workspace>/<repo-slug>/pullrequests -F pagelen=50 --paginate
+
+Which states Bitbucket includes is Bitbucket's own default; asking for others
+means adding -F 'state=MERGED' to the ` + "`atl api`" + ` form above, as there is no
+--state flag here. Output is a table (ID, TITLE, STATE, AUTHOR) at a terminal
+and a JSON array otherwise.`,
+		Example: `  atl bitbucket pr list my-repo
+  atl bitbucket pr list my-repo --json`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fields := &api.Fields{}
 			must(fields.AddTyped("pagelen=50"))
@@ -98,7 +146,20 @@ func newBitbucketPRViewCommand(resolve targetResolver) *cobra.Command {
 	return &cobra.Command{
 		Use:   "view <repo-slug> <pr-id>",
 		Short: "View a pull request",
-		Args:  cobra.ExactArgs(2),
+		Long: `Show one pull request: id, title, state, author, source and destination
+branch, and its timestamps.
+
+<repo-slug> is the slug alone (the workspace comes from the context) and
+<pr-id> the numeric pull request id. Equivalent to:
+
+  atl api bitbucket /2.0/repositories/<workspace>/<repo-slug>/pullrequests/42
+
+which is also how to get the description and the diff links: this command
+prints a fixed set of fields as a table at a terminal, and the whole response
+as JSON otherwise.`,
+		Example: `  atl bitbucket pr view my-repo 42
+  atl bitbucket pr view my-repo 42 --json`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runView(cmd, resolve, viewSpec{
 				product: product.Bitbucket,

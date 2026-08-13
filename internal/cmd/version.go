@@ -33,7 +33,14 @@ func NewVersionCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
 		Short: "Print the atl version",
-		Args:  cobra.NoArgs,
+		Long: `Print atl's version and the commit it was built from.
+
+Both are stamped in at build time; a build that was not stamped reports
+"dev"/"none" and says so on stderr. Like every other command it honours
+--json, so a script can read the version without parsing prose.`,
+		Example: `  atl version
+  atl version --json`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			jsonFlag, err := cmd.Flags().GetBool("json")
 			if err != nil {

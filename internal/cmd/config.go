@@ -23,16 +23,47 @@ func NewConfigCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "config",
 		Short: "Read and write atl's configuration",
-		Long: "Read and write atl's configuration.\n\n" +
-			"Keys are dotted paths:\n" +
-			"  current-context\n" +
-			"  contexts.<name>.{site,cloud_id,bitbucket_workspace,email,store}\n" +
-			"  contexts.<name>.products.<product>.{credential_kind,token_base,token_expires_at}\n\n" +
-			"Three of them are read-only here: site, credential_kind and token_base\n" +
-			"decide where a credential is sent and how it is presented, so they are\n" +
-			"written by `atl context set-site` and `atl login`, which re-verify the\n" +
-			"credential against the new value instead of trusting it.\n\n" +
-			"Credentials are never part of the config and cannot be read or written here.",
+		Long: `Read and write atl's configuration file, one key at a time.
+
+KEYS are dotted paths, and only these exist:
+
+  current-context
+  contexts.<name>.site
+  contexts.<name>.cloud_id
+  contexts.<name>.bitbucket_workspace
+  contexts.<name>.email
+  contexts.<name>.store                      keyring | file | insecure
+  contexts.<name>.products.<product>.credential_kind
+  contexts.<name>.products.<product>.token_base
+  contexts.<name>.products.<product>.token_expires_at    YYYY-MM-DD or RFC 3339
+
+Anything else is rejected where it is typed; ` + "`atl config list`" + ` prints every
+key that exists together with its value.
+
+THREE KEYS ARE READ-ONLY HERE
+
+  site, credential_kind and token_base can be read but not written. Together
+  they decide which host a stored credential is sent to and how it is
+  presented, and two supported edits were enough to make the next request hand
+  the token to a host the caller named. They are written by
+  ` + "`atl context set-site`" + ` and ` + "`atl login`" + `, which re-verify the credential
+  against the new value instead of trusting it; each refusal names the command
+  to use instead.
+
+Setting a key on a context that does not exist is an error rather than a
+half-configured second context — a typo'd name is a typo, not a new tenant.
+Credentials are never part of the config and cannot be read or written here.`,
+		Example: `  # Everything atl has recorded
+  atl config list
+
+  # One value
+  atl config get current-context
+
+  # Record a Bitbucket workspace on an existing context
+  atl config set contexts.acme.bitbucket_workspace my-workspace
+
+  # Clear one value again
+  atl config unset contexts.acme.bitbucket_workspace`,
 		Args: cobra.ArbitraryArgs,
 		RunE: rejectUnknownSubcommand,
 	}
@@ -270,7 +301,15 @@ func newConfigGetCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "get KEY",
 		Short: "Print one configuration value",
-		Args:  cobra.ExactArgs(1),
+		Long: `Print the value of one configuration key on stdout, with a trailing newline.
+
+An empty value prints an empty line and exits 0; a key that is not set at all
+— an unknown context, or a product with no such section — is exit 1 with a
+message. All keys are readable, including the three ` + "`atl config set`" + `
+refuses to write.`,
+		Example: `  atl config get current-context
+  atl config get contexts.acme.site`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ref, err := parseConfigKey(args[0])
 			if err != nil {
@@ -294,7 +333,19 @@ func newConfigSetCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "set KEY VALUE",
 		Short: "Set one configuration value",
-		Args:  cobra.ExactArgs(2),
+		Long: `Set one configuration key. The context named in the key must already exist.
+
+Writes are made under the config lock and preserve keys written by a newer
+atl, so this is never the reason a field disappears from someone else's
+config. current-context only accepts the name of a context that exists, and
+store only keyring, file or insecure.
+
+site, credential_kind and token_base are refused here — see ` + "`atl config`" + ` for
+why, and for the command that writes each of them.`,
+		Example: `  atl config set current-context acme
+  atl config set contexts.acme.bitbucket_workspace my-workspace
+  atl config set contexts.acme.products.jira.token_expires_at 2026-12-31`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ref, err := parseConfigKey(args[0])
 			if err != nil {
@@ -311,7 +362,14 @@ func newConfigUnsetCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "unset KEY",
 		Short: "Clear one configuration value",
-		Args:  cobra.ExactArgs(1),
+		Long: `Clear one configuration key — the same as setting it to the empty value.
+
+It removes a value, never a context: ` + "`atl context delete`" + ` does that.
+Unsetting current-context leaves atl with no current context, so later
+commands need --context or ATL_CONTEXT until one is chosen again.`,
+		Example: `  atl config unset contexts.acme.bitbucket_workspace
+  atl config unset current-context`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ref, err := parseConfigKey(args[0])
 			if err != nil {
@@ -328,7 +386,16 @@ func newConfigListCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "List every configuration key atl understands and its value",
-		Args:  cobra.NoArgs,
+		Long: `Print every configuration key that exists for the current config, with its
+value: KEY=VALUE lines at a terminal, a JSON object in a pipe or with --json.
+
+This is the authoritative list of what ` + "`atl config get`" + ` accepts — the keys
+are generated from the same table the parser uses, so they cannot drift
+apart. Values that are unset appear with an empty value rather than being
+omitted.`,
+		Example: `  atl config list
+  atl config list --json`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, _, err := loadConfig()
 			if err != nil {

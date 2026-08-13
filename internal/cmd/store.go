@@ -38,9 +38,9 @@ const (
 // all — stdin is already carrying the token, so the Argon2id passphrase
 // has to arrive through a different channel.
 func RegisterStoreFlags(fs *pflag.FlagSet) {
-	fs.String("store", "", "credential store: keyring (default), file or insecure")
-	fs.String("passphrase-file", "", "file holding the passphrase for --store file")
-	fs.Bool("insecure-storage", false, "shorthand for --store insecure")
+	fs.String("store", "", "credential store to use for this invocation: keyring (OS secret store), file (passphrase-encrypted) or insecure (plaintext). Precedence is --store > ATL_STORE > the store recorded on the context > keyring")
+	fs.String("passphrase-file", "", "file holding the passphrase for --store file, trailing newline stripped; the alternative is ATL_STORE_PASSPHRASE. Never an argument, and never the same stdin --token-stdin uses")
+	fs.Bool("insecure-storage", false, "shorthand for --store insecure (plaintext on disk); combining it with a contradicting --store is a usage error")
 }
 
 // storeFlags is the parsed form of the three flags above.

@@ -12,8 +12,23 @@ import (
 // tasks add.
 func NewCompletionCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:                   "completion [bash|zsh|fish|powershell]",
-		Short:                 "Generate the autocompletion script for the specified shell",
+		Use:   "completion [bash|zsh|fish|powershell]",
+		Short: "Generate the autocompletion script for the specified shell",
+		Long: `Print a shell completion script on stdout. The script is generated from the
+live command tree, so it always matches the commands and flags this binary
+actually has.
+
+Load it in the current shell, or install it where the shell looks for
+completions:
+
+  bash        source <(atl completion bash)
+  zsh         atl completion zsh > "${fpath[1]}/_atl"
+  fish        atl completion fish | source
+  powershell  atl completion powershell | Out-String | Invoke-Expression
+
+Exactly one shell name is required, and only these four are accepted.`,
+		Example: `  atl completion bash
+  atl completion zsh`,
 		DisableFlagsInUseLine: true,
 		ValidArgs:             []string{"bash", "zsh", "fish", "powershell"},
 		Args:                  cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),

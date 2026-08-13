@@ -17,10 +17,23 @@ func newConfluenceCommand(resolve targetResolver) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "confluence",
 		Short: "Work with Confluence pages",
+		Long: `Work with Confluence pages.
+
+A deliberately small convenience layer over the same request builder
+` + "`atl api confluence`" + ` uses; Confluence Cloud REST v2 is the reference for
+everything else. Paths always keep the /wiki prefix, as in
+/wiki/api/v2/pages.`,
+		Example: `  atl confluence page list
+  atl confluence page view 123456
+
+  # Anything else goes through the escape hatch
+  atl api confluence /wiki/api/v2/spaces --paginate`,
 	}
 	page := &cobra.Command{
 		Use:   "page",
 		Short: "List and view Confluence pages",
+		Example: `  atl confluence page list
+  atl confluence page view 123456`,
 	}
 	page.AddCommand(newConfluencePageListCommand(resolve))
 	page.AddCommand(newConfluencePageViewCommand(resolve))
@@ -78,7 +91,19 @@ func newConfluencePageListCommand(resolve targetResolver) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "List Confluence pages",
-		Args:  cobra.NoArgs,
+		Long: `List the pages visible to this credential, 25 per page, following
+Confluence's pagination to the end (or to the default limit of 100 pages).
+
+It is exactly this request, which is also the way to change it:
+
+  atl api confluence -X GET /wiki/api/v2/pages -F limit=25 --paginate
+
+There is no --space or --limit flag here — a narrower query is an
+` + "`atl api`" + ` call. Output is a table (ID, TITLE, SPACE, STATUS) at a terminal
+and a JSON array of pages otherwise.`,
+		Example: `  atl confluence page list
+  atl confluence page list --json`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fields := &api.Fields{}
 			must(fields.AddTyped("limit=25"))
@@ -98,7 +123,19 @@ func newConfluencePageViewCommand(resolve targetResolver) *cobra.Command {
 	return &cobra.Command{
 		Use:   "view <page-id>",
 		Short: "View a Confluence page",
-		Args:  cobra.ExactArgs(1),
+		Long: `Show one page: id, title, space id, status, version and creation date.
+
+<page-id> is the numeric page id — Confluence v2 has no title lookup, so a
+title has to be resolved through ` + "`atl confluence page list`" + ` first.
+Equivalent to:
+
+  atl api confluence /wiki/api/v2/pages/123456
+
+which is also how to ask for the body: this command prints a fixed set of
+fields as a table at a terminal, and the whole response as JSON otherwise.`,
+		Example: `  atl confluence page view 123456
+  atl confluence page view 123456 --json`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runView(cmd, resolve, viewSpec{
 				product: product.Confluence,
