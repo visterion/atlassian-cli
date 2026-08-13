@@ -315,7 +315,7 @@ func runLogin(cmd *cobra.Command, f *loginFlags) error {
 		return exitcode.NewError(err)
 	}
 
-	token, err := readToken(cmd, f.tokenStdin, tokenDestination(site))
+	token, err := readToken(cmd, f.tokenStdin, tokenDestination(site, products))
 	if err != nil {
 		return err
 	}
@@ -904,17 +904,49 @@ func readToken(cmd *cobra.Command, fromStdin bool, destination string) (string, 
 	return token, nil
 }
 
-// tokenDestination names the host an API token entered at the prompt will
-// be sent to. A context with a site is verified against that site (or the
-// gateway it resolves to, which the site decides); a Bitbucket-only context
-// has no site and its token goes to Bitbucket.
-func tokenDestination(site string) string {
-	if site != "" {
-		return site
+// tokenDestination names the hosts an API token entered at the prompt will
+// be sent to, for the products this login is for.
+//
+// The site is not the answer on its own, which is what the first version
+// got wrong: `atl login --renew --product bitbucket` on a context that has
+// a site prompted "API token for acme.atlassian.net", and the token then
+// went to api.bitbucket.org and never to the site at all (spec §2.2 —
+// Bitbucket has one base for both token kinds and no site concept). The
+// host is not attacker-chosen there, so nothing leaked; but a prompt that
+// names the wrong destination teaches the reader not to read it, and this
+// prompt is the last moment before a secret is typed.
+//
+// For Jira and Confluence the site *is* the destination: the login probes
+// the site base and the gateway base the site resolves to (spec §4.3), so
+// the host named is a host the token is sent to. A login covering both
+// worlds names both.
+func tokenDestination(site string, products []product.Product) string {
+	var hosts []string
+	for _, p := range products {
+		host := site
+		if p == product.Bitbucket {
+			host = bitbucketAPIHost()
+		}
+		if host == "" {
+			continue
+		}
+		hosts = appendUnique(hosts, host)
 	}
-	// Derived rather than spelled again: product.BaseURL is the single
-	// authority for where a Bitbucket credential goes, and a second literal
-	// here would be the thing that goes stale.
+	if len(hosts) == 0 {
+		// No product said anything: a site-less context is Bitbucket-only
+		// (spec §4.2), and one with a site is verified against it.
+		if site != "" {
+			return site
+		}
+		return bitbucketAPIHost()
+	}
+	return strings.Join(hosts, " and ")
+}
+
+// bitbucketAPIHost is derived rather than spelled again: product.BaseURL is
+// the single authority for where a Bitbucket credential goes, and a second
+// literal here would be the thing that goes stale.
+func bitbucketAPIHost() string {
 	base, err := product.BaseURL(product.Bitbucket, product.KindClassicToken, "", "")
 	if err != nil {
 		return "Bitbucket"
