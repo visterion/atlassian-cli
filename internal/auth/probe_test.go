@@ -171,12 +171,14 @@ func TestProbeAcceptsExecSourcedAPIToken(t *testing.T) {
 	execAuth := NewExec(ExecConfig{Command: script}, ExecBasic, "api-token", "me@example.com", cfgPath, nil)
 
 	kind, err := Probe(context.Background(), srv.Client(), product.Jira, host, "cid", execAuth)
-	if err != nil {
-		t.Fatalf("Probe rejected an exec-sourced api-token credential: %v", err)
-	}
-	if kind != product.KindClassicToken {
-		t.Fatalf("kind = %q, want classic-token (the site candidate answered 200 first)", kind)
-	}
+
+	// What "correct" means here is platform-dependent, and deliberately so:
+	// credential_exec is refused outright on Windows until the ACL check of
+	// §4.2 P3 exists (see exec_perm_windows.go). Both halves assert that the
+	// probe treated this credential as an api-token one rather than
+	// rejecting it for its "exec" source — the regression this test exists
+	// for — they just differ on what happens next.
+	assertExecSourcedProbeOutcome(t, kind, err)
 }
 
 // applyFailingAuth is an Authenticator that reports "api-token" (so the

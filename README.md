@@ -286,6 +286,11 @@ permission-bit check there would be meaningless, not a security control. Until t
 proper ACL-based check is implemented, `atl` refuses `credential_exec` on Windows
 outright and says why, rather than pretending to enforce a check that can't hold.
 
+What is missing there is the *verification* of a file's permissions, not the setting of
+them: `atl` writes `config.yml` and the `file` store's credential file with `0600` on
+POSIX and with an owner-only, non-inheriting DACL on Windows, on both platforms, and the
+test suite asserts whichever of the two the platform actually enforces.
+
 ## Environment variables
 
 | Variable | Purpose |
