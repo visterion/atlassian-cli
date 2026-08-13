@@ -56,6 +56,29 @@ jobs:
     needs: test # nothing is signed or published until the suite is green
     runs-on: ubuntu-latest
     steps:
+      # First step in the job, before the checkout, so a missing secret
+      # costs nothing and publishes nothing.
+      #
+      # GoReleaser writes the Homebrew cask into visterion/homebrew-tap
+      # and the Scoop manifest into visterion/scoop-bucket. The default
+      # GITHUB_TOKEN is scoped to this repository only and cannot write to
+      # either, so both need a PAT — see .goreleaser.yaml. Without this
+      # check the release would run to completion, publish and sign the
+      # archives, and fail at the very end (or, worse, on a future
+      # GoReleaser that treats an unwritable tap as skippable, succeed
+      # while leaving `brew install visterion/tap/atl` on the previous
+      # version with no signal that anything was wrong).
+      - name: Require the packaging token
+        env:
+          PACKAGES_GITHUB_TOKEN: ${{ secrets.PACKAGES_GITHUB_TOKEN }}
+        run: |
+          if [ -z "$PACKAGES_GITHUB_TOKEN" ]; then
+            echo "::error::the repository secret PACKAGES_GITHUB_TOKEN is not set."
+            echo "::error::GoReleaser needs it to push the Homebrew cask to visterion/homebrew-tap and the Scoop manifest to visterion/scoop-bucket; the default GITHUB_TOKEN cannot write to either."
+            echo "::error::Create a fine-grained PAT with Contents: read and write on both repositories and add it as the repository secret PACKAGES_GITHUB_TOKEN, then re-run this release."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,3 +108,6 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The cask's and the manifest's destination repositories; the
+          # step above has already refused to get here without it.
+          PACKAGES_GITHUB_TOKEN: ${{ secrets.PACKAGES_GITHUB_TOKEN }}

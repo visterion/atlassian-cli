@@ -79,6 +79,92 @@ signs:
       - "${artifact}"
     artifacts: checksum
 
+# The two user-facing install channels: `brew install visterion/tap/atl`
+# and `scoop install atl`. Both write a generated file into a *second*
+# repository, and that is the one thing the workflow's default
+# GITHUB_TOKEN cannot do — it is scoped to this repository alone. Both
+# therefore read PACKAGES_GITHUB_TOKEN, a fine-grained PAT with
+# Contents: read+write on visterion/homebrew-tap and
+# visterion/scoop-bucket, passed in by release.yml from the repository
+# secret of the same name.
+#
+# `{{ .Env.PACKAGES_GITHUB_TOKEN }}` is a hard reference on purpose: if
+# the secret is absent the template cannot render and the whole release
+# fails. A release that quietly published archives while silently
+# skipping the tap would leave `brew install` pointing at a version that
+# does not exist there. release.yml checks for the secret up front too,
+# so the failure names what is missing before anything is built.
+#
+# Both formula and manifest point at the very archives whose checksums
+# checksums.txt covers and Cosign signs — Homebrew and Scoop verify the
+# sha256 GoReleaser writes into them, which is the same digest.
+#
+# A cask, not a formula: `brews:` is deprecated as of GoReleaser 2.12
+# (`goreleaser check` fails on it, which is how this was caught rather
+# than assumed), because Homebrew wants pre-built binaries distributed as
+# casks and formulae reserved for things brew builds from source. The
+# install command is the same either way — `brew install visterion/tap/atl`
+# finds a cask in the tap exactly as it finds a formula.
+#
+# A cask is macOS-only, so Linux users get the release archive or
+# `go install`; README.md's install section says so rather than offering
+# them a brew line that would not resolve.
+homebrew_casks:
+  - name: atl
+    ids: [atl]
+    repository:
+      owner: visterion
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.PACKAGES_GITHUB_TOKEN }}"
+    directory: Casks
+    homepage: "https://github.com/visterion/atlassian-cli"
+    description: "Unified command-line tool for Jira, Confluence and Bitbucket Cloud"
+    binaries: [atl]
+    # A prerelease tag (v0.1.0-rc1, which `release.prerelease: auto`
+    # already marks as such on GitHub) must not become what
+    # `brew install atl` hands to everyone. `auto` skips the upload for
+    # exactly those.
+    skip_upload: auto
+    url:
+      # Tells `brew audit` the download host is the project's own, rather
+      # than leaving it to guess from the release-asset URL.
+      verified: "github.com/visterion/atlassian-cli/"
+    # atl grows its own completions (cobra's `atl completion <shell>`, all
+    # three verified by running them), so the cask generates them at
+    # install time rather than the archive shipping stale copies.
+    generate_completions_from_executable:
+      executable: atl
+      args: [completion]
+      shells: [bash, zsh, fish]
+    hooks:
+      post:
+        # The released binaries are not Apple-signed or notarized, so
+        # Gatekeeper quarantines them on download and the first run dies
+        # with "cannot be opened because the developer cannot be
+        # verified" — with no hint that `xattr -d` is the way out. Homebrew
+        # expects a cask to clear its own quarantine bit; this is
+        # GoReleaser's documented form of that, guarded so a machine
+        # without /usr/bin/xattr does not fail the install.
+        install: |
+          if system_command("/usr/bin/xattr", args: ["-h"]).exit_status == 0
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/atl"]
+          end
+
+scoops:
+  - name: atl
+    ids: [atl]
+    repository:
+      owner: visterion
+      name: scoop-bucket
+      branch: main
+      token: "{{ .Env.PACKAGES_GITHUB_TOKEN }}"
+    directory: bucket
+    homepage: "https://github.com/visterion/atlassian-cli"
+    description: "Unified command-line tool for Jira, Confluence and Bitbucket Cloud"
+    license: "MIT"
+    skip_upload: auto
+
 release:
   draft: false
   prerelease: auto
