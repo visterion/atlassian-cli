@@ -91,10 +91,11 @@ cd atlassian-cli
 go build -o atl ./cmd/atl
 ```
 
-`go.mod` pins a floor of `go 1.25.0`, but build with **Go 1.26.5 or newer**: earlier
-1.26.x patch releases carry stdlib CVEs (see [Development](#development)) that a plain
-1.25.x toolchain doesn't have but that CI and releases specifically avoid by pinning
-1.26.5 — match that if you're building a binary you intend to actually run.
+`go.mod` pins a floor of `go 1.26.0` (required by `golang.org/x/crypto`) plus
+`toolchain go1.27.5`, so with the default `GOTOOLCHAIN=auto` the go command fetches and
+builds with Go 1.27.5. Older toolchains carry stdlib CVEs (see [Development](#development))
+that CI and releases avoid by pinning 1.27.5 — match that if you're building a binary you
+intend to actually run.
 
 `atl` is a single static binary with no runtime dependencies. It stores credentials in
 the OS secret store — the Keychain on macOS, Credential Manager on Windows, a D-Bus
@@ -407,8 +408,8 @@ CI (`.github/workflows/ci.yml`) additionally runs `staticcheck`, `gosec` (with n
 blanket exclusion — every finding is either fixed in code or annotated individually with
 a `#nosec Gxxx -- reason` at its exact line) and `govulncheck` with pinned versions — see
 that file for exact command lines and rationale. As noted under [Install](#install), CI
-and releases pin Go 1.26.5 because earlier go1.26.0/1.26.1 toolchains carry several
-stdlib CVEs that 1.26.5 fixes; run `govulncheck ./...` yourself under whichever
+and releases pin Go 1.27.5 because older toolchains carry stdlib CVEs that 1.27.5
+fixes; run `govulncheck ./...` yourself under whichever
 toolchain you have to see the current count for that version. Spec §8 also names
 Renovate for dependency updates;
 that is **not implemented** — it needs a `renovate.json` plus enabling the Renovate

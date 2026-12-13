@@ -9,10 +9,10 @@ permissions:
   contents: read
 
 env:
-  GO_VERSION: "1.26.5"
-  STATICCHECK_VERSION: "2025.1.1"
-  GOSEC_VERSION: "v2.22.4"
-  GOVULNCHECK_VERSION: "v1.1.4"
+  GO_VERSION: "1.27.5"
+  STATICCHECK_VERSION: "2026.2.2"
+  GOSEC_VERSION: "v2.30.0"
+  GOVULNCHECK_VERSION: "v1.11.0"
 
 jobs:
   build-test-vet:
